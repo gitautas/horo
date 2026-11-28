@@ -87,14 +87,56 @@ fn list(direction: Direction) -> Result<Vec<DeviceInfo>> {
         Direction::Input => host.input_devices()?.collect(),
         Direction::Output => host.output_devices()?.collect(),
     };
-    Ok(devices
+    let raw: Vec<DeviceInfo> = devices
         .into_iter()
         .filter_map(|d| {
             let id = d.id().ok()?;
             let name = d.description().map(|desc| desc.name().to_owned()).unwrap_or_else(|_| id.to_string());
             Some(DeviceInfo { is_default: Some(&id) == default.as_ref(), id: id.to_string(), name })
         })
-        .collect())
+        .collect();
+    #[cfg(target_os = "linux")]
+    let raw = dedupe_alsa_devices(raw);
+    Ok(raw)
+}
+
+/// ALSA exposes half a dozen PCM aliases (`sysdefault:`, `front:`, `surround*`,
+/// `dsnoop:`, `dmix:`, `plughw:`, `hw:`, …) for every physical sound card, all
+/// sharing the same human name. Drop virtual/multi-channel noise and keep the
+/// single best PCM handle per display name.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn dedupe_alsa_devices(devices: Vec<DeviceInfo>) -> Vec<DeviceInfo> {
+    fn rank(d: &DeviceInfo) -> Option<u8> {
+        if d.is_default {
+            return Some(0);
+        }
+        // `cpal::DeviceId::to_string()` on ALSA formats as `alsa:<pcm_name>` or `<pcm_name>`.
+        let pcm = d.id.split_once(':').map(|(a, b)| if a == "alsa" { b } else { d.id.as_str() }).unwrap_or(d.id.as_str());
+        let prefix = pcm.split(':').next().unwrap_or(pcm);
+        match prefix {
+            "pipewire" | "pulse" | "default" => Some(1),
+            "sysdefault" => Some(2),
+            "plughw" => Some(3),
+            "front" => Some(4),
+            "null" | "oss" | "jack" | "lavrate" | "samplerate" | "speexrate" | "upmix" | "vdownmix"
+            | "surround21" | "surround40" | "surround41" | "surround50" | "surround51" | "surround71"
+            | "iec958" | "spdif" | "dmix" | "dsnoop" | "hw" => None,
+            _ => Some(5),
+        }
+    }
+
+    let mut out: Vec<(u8, DeviceInfo)> = Vec::new();
+    for dev in devices {
+        let Some(r) = rank(&dev) else { continue };
+        if let Some(existing) = out.iter_mut().find(|(_, d)| d.name == dev.name) {
+            if r < existing.0 {
+                *existing = (r, dev);
+            }
+        } else {
+            out.push((r, dev));
+        }
+    }
+    out.into_iter().map(|(_, d)| d).collect()
 }
 
 /// Microphones, the default one marked.
@@ -442,4 +484,31 @@ where
         None,
     )?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dev(id: &str, name: &str, is_default: bool) -> DeviceInfo {
+        DeviceInfo { id: id.into(), name: name.into(), is_default }
+    }
+
+    #[test]
+    fn dedupes_alsa_aliases_keeping_best_pcm() {
+        let input = vec![
+            dev("alsa:hw:CARD=Snowball,DEV=0", "Blue Snowball, USB Audio", false),
+            dev("alsa:front:CARD=Snowball,DEV=0", "Blue Snowball, USB Audio", false),
+            dev("alsa:plughw:CARD=Snowball,DEV=0", "Blue Snowball, USB Audio", false),
+            dev("alsa:sysdefault:CARD=Snowball", "Blue Snowball, USB Audio", false),
+            dev("alsa:dsnoop:CARD=Snowball,DEV=0", "Blue Snowball, USB Audio", false),
+            dev("alsa:surround51:CARD=PCH,DEV=0", "HDA Intel PCH, ALC892 Analog", false),
+            dev("alsa:pipewire", "PipeWire Sound Server", true),
+            dev("alsa:null", "Discard all samples", false),
+        ];
+        let out = dedupe_alsa_devices(input);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].id, "alsa:sysdefault:CARD=Snowball");
+        assert_eq!(out[1].id, "alsa:pipewire");
+    }
 }

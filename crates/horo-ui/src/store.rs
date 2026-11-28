@@ -822,7 +822,39 @@ impl Store {
             self.load_roles(sid, true, cx);
             self.load_space_profile(sid, true, cx);
         }
-        self.space = space;
+        self.space = space.clone();
+        // When entering a space while viewing a room outside it (e.g. clicking
+        // "Go to Space" from a DM), jump straight to the space's topmost room.
+        if let Some(sid) = space.as_deref()
+            && let Some(sp) = self.spaces.iter().find(|s| s.id == sid)
+        {
+            let already_in_space = self
+                .room
+                .as_deref()
+                .and_then(|rid| self.rooms.iter().find(|r| r.id == rid))
+                .is_some_and(|r| crate::rooms::is_in_space(r, sp));
+            if !already_in_space {
+                let view = crate::rooms::View {
+                    space: Some(sp),
+                    spaces: &self.spaces,
+                    filter: crate::rooms::Filter::All,
+                    search: "",
+                    hide_muted: false,
+                };
+                let visible = crate::rooms::filter(&self.rooms, &view);
+                let groups = crate::rooms::group(visible, &sp.children);
+                let top = groups
+                    .iter()
+                    .find(|(sec, _)| *sec == crate::rooms::Section::Rooms)
+                    .or_else(|| groups.first())
+                    .and_then(|(_, list)| list.first())
+                    .map(|r| r.id.clone());
+                if let Some(room_id) = top {
+                    self.open_room(room_id, cx);
+                    return;
+                }
+            }
+        }
         cx.notify();
     }
 

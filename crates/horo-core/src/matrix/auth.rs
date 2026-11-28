@@ -477,6 +477,38 @@ fn friendly_email_error(error: &HttpError) -> String {
     }
 }
 
+/// Persist rotated access/refresh tokens back to the keychain/session file
+/// whenever `matrix-sdk` refreshes them (critical for homeservers like
+/// `matrix.org` that rotate and immediately revoke old refresh tokens).
+fn install_session_callbacks(
+    client: &Client,
+    data_dir: PathBuf,
+    homeserver: String,
+    passphrase: String,
+) {
+    let reload_dir = data_dir.clone();
+    let reload = Box::new(move |_client: Client| {
+        let restored = session::load(&reload_dir)
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+            .ok_or_else(|| {
+                Box::new(Error::NotSignedIn) as Box<dyn std::error::Error + Send + Sync>
+            })?;
+        Ok(restored.session.tokens)
+    });
+
+    let save = Box::new(move |client: Client| {
+        if let Some(matrix_sdk::AuthSession::Matrix(matrix_session)) = client.session() {
+            session::save(&data_dir, &homeserver, &matrix_session, &passphrase)
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+        }
+        Ok(())
+    });
+
+    if let Err(e) = client.set_session_callbacks(reload, save) {
+        tracing::warn!("couldn't install session refresh callbacks: {e}");
+    }
+}
+
 /// Shared tail of both login flows: build the real, store-backed client,
 /// restore the just-issued session into it, persist, and start syncing.
 async fn finish_login(
@@ -499,6 +531,7 @@ async fn finish_login(
         .await?;
 
     client.matrix_auth().restore_session(matrix_session.clone(), RoomLoadSettings::All).await?;
+    install_session_callbacks(&client, data_dir.to_path_buf(), homeserver.to_owned(), passphrase.clone());
 
     let pointer = session::save(data_dir, homeserver, &matrix_session, &passphrase)?;
 
@@ -534,6 +567,12 @@ pub async fn restore(
         .await?;
 
     client.matrix_auth().restore_session(restored.session, RoomLoadSettings::All).await?;
+    install_session_callbacks(
+        &client,
+        data_dir.to_path_buf(),
+        restored.pointer.homeserver.clone(),
+        restored.store_passphrase.clone(),
+    );
 
     let core = bootstrap(host, client, restored.pointer, data_dir.to_path_buf()).await?;
     let info = core.session_info().await?;

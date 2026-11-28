@@ -604,9 +604,10 @@ impl Outgoing {
     }
 }
 
-/// The size we ask other people's cameras for: enough for a call tile on a
-/// high-density screen, and the server sends the layer that fits.
-const VIEW_SIZE: (u32, u32) = (640, 360);
+/// The size we ask other people's cameras for: full 720p so large call tiles
+/// stay sharp on Retina/HiDPI displays (LiveKit still steps down automatically
+/// on congestion).
+const VIEW_SIZE: (u32, u32) = (1280, 720);
 
 /// Fold a speakers update into who's speaking: the server sends only those
 /// whose state changed (started, stopped, or got louder or quieter).
