@@ -48,6 +48,39 @@ pub mod views;
 
 pub use backend::Backend;
 
+type DeepLinkSlot = std::sync::Mutex<(Vec<String>, Option<tokio::sync::mpsc::UnboundedSender<String>>)>;
+static DEEP_LINKS: std::sync::OnceLock<DeepLinkSlot> = std::sync::OnceLock::new();
+
+fn deep_link_slot() -> &'static DeepLinkSlot {
+    DEEP_LINKS.get_or_init(|| std::sync::Mutex::new((Vec::new(), None)))
+}
+
+/// Queue OS deep-link URLs (`horo://…`, `matrix:…`) delivered via
+/// `Application::on_open_urls` or CLI args.
+pub fn queue_deep_links(urls: Vec<String>) {
+    if let Ok(mut guard) = deep_link_slot().lock() {
+        for url in urls {
+            if let Some(tx) = &guard.1 {
+                let _ = tx.send(url);
+            } else {
+                guard.0.push(url);
+            }
+        }
+    }
+}
+
+/// Subscribe to OS deep-link URLs (returning any queued before startup + live stream).
+pub(crate) fn take_deep_link_receiver() -> (Vec<String>, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let queued = if let Ok(mut guard) = deep_link_slot().lock() {
+        guard.1 = Some(tx);
+        std::mem::take(&mut guard.0)
+    } else {
+        Vec::new()
+    };
+    (queued, rx)
+}
+
 gpui::actions!(
     horo,
     [

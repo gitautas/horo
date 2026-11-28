@@ -1057,14 +1057,157 @@ const JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// Join by alias or ID.
 ///
+/// Parse any Matrix room/space address or invite URL into `(room_id_or_alias, via_servers)`.
+///
+/// Accepts:
+/// - Raw room IDs or aliases: `!id:server`, `!v12roomid`, `#alias:server`
+/// - `horo://join/<id_or_alias>[?via=server]`
+/// - `matrix:r/<alias>` or `matrix:roomid/<id>[?via=server]`
+/// - `https://matrix.to/#/<id_or_alias>[?via=server]`
+/// - Custom web/homeserver links like `https://m.uwu.lt/#/!id` (automatically
+///   adds the host as a `via` server for v12 room IDs without `:domain`).
+pub fn parse_join_target(raw: &str) -> Option<(String, Vec<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut via = Vec::new();
+    let mut push_via = |s: &str| {
+        let s = s.trim();
+        if !s.is_empty() && !via.iter().any(|v: &String| v == s) {
+            via.push(s.to_owned());
+        }
+    };
+
+    let decode = |s: &str| -> String {
+        let bytes = s.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex, 16)
+            {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    let extract_query_via = |query: &str, push: &mut dyn FnMut(&str)| {
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k == "via"
+            {
+                let decoded = decode(v);
+                push(&decoded);
+            }
+        }
+    };
+
+    // Direct room ID or alias.
+    if trimmed.starts_with('!') || trimmed.starts_with('#') {
+        let (target, query) = trimmed.split_once('?').unwrap_or((trimmed, ""));
+        extract_query_via(query, &mut push_via);
+        return Some((decode(target), via));
+    }
+
+    // `horo://join/<target>[?via=...]`
+    if let Some(rest) = trimmed.strip_prefix("horo://").or_else(|| trimmed.strip_prefix("HORO://")) {
+        let rest = rest.trim_start_matches('/');
+        let rest = rest.strip_prefix("join/").unwrap_or(rest);
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        extract_query_via(query, &mut push_via);
+        let target = decode(path.trim_matches('/'));
+        if target.starts_with('!') || target.starts_with('#') {
+            return Some((target, via));
+        }
+        return None;
+    }
+
+    // `matrix:r/<alias>` or `matrix:roomid/<id>` (MSC2312)
+    if let Some(rest) = trimmed.strip_prefix("matrix:").or_else(|| trimmed.strip_prefix("MATRIX:")) {
+        let rest = rest.trim_start_matches('/');
+        let (path, query) = rest.split_once('?').unwrap_or((rest, ""));
+        extract_query_via(query, &mut push_via);
+        if let Some(alias) = path.strip_prefix("r/") {
+            let alias = decode(alias.split('/').next().unwrap_or(""));
+            if !alias.is_empty() {
+                return Some((if alias.starts_with('#') { alias } else { format!("#{alias}") }, via));
+            }
+        } else if let Some(id) = path.strip_prefix("roomid/") {
+            let id = decode(id.split('/').next().unwrap_or(""));
+            if !id.is_empty() {
+                return Some((if id.starts_with('!') { id } else { format!("!{id}") }, via));
+            }
+        }
+        return None;
+    }
+
+    // `https://<host>/#/<target>[?via=...]` (matrix.to, Element, custom homeserver link)
+    if let Ok(url) = url::Url::parse(trimmed) {
+        let host = url.host_str().map(str::to_owned);
+        if let Some(q) = url.query() {
+            extract_query_via(q, &mut push_via);
+        }
+        let candidate = url
+            .fragment()
+            .map(|f| f.trim_start_matches('/'))
+            .filter(|f| !f.is_empty())
+            .or_else(|| {
+                let p = url.path().trim_start_matches('/');
+                (!p.is_empty()).then_some(p)
+            })?;
+        let (path, query) = candidate.split_once('?').unwrap_or((candidate, ""));
+        extract_query_via(query, &mut push_via);
+        // Strip leading `room/` if an Element-style `/#/room/!id` URL was pasted.
+        let path = path.strip_prefix("room/").unwrap_or(path);
+        let seg = path.split('/').next().unwrap_or("");
+        let target = decode(seg);
+        if target.starts_with('!') || target.starts_with('#') {
+            // For v12 room IDs (no `:domain`), use the link's host as a `via`
+            // fallback unless it's the generic `matrix.to` redirector.
+            drop(push_via);
+            if target.starts_with('!')
+                && !target.contains(':')
+                && via.is_empty()
+                && let Some(h) = host
+                && h != "matrix.to"
+                && !h.trim().is_empty()
+            {
+                via.push(h);
+            }
+            return Some((target, via));
+        }
+    }
+
+    None
+}
+
 /// `via` matters for a room ID on another homeserver: ours has never heard of
 /// it and needs to be told whom to ask. An alias carries its own answer, which
 /// the server resolves during the join.
 pub async fn join(core: &MatrixCore, alias_or_id: &str, via: &[String]) -> Result<String> {
     use matrix_sdk::{config::RequestConfig, ruma::api::client::membership::join_room_by_id_or_alias};
 
-    let target = matrix_sdk::ruma::RoomOrAliasId::parse(alias_or_id.trim())?;
-    let servers = super::directory::parse_via(via);
+    let (parsed_target, mut merged_via) = match parse_join_target(alias_or_id) {
+        Some((t, v)) => (t, v),
+        None => (alias_or_id.trim().to_owned(), Vec::new()),
+    };
+    for s in via {
+        if !merged_via.iter().any(|v| v == s) {
+            merged_via.push(s.clone());
+        }
+    }
+
+    let target = matrix_sdk::ruma::RoomOrAliasId::parse(parsed_target.as_str())?;
+    let servers = super::directory::parse_via(&merged_via);
 
     // The slow part, sent by hand so it can have a long timeout of its own
     // rather than raising it for every request. No retries: the server keeps
@@ -1388,5 +1531,33 @@ mod room_type_tests {
         // Spaces have their own flag and their own rail; classifying them as
         // storage here would take them out of both.
         assert!(!is_utility_room_type(Some("m.space")));
+    }
+
+    #[test]
+    fn parses_invite_links_and_addresses() {
+        assert_eq!(
+            parse_join_target("https://m.uwu.lt/#/!tHiLP8bmfunepCDWy17dZ13wLUCLONkyQB6zvHBwsY4"),
+            Some(("!tHiLP8bmfunepCDWy17dZ13wLUCLONkyQB6zvHBwsY4".into(), vec!["m.uwu.lt".into()]))
+        );
+        assert_eq!(
+            parse_join_target("https://matrix.to/#/%23uwu%3Am.uwu.lt?via=m.uwu.lt"),
+            Some(("#uwu:m.uwu.lt".into(), vec!["m.uwu.lt".into()]))
+        );
+        assert_eq!(
+            parse_join_target("horo://join/!abc:m.uwu.lt?via=m.uwu.lt"),
+            Some(("!abc:m.uwu.lt".into(), vec!["m.uwu.lt".into()]))
+        );
+        assert_eq!(
+            parse_join_target("matrix:r/uwu:m.uwu.lt"),
+            Some(("#uwu:m.uwu.lt".into(), vec![]))
+        );
+        assert_eq!(
+            parse_join_target("matrix:roomid/abc:m.uwu.lt?via=m.uwu.lt"),
+            Some(("!abc:m.uwu.lt".into(), vec!["m.uwu.lt".into()]))
+        );
+        assert_eq!(
+            parse_join_target("#uwu:m.uwu.lt"),
+            Some(("#uwu:m.uwu.lt".into(), vec![]))
+        );
     }
 }

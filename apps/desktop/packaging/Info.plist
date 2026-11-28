@@ -23,5 +23,19 @@
 	<!-- For a LiveKit server on your own network. -->
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>horo needs local network access to reach a voice server on your network.</string>
+
+	<!-- Deep links: horo://join/... and matrix:r/... / matrix:roomid/... -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Horo Invite Link</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>horo</string>
+				<string>matrix</string>
+			</array>
+		</dict>
+	</array>
 </dict>
 </plist>

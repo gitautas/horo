@@ -1727,6 +1727,8 @@ impl SpaceSettings {
         let fallback_host = (!space_host.is_empty()).then_some(space_host.as_str()).or((!domain.is_empty()).then_some(domain.as_str()));
         let link = spaces::space_invite_url((!live_base.is_empty()).then_some(live_base.as_str()), &address, fallback_host);
         let copy_link = link.clone();
+        let horo_link = format!("horo://join/{address}");
+        let copy_horo_link = horo_link.clone();
 
         let rules = [
             ("invite", "invite only", "only people who are invited can join this space."),
@@ -1831,6 +1833,17 @@ impl SpaceSettings {
                                     this.copied_link = true;
                                     cx.notify();
                                 })),
+                            )
+                            .child(
+                                Button::new("copy-horo-link")
+                                    .ghost()
+                                    .small()
+                                    .label("horo://")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(copy_horo_link.clone()));
+                                        this.copied_link = true;
+                                        cx.notify();
+                                    })),
                             ),
                     ),
             )

@@ -1206,6 +1206,18 @@ impl Shell {
         cx.notify();
     }
 
+    fn open_join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let create = cx.new(|cx| CreateRoom::new_join(store, window, cx));
+        cx.subscribe(&create, |this, _, _: &Closed, cx| {
+            this.create = None;
+            cx.notify();
+        })
+        .detach();
+        self.create = Some(create);
+        cx.notify();
+    }
+
     fn open_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.quick_switcher.is_some() {
             self.quick_switcher = None;
@@ -1826,13 +1838,16 @@ impl Shell {
             }
         }
         if groups.is_empty() {
-            let show_create = search.trim().is_empty() && self.filter == Filter::All && !rooms.is_empty();
+            let synced = matches!(self.store.read(cx).sync, Some(SyncState::Running));
+            let show_create = search.trim().is_empty() && self.filter == Filter::All && (!rooms.is_empty() || synced);
             let empty = if !search.trim().is_empty() {
                 "nothing matches that~".to_owned()
             } else if self.filter != Filter::All {
                 format!("no {} rooms right now", filter_name(self.filter))
-            } else if rooms.is_empty() {
+            } else if rooms.is_empty() && !synced {
                 "loading rooms…".to_owned()
+            } else if rooms.is_empty() {
+                "no rooms yet~".to_owned()
             } else if open_space.is_some() {
                 "nothing here yet — this space has no rooms you've joined".to_owned()
             } else {
@@ -2315,13 +2330,16 @@ impl Shell {
                 )
         });
         let in_thread = self.store.read(cx).thread.is_some();
-        let waiting = {
-            let rooms = &self.store.read(cx).rooms;
-            if rooms.is_empty() {
-                "still syncing your rooms…".to_owned()
+        let (waiting, empty_account) = {
+            let s = self.store.read(cx);
+            let synced = matches!(s.sync, Some(SyncState::Running));
+            if s.rooms.is_empty() && !synced {
+                ("still syncing your rooms…".to_owned(), false)
+            } else if s.rooms.is_empty() {
+                ("you haven't joined any rooms or spaces yet".to_owned(), true)
             } else {
-                let count = rooms.iter().filter(|r| !r.is_space && !r.is_utility).count();
-                format!("{count} rooms waiting for you")
+                let count = s.rooms.iter().filter(|r| !r.is_space && !r.is_utility).count();
+                (format!("{count} rooms waiting for you"), false)
             }
         };
         let body = match (&room, &self.timeline) {
@@ -2351,8 +2369,36 @@ impl Shell {
                         .justify_center()
                         .child(voice::icon("icons/messages-square.svg").size(zpx(34.)).text_color(palette.text_tertiary)),
                 )
-                .child(div().font_family(palette.heading_font.clone()).font_weight(FontWeight::EXTRA_BOLD).text_size(heading(19.)).text_color(palette.text_secondary).child("pick a room~"))
-                .child(div().text_size(text(13.)).child(waiting)),
+                .child(
+                    div()
+                        .font_family(palette.heading_font.clone())
+                        .font_weight(FontWeight::EXTRA_BOLD)
+                        .text_size(heading(19.))
+                        .text_color(palette.text_secondary)
+                        .child(if empty_account { "welcome to horo~" } else { "pick a room~" }),
+                )
+                .child(div().text_size(text(13.)).child(waiting))
+                .when(empty_account, |col| {
+                    col.child(
+                        h_flex()
+                            .mt(space(6.))
+                            .gap(space(8.))
+                            .child(
+                                Button::new("empty-join-link")
+                                    .primary()
+                                    .small()
+                                    .label("join by invite link")
+                                    .on_click(cx.listener(|this, _, window, cx| this.open_join(window, cx))),
+                            )
+                            .child(
+                                Button::new("empty-explore-spaces")
+                                    .ghost()
+                                    .small()
+                                    .label("explore spaces")
+                                    .on_click(cx.listener(|this, _, window, cx| this.open_explore(window, cx))),
+                            ),
+                    )
+                }),
         };
         v_flex()
             .flex_1()

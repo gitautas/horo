@@ -61,14 +61,18 @@ impl EventEmitter<Closed> for CreateRoom {}
 
 impl CreateRoom {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> CreateRoom {
-        Self::with_kind(store, CreateKind::Text, window, cx)
+        Self::with_kind(store, CreateKind::Text, Mode::Create, window, cx)
     }
 
     pub fn new_space(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> CreateRoom {
-        Self::with_kind(store, CreateKind::Space, window, cx)
+        Self::with_kind(store, CreateKind::Space, Mode::Create, window, cx)
     }
 
-    fn with_kind(store: Entity<Store>, kind: CreateKind, window: &mut Window, cx: &mut Context<Self>) -> CreateRoom {
+    pub fn new_join(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> CreateRoom {
+        Self::with_kind(store, CreateKind::Text, Mode::Join, window, cx)
+    }
+
+    fn with_kind(store: Entity<Store>, kind: CreateKind, mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> CreateRoom {
         let input = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_owned();
             let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
@@ -78,19 +82,23 @@ impl CreateRoom {
         let name = input(if kind == CreateKind::Space { "our hangout" } else { "movie night" }, window, cx);
         let topic = input("optional~", window, cx);
         let alias = input(if kind == CreateKind::Space { "our-hangout" } else { "movie-night" }, window, cx);
-        let address = input("#room:server.tld", window, cx);
+        let address = input("invite link, #alias:server, or !roomid", window, cx);
         cx.subscribe_in(&address, window, |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.join(cx);
             }
         })
         .detach();
-        name.update(cx, |s, cx| s.focus(window, cx));
+        if mode == Mode::Join {
+            address.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            name.update(cx, |s, cx| s.focus(window, cx));
+        }
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         CreateRoom {
             store,
             focus: cx.focus_handle(),
-            mode: Mode::Create,
+            mode,
             busy: false,
             error: None,
             kind,
@@ -149,7 +157,7 @@ impl CreateRoom {
             let state = backend.state.clone();
             async move { rooms::join(&*state.core().await?, &address, &[]).await }
         });
-        self.finish(task, false, false, |room_id: &String| (room_id.clone(), None), cx);
+        self.finish(task, true, false, |room_id: &String| (room_id.clone(), None), cx);
     }
 
     /// Wait for the room or space to reach the list (sync brings it; opening one
@@ -169,21 +177,25 @@ impl CreateRoom {
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
+            let mut is_space_result = open_as_space;
             if let Ok((room_id, _)) = &outcome {
                 if refresh_spaces {
                     let _ = store.update(cx, |s, cx| s.refresh_spaces_now(cx));
                 }
                 for _ in 0..(5000 / 120) {
-                    let there = store
+                    let (found_space, found_room) = store
                         .update(cx, |s, _| {
-                            if open_as_space {
-                                s.spaces.iter().any(|sp| sp.id == *room_id)
-                            } else {
-                                s.rooms.iter().any(|r| r.id == *room_id)
-                            }
+                            (
+                                s.spaces.iter().any(|sp| sp.id == *room_id),
+                                s.rooms.iter().any(|r| r.id == *room_id && !r.is_space),
+                            )
                         })
-                        .unwrap_or(true);
-                    if there {
+                        .unwrap_or((open_as_space, !open_as_space));
+                    if found_space {
+                        is_space_result = true;
+                        break;
+                    }
+                    if !open_as_space && found_room {
                         break;
                     }
                     cx.background_executor().timer(Duration::from_millis(120)).await;
@@ -193,7 +205,7 @@ impl CreateRoom {
                 this.busy = false;
                 match outcome {
                     Ok((room_id, warning)) => {
-                        if open_as_space {
+                        if is_space_result {
                             this.store.update(cx, |s, cx| s.open_space(Some(room_id), cx));
                         } else {
                             this.store.update(cx, |s, cx| s.open_room(room_id, cx));

@@ -19,8 +19,18 @@ fn main() {
         horo_core::matrix::session::use_file_storage();
     }
 
+    let cli_urls: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a.starts_with("horo://") || a.starts_with("matrix:"))
+        .collect();
+    if !cli_urls.is_empty() {
+        horo_ui::queue_deep_links(cli_urls);
+    }
+
     let backend = horo_ui::Backend::new(horo_ui::Backend::default_data_dir()).expect("a tokio runtime");
-    gpui_platform::application().with_assets(horo_ui::assets()).run(|cx| {
+    let app = gpui_platform::application().with_assets(horo_ui::assets());
+    app.on_open_urls(|urls| horo_ui::queue_deep_links(urls));
+    app.run(|cx| {
         horo_ui::init(backend, cx);
         if let Err(e) = horo_ui::open_window(cx) {
             eprintln!("horo: couldn't open a window: {e}");

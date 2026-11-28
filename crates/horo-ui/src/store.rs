@@ -142,6 +142,8 @@ pub struct Store {
     space_profiles_asked: HashSet<String>,
     /// Cached full profile + user context for profile cards, keyed by user ID.
     profile_card_cache: HashMap<String, CachedProfileCard>,
+    /// A deep-link URL (`horo://…` / `matrix:…`) received before sign-in completed.
+    pending_deep_link: Option<String>,
     /// Unsent composer drafts, keyed by room ID (or `room_id/thread_root`).
     pub drafts: HashMap<String, String>,
 }
@@ -410,6 +412,7 @@ impl Store {
             space_profiles: HashMap::new(),
             space_profiles_asked: HashSet::new(),
             profile_card_cache: HashMap::new(),
+            pending_deep_link: None,
             drafts: HashMap::new(),
         };
         // The saved look and zoom, before anything is drawn.
@@ -418,6 +421,7 @@ impl Store {
         crate::theme::apply(&store.prefs.appearance(), Some(&data_dir), cx);
         store.pump_events(cx);
         store.watch_idle(cx);
+        store.watch_deep_links(cx);
         // Quitting mid-call leaves it properly: otherwise our membership
         // sits there and others see us in the call for hours.
         cx.on_app_quit(|store, cx| {
@@ -722,6 +726,9 @@ impl Store {
             self.profiles.insert(info.user_id.clone(), Known { name: info.display_name.clone(), avatar: info.avatar_url.clone() });
         }
         self.set_phase(Phase::SignedIn(info), cx);
+        if let Some(url) = self.pending_deep_link.take() {
+            self.handle_deep_link(url, cx);
+        }
         let backend = Backend::global(cx);
         let task = backend.run({
             let state = backend.state.clone();
@@ -1226,6 +1233,84 @@ impl Store {
 
     pub fn invalidate_profile_card(&mut self, user_id: &str) {
         self.profile_card_cache.remove(user_id);
+    }
+
+    fn watch_deep_links(&mut self, cx: &mut Context<Self>) {
+        let (queued, mut rx) = crate::take_deep_link_receiver();
+        for url in queued {
+            self.handle_deep_link(url, cx);
+        }
+        cx.spawn(async move |this, cx| {
+            while let Some(url) = rx.recv().await {
+                if this.update(cx, |store, cx| store.handle_deep_link(url, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Handle an incoming `horo://` or `matrix:` invite link. If we're not
+    /// signed in yet, hold onto it until sign-in completes.
+    pub fn handle_deep_link(&mut self, url: String, cx: &mut Context<Self>) {
+        if horo_core::matrix::rooms::parse_join_target(&url).is_none() {
+            return;
+        }
+        if !matches!(self.phase, Phase::SignedIn(_)) {
+            self.pending_deep_link = Some(url);
+            return;
+        }
+        self.show_banner(Tone::Info, "joining from invite link…", cx);
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let state = backend.state.clone();
+            async move { rooms::join(&*state.core().await?, &url, &[]).await }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = match task.await {
+                Ok(Ok(room_id)) => Ok(room_id),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            match outcome {
+                Ok(room_id) => {
+                    let _ = this.update(cx, |s, cx| s.refresh_spaces_now(cx));
+                    let mut is_space = false;
+                    for _ in 0..(5000 / 120) {
+                        let (found_space, found_room) = this
+                            .update(cx, |s, _| {
+                                (
+                                    s.spaces.iter().any(|sp| sp.id == room_id),
+                                    s.rooms.iter().any(|r| r.id == room_id && !r.is_space),
+                                )
+                            })
+                            .unwrap_or((false, false));
+                        if found_space {
+                            is_space = true;
+                            break;
+                        }
+                        if found_room {
+                            break;
+                        }
+                        cx.background_executor().timer(Duration::from_millis(120)).await;
+                    }
+                    let _ = this.update(cx, |s, cx| {
+                        if is_space {
+                            s.open_space(Some(room_id), cx);
+                        } else {
+                            s.open_room(room_id, cx);
+                        }
+                        s.show_banner(Tone::Info, "joined!", cx);
+                    });
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |s, cx| {
+                        s.show_banner(Tone::Error, format!("couldn't join from invite link: {e}"), cx);
+                    });
+                }
+            }
+        })
+        .detach();
     }
 
     /// We've told the server we're away (idle).
