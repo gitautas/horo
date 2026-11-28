@@ -1250,6 +1250,15 @@ impl Engine {
                 if let Err(e) = self.link.publisher.accept_answer(&answer.sdp).await {
                     return Err(Trouble::Rejoin(format!("publisher answer: {e}")));
                 }
+                // Any initial keyframe encoded before this Answer arrived was
+                // dropped while the track had no negotiated VP8 payload type;
+                // force a fresh keyframe now so LiveKit's DownTrack starts
+                // forwarding immediately instead of waiting for `kf_max_dist`.
+                for out in &self.outgoing {
+                    if out.on.load(Ordering::Relaxed) && out.mid.is_some() {
+                        out.keyframe.store(true, Ordering::Relaxed);
+                    }
+                }
                 // After a rejoin, republish one queued track per completed
                 // offer/answer round-trip so we never have two overlapping offers.
                 if let Some(source) = self.pending_republish.first().copied() {

@@ -406,11 +406,11 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           room_enc=$(jq -rn --arg r "$room" '$r | @uri')
           # Accept a pending invite (or join a public room) if not already a member.
-          curl -sS -X POST \
+          join_resp=$(curl -sS -X POST \
             "${base}/_matrix/client/v3/rooms/${room_enc}/join" \
             -H "Authorization: Bearer ${token}" \
             -H "Content-Type: application/json" \
-            -d '{}' >/dev/null || true
+            -d '{}' || true)
           txn="horo-release-${version}-$(date +%s)"
           payload=$(jq -n --arg version "$version" '{
             msgtype: "m.notice",
@@ -424,6 +424,6 @@ jobs:
             -d "${payload}"; then
             echo ""
             who=$(curl -sS "${base}/_matrix/client/v3/account/whoami" -H "Authorization: Bearer ${token}" | jq -r '.user_id // "unknown"')
-            echo "Failed to post to ${room} as ${who}. Check that ${who} is joined to the room and has permission to send messages." >&2
+            echo "Failed to post to ${room} as ${who} (join response: ${join_resp})." >&2
             exit 1
           fi

@@ -77,6 +77,9 @@ pub struct VideoFeed {
     encoders: Vec<Option<Vp8Encoder>>,
     started: Instant,
     last: Option<Instant>,
+    /// Last wall-clock time a keyframe was forced, so slow encoders (< 30 fps)
+    /// still emit a keyframe every few seconds rather than waiting 90 frames.
+    last_keyframe: Option<Instant>,
     packets: mpsc::UnboundedSender<VideoPacket>,
     /// The track is on in the call (pictures pushed while it's off are
     /// dropped).
@@ -97,7 +100,7 @@ impl VideoFeed {
             Source::Camera => super::CAMERA_LAYERS.len(),
             Source::Screen => 1,
         };
-        VideoFeed { source, profile, encoders: (0..layers).map(|_| None).collect(), started: Instant::now(), last: None, packets, on, keyframe }
+        VideoFeed { source, profile, encoders: (0..layers).map(|_| None).collect(), started: Instant::now(), last: None, last_keyframe: None, packets, on, keyframe }
     }
 
     /// The bitrate for a picture size, in proportion to a reference (with
@@ -137,7 +140,8 @@ impl VideoFeed {
             Source::Screen => vec![(frame, None)],
         };
         // All layers key together: a viewer switched between them needs one.
-        let mut keyframe = self.keyframe.swap(false, Ordering::Relaxed) || self.encoders.iter().any(Option::is_none);
+        let periodic_key = self.last_keyframe.is_none_or(|at| now.duration_since(at) >= MAX_KEYFRAME_INTERVAL);
+        let mut keyframe = self.keyframe.swap(false, Ordering::Relaxed) || self.encoders.iter().any(Option::is_none) || periodic_key;
         for (i, (layer, rid)) in layers.into_iter().enumerate() {
             if self.encoders[i].as_ref().is_none_or(|e| e.size() != (layer.width, layer.height)) {
                 match Vp8Encoder::new(layer.width, layer.height, self.bitrate(layer.width, layer.height)) {
@@ -159,12 +163,19 @@ impl VideoFeed {
                 Err(e) => tracing::warn!("{:?} ({rid:?}): {e}", self.source),
             }
         }
+        if keyframe {
+            self.last_keyframe = Some(now);
+        }
     }
 }
 
 /// The least time between two keyframe requests on one track: a sender
 /// asked again before it could answer just wastes bandwidth.
 const KEYFRAME_EVERY: Duration = Duration::from_millis(500);
+
+/// Wall-clock ceiling between outgoing keyframes so slow encoders (< 30 fps)
+/// still let new viewers lock on quickly instead of waiting for `kf_max_dist`.
+const MAX_KEYFRAME_INTERVAL: Duration = Duration::from_secs(3);
 
 /// A decoded picture, numbered so a view can tell a new one from the one
 /// it already drew.
