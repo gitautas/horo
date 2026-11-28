@@ -389,12 +389,15 @@ jobs:
       # Configure MATRIX_HOMESERVER, MATRIX_ROOM_ID, and MATRIX_ACCESS_TOKEN
       # in GitHub Actions secrets to enable.
       - name: Announce release to Matrix
-        if: ${{ secrets.MATRIX_HOMESERVER != '' && secrets.MATRIX_ROOM_ID != '' && secrets.MATRIX_ACCESS_TOKEN != '' }}
         env:
           MATRIX_HOMESERVER: ${{ secrets.MATRIX_HOMESERVER }}
           MATRIX_ROOM_ID: ${{ secrets.MATRIX_ROOM_ID }}
           MATRIX_ACCESS_TOKEN: ${{ secrets.MATRIX_ACCESS_TOKEN }}
         run: |
+          if [ -z "${MATRIX_HOMESERVER}" ] || [ -z "${MATRIX_ROOM_ID}" ] || [ -z "${MATRIX_ACCESS_TOKEN}" ]; then
+            echo "MATRIX_* secrets not configured; skipping Matrix announcement."
+            exit 0
+          fi
           version="${GITHUB_REF_NAME#v}"
           base="${MATRIX_HOMESERVER%/}"
           room_enc=$(jq -rn --arg r "$MATRIX_ROOM_ID" '$r | @uri')
