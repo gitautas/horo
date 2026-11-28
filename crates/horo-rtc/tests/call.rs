@@ -160,7 +160,7 @@ async fn participant(server: &Server, room: &str, identity: &str, role: Role, co
             event = signal_events.recv() => match event.expect("signal events") {
                 SignalEvent::Answer(answer) => publisher.accept_answer(&answer.sdp).await.expect("accept answer"),
                 SignalEvent::Offer(offer) => {
-                    let answer = subscriber.accept_offer(&offer.sdp).await.expect("answer");
+                    let answer = subscriber.accept_offer(&offer.sdp, Vec::new()).await.expect("answer");
                     signal.answer(answer, offer.id).unwrap();
                 }
                 SignalEvent::Candidate { target: Target::Publisher, candidate } => publisher.add_remote_candidate(&candidate).unwrap(),
