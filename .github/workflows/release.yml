@@ -395,21 +395,35 @@ jobs:
           MATRIX_ROOM_ID: ${{ secrets.MATRIX_ROOM_ID }}
           MATRIX_ACCESS_TOKEN: ${{ secrets.MATRIX_ACCESS_TOKEN }}
         run: |
-          if [ -z "${MATRIX_HOMESERVER}" ] || [ -z "${MATRIX_ROOM_ID}" ] || [ -z "${MATRIX_ACCESS_TOKEN}" ]; then
+          base="$(printf '%s' "${MATRIX_HOMESERVER}" | tr -d '[:space:]')"
+          base="${base%/}"
+          room="$(printf '%s' "${MATRIX_ROOM_ID}" | tr -d '[:space:]')"
+          token="$(printf '%s' "${MATRIX_ACCESS_TOKEN}" | tr -d '[:space:]')"
+          if [ -z "${base}" ] || [ -z "${room}" ] || [ -z "${token}" ]; then
             echo "MATRIX_* secrets not configured; skipping Matrix announcement."
             exit 0
           fi
           version="${GITHUB_REF_NAME#v}"
-          base="${MATRIX_HOMESERVER%/}"
-          room_enc=$(jq -rn --arg r "$MATRIX_ROOM_ID" '$r | @uri')
+          room_enc=$(jq -rn --arg r "$room" '$r | @uri')
+          # Accept a pending invite (or join a public room) if not already a member.
+          curl -sS -X POST \
+            "${base}/_matrix/client/v3/rooms/${room_enc}/join" \
+            -H "Authorization: Bearer ${token}" \
+            -H "Content-Type: application/json" \
+            -d '{}' >/dev/null || true
           txn="horo-release-${version}-$(date +%s)"
           payload=$(jq -n --arg version "$version" '{
             msgtype: "m.notice",
             body: ("horo v" + $version + " is now available!"),
             "im.horo.release": { version: $version }
           }')
-          curl --fail-with-body -sS -X PUT \
+          if ! curl --fail-with-body -sS -X PUT \
             "${base}/_matrix/client/v3/rooms/${room_enc}/send/m.room.message/${txn}" \
-            -H "Authorization: Bearer ${MATRIX_ACCESS_TOKEN}" \
+            -H "Authorization: Bearer ${token}" \
             -H "Content-Type: application/json" \
-            -d "${payload}"
+            -d "${payload}"; then
+            echo ""
+            who=$(curl -sS "${base}/_matrix/client/v3/account/whoami" -H "Authorization: Bearer ${token}" | jq -r '.user_id // "unknown"')
+            echo "Failed to post to ${room} as ${who}. Check that ${who} is joined to the room and has permission to send messages." >&2
+            exit 1
+          fi
