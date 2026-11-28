@@ -389,6 +389,7 @@ jobs:
       # Configure MATRIX_HOMESERVER, MATRIX_ROOM_ID, and MATRIX_ACCESS_TOKEN
       # in GitHub Actions secrets to enable.
       - name: Announce release to Matrix
+        continue-on-error: true
         env:
           MATRIX_HOMESERVER: ${{ secrets.MATRIX_HOMESERVER }}
           MATRIX_ROOM_ID: ${{ secrets.MATRIX_ROOM_ID }}

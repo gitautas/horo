@@ -18,9 +18,9 @@ matrix but only uploads the bundles as run artifacts.
 |---|---|---|
 | macOS (Apple Silicon, Intel) | `.dmg` | `.app.tar.gz` |
 | Windows x64 | `-setup.exe` (NSIS, per user) | the same installer |
-| Linux x64, arm64 | `.AppImage`, `.deb` | the `.AppImage` |
+| Linux x64, arm64 | `.AppImage`, `.deb` | the `.AppImage` or `.deb` (via `pkexec`) |
 
-A `.deb` install doesn't update itself: the app links to the release page.
+Dev builds, Flatpak/AUR installs, and read-only AppImages don't update themselves: the app links to the release page.
 
 ## Updates
 

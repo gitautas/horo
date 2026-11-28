@@ -24,10 +24,9 @@ including on Linux where WebKitGTK previously couldn't place calls at all.
 
 ## Updating
 
-The macOS, Windows and AppImage builds update themselves: they check on launch
-and offer the new version in-app. A `.deb` is owned by your package manager
-rather than by horo, so those builds tell you a release is out and send you back
-here instead.
+Installed apps on macOS, Windows, and Linux (AppImage and `.deb`, via `pkexec`)
+update themselves: they check on launch and install minisign-verified releases
+in-app.
 
 This release is **desktop only** (macOS, Windows, Linux).
 
@@ -55,7 +54,7 @@ runs under emulation.
 ### Linux — `.deb` / `.AppImage` (x86_64 `amd64` and arm64 `aarch64`)
 
 - **AppImage:** `chmod +x horo_*.AppImage`, then run it. No installation needed.
-- **deb:** requires Ubuntu 22.04+ / Debian 12+:
+- **deb:** requires Ubuntu 24.04+ (glibc 2.39+) or equivalent distro with
+  Vulkan, PipeWire, and `xdg-desktop-portal`:
   `sudo apt install ./horo_*.deb`
-- Known gap: **voice calls do not work on Linux yet** (WebKitGTK's WebRTC support
-  is not enabled by the app). Everything else, including E2EE messaging, works.
+- Native voice, camera, and screen sharing work on Wayland and X11 via PipeWire.

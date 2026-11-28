@@ -212,8 +212,8 @@ impl Vp8Encoder {
             cfg.rc_min_quantizer = 4;
             cfg.rc_max_quantizer = 56;
             cfg.rc_dropframe_thresh = 25;
-            // A keyframe at least every few seconds, more on request.
-            cfg.kf_max_dist = 3000;
+            // `kf_max_dist` is in frames (not milliseconds): 90 frames ≈ 3s at 30fps.
+            cfg.kf_max_dist = 90;
             let code = ffi::vpx_codec_enc_init_ver(&mut *ctx, iface, &cfg, 0, ffi::VPX_ENCODER_ABI_VERSION as i32);
             check("encoder", &ctx, code)?;
             // Faster than the default, as real-time video wants.

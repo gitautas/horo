@@ -191,12 +191,30 @@ fn run(source: Source, max: (u32, u32), on_frame: OnFrame, quit: pw::channel::Re
         .register()
         .map_err(|e| fail("couldn't listen to the stream", e))?;
 
-    // A camera is asked for no more than `max`; a screen comes at its own
-    // size (the portal won't scale it) and is shrunk as it's converted.
+    // A camera is asked for no more than `max`; prefer >= 640×360 first so
+    // PipeWire doesn't fall back to 160×120 when a 4:3 webcam doesn't list
+    // exact 1280×720, then fall back to smaller sizes if needed. A screen
+    // comes at its own size (the portal won't scale it) and is shrunk on convert.
     let default = spa::utils::Rectangle { width: max.0, height: max.1 };
-    let ceiling = if role == "Camera" { default } else { spa::utils::Rectangle { width: 8192, height: 8192 } };
-    let format = format_pod(formats, default, ceiling);
-    let mut params = [spa::pod::Pod::from_bytes(&format).ok_or("couldn't describe the formats")?];
+    let format_bytes: Vec<Vec<u8>> = if role == "Camera" {
+        let vga = spa::utils::Rectangle { width: 640, height: 480 };
+        vec![
+            format_pod(formats, spa::utils::Rectangle { width: 640, height: 360 }, default, default),
+            format_pod(formats, spa::utils::Rectangle { width: 320, height: 240 }, vga, default),
+            format_pod(formats, spa::utils::Rectangle { width: 1, height: 1 }, vga, default),
+        ]
+    } else {
+        vec![format_pod(
+            formats,
+            spa::utils::Rectangle { width: 1, height: 1 },
+            default,
+            spa::utils::Rectangle { width: 8192, height: 8192 },
+        )]
+    };
+    let mut params: Vec<&spa::pod::Pod> = format_bytes
+        .iter()
+        .map(|b| spa::pod::Pod::from_bytes(b).ok_or("couldn't describe the formats"))
+        .collect::<Result<_, _>>()?;
     let node = match target {
         Some(Target::Node(node)) => Some(node),
         _ => None,
@@ -244,13 +262,18 @@ const SCREEN_FORMATS: &[VideoFormat] = &[
     VideoFormat::I420,
 ];
 
-/// The EnumFormat parameter: raw video in one of `formats`, `default` in
-/// size (up to `max`), about 30 pictures a second.
-fn format_pod(formats: &[VideoFormat], default: spa::utils::Rectangle, max: spa::utils::Rectangle) -> Vec<u8> {
+/// The EnumFormat parameter: raw video in one of `formats`, `min..=max` in
+/// size (preferring `default`), about 30 pictures a second.
+fn format_pod(
+    formats: &[VideoFormat],
+    min: spa::utils::Rectangle,
+    default: spa::utils::Rectangle,
+    max: spa::utils::Rectangle,
+) -> Vec<u8> {
     use spa::{
         param::format::{FormatProperties, MediaSubtype, MediaType},
         pod::{ChoiceValue, Object, Property, PropertyFlags, Value, serialize::PodSerializer},
-        utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, Rectangle, SpaTypes},
+        utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Id, SpaTypes},
     };
     let id = |value: u32| Value::Id(Id(value));
     let property = |key: FormatProperties, value: Value| Property { key: key.as_raw(), flags: PropertyFlags::empty(), value };
@@ -271,7 +294,7 @@ fn format_pod(formats: &[VideoFormat], default: spa::utils::Rectangle, max: spa:
                 FormatProperties::VideoSize,
                 Value::Choice(ChoiceValue::Rectangle(Choice(
                     ChoiceFlags::empty(),
-                    ChoiceEnum::Range { default, min: Rectangle { width: 1, height: 1 }, max },
+                    ChoiceEnum::Range { default, min, max },
                 ))),
             ),
             property(

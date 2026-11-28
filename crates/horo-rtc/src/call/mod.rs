@@ -1220,11 +1220,13 @@ impl Engine {
             }
             SignalEvent::Offer(offer) => {
                 let incoming = video::owners(&offer.sdp);
+                let mut reset_mids = Vec::new();
                 for (mid, owner) in &incoming {
                     if self.owners.get(mid).is_some_and(|prev| prev != owner) {
                         // LiveKit reused a `mid` for a new track (e.g. after a
                         // participant rejoined); reset its VP8 decoder cleanly.
                         self.video.reset_mid(mid);
+                        reset_mids.push(mid.clone());
                     }
                 }
                 self.owners.extend(incoming);
@@ -1233,6 +1235,11 @@ impl Engine {
                     Err(e) => return Err(Trouble::Rejoin(format!("subscriber offer: {e}"))),
                 };
                 self.link.signal.answer(answer, offer.id).map_err(|e| lost("answering", &e))?;
+                // Proactively ask LiveKit for a keyframe on reused mids so
+                // DownTrack doesn't sit silently waiting for the next keyframe.
+                for mid_str in reset_mids {
+                    let _ = self.link.subscriber.request_keyframe(Mid::from(mid_str.as_str()));
+                }
             }
             SignalEvent::Candidate { target: Target::Publisher, candidate } => {
                 if let Err(e) = self.link.publisher.add_remote_candidate(&candidate) {
@@ -1415,6 +1422,10 @@ impl Engine {
                 self.on_ice();
             }
             PeerEvent::MediaAdded { mid, kind: MediaKind::Audio } => tracing::debug!("{}: remote audio on {mid}", self.identity),
+            PeerEvent::MediaAdded { mid, kind: MediaKind::Video } => {
+                tracing::debug!("{}: remote video on {mid}; requesting keyframe", self.identity);
+                let _ = self.link.subscriber.request_keyframe(mid);
+            }
             PeerEvent::Path { alive: false } if self.ever_connected && self.recovery.is_none() => {
                 return Err(Trouble::Lost(format!("nothing from the server for {PATH_TIMEOUT:?}"), ReconnectReason::RrSubscriberFailed));
             }
