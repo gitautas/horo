@@ -282,7 +282,12 @@ fn words(id: &str, inline: &Inline, colour: Hsla, rich_ctx: &RichContext, palett
         if let Some(user_id) = crate::rich::mentioned_user_id(href) {
             ranges.push(range.clone());
             targets.push(ClickTarget::Mention(user_id));
-        } else if href.starts_with("https://") || href.starts_with("http://") || href.starts_with("mailto:") {
+        } else if href.starts_with("https://")
+            || href.starts_with("http://")
+            || href.starts_with("mailto:")
+            || href.starts_with("horo://")
+            || href.starts_with("matrix:")
+        {
             ranges.push(range.clone());
             targets.push(ClickTarget::Url(href.clone()));
         }
@@ -294,7 +299,14 @@ fn words(id: &str, inline: &Inline, colour: Hsla, rich_ctx: &RichContext, palett
     let on_reveal = rich_ctx.on_reveal_spoiler.clone();
     let linked = InteractiveText::new(ElementId::Name(SharedString::from(id.to_owned())), styled).on_click(ranges, move |ix, window, cx| {
         match targets.get(ix) {
-            Some(ClickTarget::Url(href)) => cx.open_url(href),
+            Some(ClickTarget::Url(href)) => {
+                if horo_core::matrix::rooms::parse_join_target(href).is_some() {
+                    let link = href.clone();
+                    store.update(cx, |s, cx| s.handle_deep_link(link, cx));
+                } else {
+                    cx.open_url(href);
+                }
+            }
             Some(ClickTarget::Mention(user_id)) => {
                 let at = window.mouse_position();
                 let user_id = user_id.clone();

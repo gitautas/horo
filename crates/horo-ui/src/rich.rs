@@ -112,8 +112,9 @@ impl Inline {
         }
     }
 
-    /// Push `text`, turning bare `http://`, `https://` and `www.` URLs into
-    /// links unless we're already inside a link, mention or code span.
+    /// Push `text`, turning bare `http://`, `https://`, `www.` URLs and bare
+    /// Matrix user IDs (`@user:server.tld`) into clickable links/mentions
+    /// unless we're already inside a link, mention or code span.
     fn push_linkified(&mut self, text: &str, marks: Marks) {
         if marks.link || marks.mention || marks.code || text.is_empty() {
             self.push(text, marks);
@@ -121,16 +122,23 @@ impl Inline {
         }
         let mut cursor = 0;
         let bytes = text.as_bytes();
-        while let Some(at) = find_bare_url(bytes, cursor) {
-            // Find the end of the non-whitespace token (stopping before `<`).
+        while let Some(at) = find_bare_entity(bytes, cursor) {
+            // Find the end of the non-whitespace token (stopping before `<` or `"`).
             let mut end = at;
-            while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b'<' {
+            while end < bytes.len() && !bytes[end].is_ascii_whitespace() && !matches!(bytes[end], b'<' | b'"' | b'\'') {
                 end += 1;
             }
             // Respect UTF-8 char boundaries when slicing non-ASCII whitespace.
-            let token = text[at..end].split(|c: char| c.is_whitespace() || c == '<').next().unwrap_or("");
+            let token = text[at..end].split(|c: char| c.is_whitespace() || matches!(c, '<' | '"' | '\'')).next().unwrap_or("");
             let raw = trim_trailing_punctuation(token);
-            if let Some(href) = bare_url_href(raw) {
+            if let Some(uid) = bare_matrix_user(raw) {
+                self.push(&text[cursor..at], marks);
+                let link_start = self.text.len();
+                self.push(uid, Marks { mention: true, ..marks });
+                let link_end = self.text.len();
+                self.links.push((link_start..link_end, format!("https://matrix.to/#/{uid}")));
+                cursor = at + uid.len();
+            } else if let Some(href) = bare_url_href(raw) {
                 self.push(&text[cursor..at], marks);
                 let link_start = self.text.len();
                 self.push(raw, Marks { link: true, ..marks });
@@ -139,7 +147,7 @@ impl Inline {
                 cursor = at + raw.len();
             } else {
                 // Advance past the matched prefix so we don't spin on it.
-                let next = at + raw.len().max(4);
+                let next = at + raw.len().max(1);
                 let next = next.min(text.len());
                 // Ensure `next` is a char boundary before continuing.
                 let mut step = next;
@@ -367,7 +375,7 @@ fn collect_text(node: &NodeRef, out: &mut String) {
 
 /// Find the next byte index of `http://`, `https://`, or `www.` (ASCII
 /// case-insensitive) starting at or after `from`.
-fn find_bare_url(bytes: &[u8], mut from: usize) -> Option<usize> {
+fn find_bare_entity(bytes: &[u8], mut from: usize) -> Option<usize> {
     while from + 4 <= bytes.len() {
         let rest = &bytes[from..];
         if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case(b"https://") {
@@ -376,14 +384,45 @@ fn find_bare_url(bytes: &[u8], mut from: usize) -> Option<usize> {
         if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"http://") {
             return Some(from);
         }
+        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"horo://") {
+            return Some(from);
+        }
+        if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case(b"matrix:") {
+            return Some(from);
+        }
         if rest[..4].eq_ignore_ascii_case(b"www.")
             && (from == 0 || !matches!(bytes[from - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'.' | b'/'))
+        {
+            return Some(from);
+        }
+        if bytes[from] == b'@'
+            && (from == 0 || !matches!(bytes[from - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'@'))
         {
             return Some(from);
         }
         from += 1;
     }
     None
+}
+
+/// Validate a bare Matrix user ID (`@localpart:server.tld`).
+fn bare_matrix_user(raw: &str) -> Option<&str> {
+    let rest = raw.strip_prefix('@')?;
+    let (local, server) = rest.split_once(':')?;
+    if local.is_empty() || server.is_empty() {
+        return None;
+    }
+    if !local.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'=' | b'/' | b'+')) {
+        return None;
+    }
+    let host = server.split(':').next()?;
+    if !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+        return None;
+    }
+    if !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')) {
+        return None;
+    }
+    Some(raw)
 }
 
 /// Drop sentence punctuation and unmatched closing brackets from the end of a
@@ -421,6 +460,11 @@ fn trim_trailing_punctuation(url: &str) -> &str {
 fn bare_url_href(raw: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
+    }
+    if (raw.len() >= 7 && (raw[..7].eq_ignore_ascii_case("horo://") || raw[..7].eq_ignore_ascii_case("matrix:")))
+        && horo_core::matrix::rooms::parse_join_target(raw).is_some()
+    {
+        return Some(raw.to_owned());
     }
     let candidate = if raw.len() >= 4 && raw[..4].eq_ignore_ascii_case("www.") {
         format!("https://{raw}")
@@ -589,5 +633,14 @@ mod tests {
         assert_eq!(mentioned_user_id("https://matrix.to/#/@bob:x?via=x").as_deref(), Some("@bob:x"));
         assert_eq!(mentioned_user_id("https://matrix.to/#/%40alice%3Aexample.org").as_deref(), Some("@alice:example.org"));
         assert_eq!(mentioned_user_id("https://matrix.to/#/#room:x"), None);
+    }
+
+    #[test]
+    fn bare_matrix_user_ids_become_clickable_mentions() {
+        let p = linkify(r#"New user "@cd:m.uwu.lt" registered on this server."#);
+        assert_eq!(p.links, vec![(10..22, "https://matrix.to/#/@cd:m.uwu.lt".to_owned())]);
+        assert!(p.spans.iter().any(|(r, m)| *r == (10..22) && m.mention));
+        // Emails and non-domain `@foo:bar` are not falsely linkified.
+        assert!(linkify("email me at foo@bar.com or @notadomain:local").links.is_empty());
     }
 }

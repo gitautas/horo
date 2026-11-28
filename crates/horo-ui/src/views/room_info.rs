@@ -59,6 +59,8 @@ pub struct RoomInfo {
     pub room_id: String,
     /// `None` while loading.
     members: Option<Vec<RoomMemberDto>>,
+    /// Last `room.member_count` we loaded members for, so joins/leaves refresh live.
+    last_member_count: u64,
     /// The DM partner's profile, for the cover and bio.
     partner_profile: Option<ProfileDto>,
     error: Option<SharedString>,
@@ -68,8 +70,35 @@ pub struct RoomInfo {
 
 impl RoomInfo {
     pub fn new(store: Entity<Store>, room_id: String, cx: &mut Context<Self>) -> RoomInfo {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        let info = RoomInfo { store, room_id, members: None, partner_profile: None, error: None, shown: PAGE };
+        let initial_count = store
+            .read(cx)
+            .rooms
+            .iter()
+            .find(|r| r.id == room_id)
+            .map_or(0, |r| r.member_count);
+        cx.observe(&store, |this, store, cx| {
+            let count = store
+                .read(cx)
+                .rooms
+                .iter()
+                .find(|r| r.id == this.room_id)
+                .map_or(0, |r| r.member_count);
+            if count != this.last_member_count {
+                this.last_member_count = count;
+                this.load(cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        let info = RoomInfo {
+            store,
+            room_id,
+            members: None,
+            last_member_count: initial_count,
+            partner_profile: None,
+            error: None,
+            shown: PAGE,
+        };
         info.load(cx);
         info
     }
