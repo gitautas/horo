@@ -414,6 +414,7 @@ impl Call {
             recovery: None,
             route: crate::peer::default_route_address(),
             route_checked: Instant::now(),
+            last_keyframe_nudge: Instant::now(),
         };
         engine.joined(&join);
         let task = tokio::spawn(engine.run(packets, screen_audio_packets, commands_rx, broken, video_packets, local_speaking_rx));
@@ -712,10 +713,15 @@ struct Engine {
     /// the machine moved networks and the old path is as good as gone.
     route: Option<std::net::IpAddr>,
     route_checked: Instant,
+    /// Last time we nudged LiveKit with a PLI for subscribed video tracks that
+    /// are marked active (`camera`/`screen` true) but haven't decoded a frame yet.
+    last_keyframe_nudge: Instant,
 }
 
 /// How often to look at the default route.
 const ROUTE_CHECK: Duration = Duration::from_secs(2);
+/// How often to retry PLI for an active remote video track with no decoded frame yet.
+const KEYFRAME_NUDGE: Duration = Duration::from_secs(1);
 
 fn ice_up(state: IceConnectionState) -> bool {
     matches!(state, IceConnectionState::Connected | IceConnectionState::Completed)
@@ -1056,9 +1062,44 @@ impl Engine {
                     let reason = if ice_up(self.pub_ice) { ReconnectReason::RrSubscriberFailed } else { ReconnectReason::RrPublisherFailed };
                     return Err(Trouble::Lost(format!("no media path for {ICE_GRACE:?}"), reason));
                 }
+                if ice_up(self.sub_ice) && now.duration_since(self.last_keyframe_nudge) >= KEYFRAME_NUDGE {
+                    self.last_keyframe_nudge = now;
+                    self.nudge_missing_video();
+                }
             }
         }
         Ok(())
+    }
+
+    /// Ask LiveKit for a keyframe on any active remote camera/screen track that
+    /// hasn't produced a decoded picture yet (e.g. after a peer rejoins or
+    /// unmutes and the initial PLI fired before SSRC binding).
+    fn nudge_missing_video(&self) {
+        for p in self.participants.values() {
+            let checks = [
+                (p.camera, p.camera_sid.as_deref(), p.identity.as_str()),
+                (p.screen, p.screen_sid.as_deref(), ""),
+            ];
+            for (active, track_sid, cam_key) in checks {
+                if !active {
+                    continue;
+                }
+                let Some(track_sid) = track_sid else { continue };
+                let missing = if cam_key.is_empty() {
+                    self.video.screens.get(&screen_key(&p.identity)).is_none()
+                } else {
+                    self.video.screens.get(cam_key).is_none()
+                };
+                if !missing {
+                    continue;
+                }
+                for (mid, (owner_sid, owner_track)) in &self.owners {
+                    if owner_sid == &p.sid && owner_track == track_sid {
+                        let _ = self.link.subscriber.request_keyframe(Mid::from(mid.as_str()));
+                    }
+                }
+            }
+        }
     }
 
     fn on_ice(&mut self) {
@@ -1133,17 +1174,28 @@ impl Engine {
     }
 
     async fn set_video(&mut self, source: Source, on: bool) -> Result<(), Trouble> {
-        let out = self.outgoing(source);
-        out.on.store(on, Ordering::Relaxed);
-        if on && out.mid.is_none() {
+        let mid_is_none = self.outgoing(source).mid.is_none();
+        let sid = self.outgoing(source).sid.clone();
+        if on && mid_is_none {
+            self.outgoing(source).on.store(true, Ordering::Relaxed);
             if let Err(e) = self.publish(source).await {
                 tracing::warn!("{}: publishing {source:?}: {e}", self.identity);
             }
-        } else if let Some(sid) = out.sid.clone() {
+        } else if let Some(sid) = sid {
             if on {
+                // Tell LiveKit to unmute before enabling capture + keyframe so
+                // the first keyframe isn't dropped while the SFU still thinks
+                // the track is muted.
+                let _ = self.link.signal.mute(&sid, false);
+                let out = self.outgoing(source);
                 out.keyframe.store(true, Ordering::Relaxed);
+                out.on.store(true, Ordering::Relaxed);
+            } else {
+                self.outgoing(source).on.store(false, Ordering::Relaxed);
+                let _ = self.link.signal.mute(&sid, true);
             }
-            let _ = self.link.signal.mute(&sid, !on);
+        } else {
+            self.outgoing(source).on.store(on, Ordering::Relaxed);
         }
         Ok(())
     }
