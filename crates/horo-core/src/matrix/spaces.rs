@@ -20,9 +20,9 @@ use matrix_sdk::{
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    dto::{RoomMemberDto, Verification},
+    dto::{RoomMemberDto, RoomMembership, Verification},
     error::{Error, Result},
-    matrix::{MatrixCore, roles},
+    matrix::{MatrixCore, directory, roles, rooms},
 };
 
 pub const PROFILE_EVENT_TYPE: &str = "im.horo.space_profile";
@@ -409,6 +409,279 @@ pub async fn details(core: &MatrixCore, space_id: &RoomId) -> Result<SpaceDetail
         can_ban,
         can_change_power,
     })
+}
+
+/// Rich metadata for a Space or room invite link, used to render Discord-style
+/// invite cards in the timeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpaceInvitePreview {
+    /// Original link as pasted in the message.
+    pub raw_link: String,
+    /// Resolved Matrix room/space ID (`!id:server`), or empty if unresolved.
+    pub room_id: String,
+    /// Canonical alias if known (`#alias:server`).
+    pub canonical_alias: Option<String>,
+    /// Display name of the space or room.
+    pub name: String,
+    /// Optional description / topic.
+    pub topic: Option<String>,
+    /// Optional `mxc://` avatar URL.
+    pub avatar_url: Option<String>,
+    /// Joined member count (0 if unknown / hidden).
+    pub member_count: u64,
+    /// True when the target is a Matrix Space (`m.space`).
+    pub is_space: bool,
+    /// Creation timestamp in milliseconds since Unix epoch (from `m.room.create`).
+    pub created_at: Option<u64>,
+    /// Custom horo space profile (`im.horo.space_profile`): banner, tag, traits.
+    pub profile: SpaceProfileDto,
+    /// `public` | `knock` | `invite` | `restricted` | `unknown`.
+    pub join_rule: String,
+    /// Servers to try when joining.
+    pub via: Vec<String>,
+    /// Local user's current membership in this room/space, if any.
+    pub membership: RoomMembership,
+}
+
+async fn room_created_at(room: &matrix_sdk::Room) -> Option<u64> {
+    let event = room.get_state_event(StateEventType::RoomCreate, "").await.ok()??;
+    let val = match &event {
+        RawAnySyncOrStrippedState::Sync(raw) => raw.deserialize_as_unchecked::<serde_json::Value>().ok()?,
+        RawAnySyncOrStrippedState::Stripped(raw) => raw.deserialize_as_unchecked::<serde_json::Value>().ok()?,
+    };
+    val.get("origin_server_ts").and_then(|v| v.as_u64())
+}
+
+fn membership_from_room_state(state: matrix_sdk::RoomState) -> RoomMembership {
+    match state {
+        matrix_sdk::RoomState::Joined => RoomMembership::Joined,
+        matrix_sdk::RoomState::Invited => RoomMembership::Invited,
+        matrix_sdk::RoomState::Knocked => RoomMembership::Knocked,
+        matrix_sdk::RoomState::Banned => RoomMembership::Banned,
+        matrix_sdk::RoomState::Left => RoomMembership::Left,
+    }
+}
+
+fn join_rule_label(rule: Option<&JoinRule>) -> String {
+    match rule {
+        Some(JoinRule::Public) => "public",
+        Some(JoinRule::Knock) | Some(JoinRule::KnockRestricted(_)) => "knock",
+        Some(JoinRule::Restricted(_)) => "restricted",
+        Some(JoinRule::Invite) => "invite",
+        _ => "unknown",
+    }
+    .to_owned()
+}
+
+/// Fetch rich preview data for a Matrix space or room invite link (`horo://`,
+/// `matrix:`, `https://matrix.to/#/…`, or custom homeserver invite link).
+pub async fn preview_invite(core: &MatrixCore, raw_link: &str) -> Result<SpaceInvitePreview> {
+    use matrix_sdk::ruma::{
+        OwnedRoomId, RoomOrAliasId, UInt,
+        api::client::space::get_hierarchy,
+        room::RoomType,
+    };
+
+    let (target, via) = rooms::parse_join_target(raw_link)
+        .ok_or_else(|| Error::Other("not a valid room or space invite link".into()))?;
+    let target_id = RoomOrAliasId::parse(target.as_str())?;
+    let via_servers = directory::parse_via(&via);
+
+    // 1. Check if we already have this room/space locally (instant for joined/invited spaces).
+    let local_room = if let Ok(rid) = OwnedRoomId::try_from(target.as_str()) {
+        core.client.get_room(&rid)
+    } else if let Ok(alias) = OwnedRoomAliasId::try_from(target.as_str()) {
+        core.client.rooms().into_iter().find(|r| {
+            r.canonical_alias().as_ref() == Some(&alias)
+                || r.alt_aliases().iter().any(|a| a == &alias)
+        })
+    } else {
+        None
+    };
+
+    if let Some(room) = local_room
+        && matches!(room.state(), matrix_sdk::RoomState::Joined | matrix_sdk::RoomState::Invited)
+    {
+        let room_id = room.room_id().to_owned();
+        let name = room
+            .display_name()
+            .await
+            .map(|d| d.to_string())
+            .unwrap_or_else(|_| target.clone());
+        let topic = room.topic().filter(|t| !t.trim().is_empty());
+        let avatar_url = room.avatar_url().map(|u| u.to_string());
+        let canonical_alias = room
+            .canonical_alias()
+            .map(|a| a.to_string())
+            .or_else(|| target.starts_with('#').then(|| target.clone()));
+        let member_count = room.joined_members_count();
+        let is_space = room.is_space();
+        let join_rule = join_rule_label(room.join_rule().as_ref());
+        let membership = membership_from_room_state(room.state());
+        let (profile, created_at) = tokio::join!(
+            async {
+                if is_space {
+                    get_profile(core, &room_id).await.unwrap_or_default()
+                } else {
+                    SpaceProfileDto::default()
+                }
+            },
+            room_created_at(&room),
+        );
+
+        return Ok(SpaceInvitePreview {
+            raw_link: raw_link.to_owned(),
+            room_id: room_id.to_string(),
+            canonical_alias,
+            name,
+            topic,
+            avatar_url,
+            member_count,
+            is_space,
+            created_at,
+            profile,
+            join_rule,
+            via,
+            membership,
+        });
+    }
+
+    // 2. Ask the homeserver for a remote room/space preview (MSC3266 / summary / hierarchy).
+    if let Ok(preview) = core.client.get_room_preview(&target_id, via_servers.clone()).await {
+        let room_id = preview.room_id;
+        let is_space = preview.room_type == Some(RoomType::Space);
+        let canonical_alias = preview
+            .canonical_alias
+            .map(|a| a.to_string())
+            .or_else(|| target.starts_with('#').then(|| target.clone()));
+        let name = preview
+            .name
+            .filter(|n| !n.trim().is_empty())
+            .or_else(|| canonical_alias.clone())
+            .unwrap_or_else(|| room_id.to_string());
+        let topic = preview.topic.filter(|t| !t.trim().is_empty());
+        let avatar_url = preview.avatar_url.map(|u| u.to_string());
+        let member_count = preview.num_joined_members;
+        let membership = preview
+            .state
+            .map(membership_from_room_state)
+            .unwrap_or(RoomMembership::Left);
+        let join_rule = preview
+            .join_rule
+            .map(|r| format!("{r:?}").to_lowercase())
+            .unwrap_or_else(|| "unknown".into());
+        let profile = if is_space {
+            get_profile(core, &room_id).await.unwrap_or_default()
+        } else {
+            SpaceProfileDto::default()
+        };
+
+        return Ok(SpaceInvitePreview {
+            raw_link: raw_link.to_owned(),
+            room_id: room_id.to_string(),
+            canonical_alias,
+            name,
+            topic,
+            avatar_url,
+            member_count,
+            is_space,
+            created_at: None,
+            profile,
+            join_rule,
+            via,
+            membership,
+        });
+    }
+
+    // 3. Fallback: resolve alias (if needed) and query space hierarchy for root summary.
+    let mut resolved_via = via.clone();
+    let resolved_id: Option<OwnedRoomId> = if let Ok(rid) = OwnedRoomId::try_from(target.as_str()) {
+        Some(rid)
+    } else if let Ok(alias) = OwnedRoomAliasId::try_from(target.as_str()) {
+        match core.client.resolve_room_alias(&alias).await {
+            Ok(resp) => {
+                for s in resp.servers {
+                    let s = s.to_string();
+                    if !resolved_via.iter().any(|v| v == &s) {
+                        resolved_via.push(s);
+                    }
+                }
+                Some(resp.room_id)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref rid) = resolved_id {
+        let mut req = get_hierarchy::v1::Request::new(rid.clone());
+        req.max_depth = Some(UInt::from(0u32));
+        req.limit = Some(UInt::from(1u32));
+        if let Ok(resp) = core.client.send(req).await
+            && let Some(root) = resp.rooms.into_iter().next()
+        {
+            let s = root.summary;
+            let is_space = s.room_type == Some(RoomType::Space);
+            let canonical_alias = s
+                .canonical_alias
+                .map(|a| a.to_string())
+                .or_else(|| target.starts_with('#').then(|| target.clone()));
+            let name = s
+                .name
+                .filter(|n| !n.trim().is_empty())
+                .or_else(|| canonical_alias.clone())
+                .unwrap_or_else(|| rid.to_string());
+            let topic = s.topic.filter(|t| !t.trim().is_empty());
+            let avatar_url = s.avatar_url.map(|u| u.to_string());
+            let member_count = u64::from(s.num_joined_members);
+            let join_rule = s.join_rule.as_str().to_owned();
+            let profile = if is_space {
+                get_profile(core, rid).await.unwrap_or_default()
+            } else {
+                SpaceProfileDto::default()
+            };
+            return Ok(SpaceInvitePreview {
+                raw_link: raw_link.to_owned(),
+                room_id: rid.to_string(),
+                canonical_alias,
+                name,
+                topic,
+                avatar_url,
+                member_count,
+                is_space,
+                created_at: None,
+                profile,
+                join_rule,
+                via: resolved_via,
+                membership: RoomMembership::Left,
+            });
+        }
+    }
+
+    // 4. Last-resort fallback for private / non-peekable horo:// or matrix: invite links
+    // so the message still renders a clean invite card with a join button.
+    let lower = raw_link.to_ascii_lowercase();
+    if lower.starts_with("horo://") || lower.starts_with("matrix:") || resolved_id.is_some() {
+        let canonical_alias = target.starts_with('#').then(|| target.clone());
+        return Ok(SpaceInvitePreview {
+            raw_link: raw_link.to_owned(),
+            room_id: resolved_id.map(|r| r.to_string()).unwrap_or_default(),
+            canonical_alias,
+            name: target,
+            topic: None,
+            avatar_url: None,
+            member_count: 0,
+            is_space: true,
+            created_at: None,
+            profile: SpaceProfileDto::default(),
+            join_rule: "invite".into(),
+            via: resolved_via,
+            membership: RoomMembership::Left,
+        });
+    }
+
+    Err(Error::Other("couldn't fetch space preview".into()))
 }
 
 /// Upload a custom Space banner image to Matrix media and return its `mxc://` URI.

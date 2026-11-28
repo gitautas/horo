@@ -39,6 +39,9 @@ pub enum Event {
     VerificationRequestUpdate(VerificationRequestDto),
     /// An emoji (SAS) verification moved on.
     SasUpdate(SasStateDto),
+    /// A Matrix message announced a newer horo release (`im.horo.release`);
+    /// the UI should immediately re-check the signed GitHub release manifest.
+    ReleaseAvailable { version: String },
 }
 
 /// What the core needs from the app around it.
@@ -59,6 +62,35 @@ pub type Host = Arc<dyn EventSink>;
 
 pub fn emit(host: &Host, event: Event) {
     host.emit(event);
+}
+
+/// Listen for live `m.room.message` events carrying `"im.horo.release": { "version": "…" }`
+/// (posted by GitHub Actions after publishing a release) and notify the UI so it
+/// immediately checks the signed GitHub manifest instead of waiting for the next poll.
+pub fn register_release_listener(host: Host, client: &matrix_sdk::Client) {
+    use matrix_sdk::ruma::{events::room::message::SyncRoomMessageEvent, serde::Raw};
+
+    client.add_event_handler(move |raw: Raw<SyncRoomMessageEvent>| {
+        let host = host.clone();
+        async move {
+            let Ok(value) = raw.deserialize_as_unchecked::<serde_json::Value>() else {
+                return;
+            };
+            let Some(version) = value
+                .get("content")
+                .and_then(|c| c.get("im.horo.release"))
+                .and_then(|r| r.get("version"))
+                .and_then(|v| v.as_str())
+                .map(|v| v.trim().trim_start_matches('v'))
+                .filter(|v| !v.is_empty())
+            else {
+                return;
+            };
+            if crate::update::is_newer(version, env!("CARGO_PKG_VERSION")) {
+                emit(&host, Event::ReleaseAvailable { version: version.to_owned() });
+            }
+        }
+    });
 }
 
 /// First wait before restarting a sync that stopped on an error, doubled on

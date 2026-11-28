@@ -8,6 +8,8 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder,
 };
 use gpui_component::{
+    Disableable, Sizable,
+    button::{Button, ButtonVariants},
     h_flex,
     input::{Input, InputEvent, InputState},
     switch::Switch,
@@ -143,6 +145,41 @@ impl CreateRoom {
             async move { rooms::create(&*state.core().await?, new).await }
         });
         self.finish(task, is_space || parent_space.is_some(), is_space, |result| (result.room_id.clone(), result.space_warning.clone()), cx);
+    }
+
+    /// Release an orphaned alias on the homeserver (e.g. left over from a
+    /// previously deleted room) and retry creating the room.
+    fn release_alias_and_retry(&mut self, cx: &mut Context<Self>) {
+        let alias = self.alias.read(cx).value().trim().to_owned();
+        if alias.is_empty() || self.busy {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let state = backend.state.clone();
+            async move { rooms::delete_alias(&*state.core().await?, &alias).await }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = match task.await {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match outcome {
+                    Ok(()) => this.create(cx),
+                    Err(e) => {
+                        this.error = Some(format!("couldn't release address: {e}").into());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn join(&mut self, cx: &mut Context<Self>) {
@@ -402,9 +439,36 @@ impl Render for CreateRoom {
             Mode::Create => self.create_form(&palette, cx),
             Mode::Join => self.join_form(&palette, cx),
         };
+        let alias_in_use = mode == Mode::Create
+            && self.error.as_deref().is_some_and(|e| e.contains("M_ROOM_IN_USE"))
+            && !self.alias.read(cx).value().trim().is_empty();
+        let alias_label = self.alias.read(cx).value().trim().trim_start_matches('#').to_owned();
         let body = v_flex()
             .child(tabs)
-            .children(self.error.clone().map(|e| div().mb(zpx(12.)).text_size(text(12.5)).text_color(palette.danger).child(e)))
+            .children(self.error.clone().map(|e| {
+                v_flex()
+                    .mb(zpx(12.))
+                    .gap(zpx(8.))
+                    .child(div().text_size(text(12.5)).text_color(palette.danger).child(e))
+                    .when(alias_in_use, |col| {
+                        col.child(
+                            h_flex().items_center().justify_between().gap(space(8.)).child(
+                                div()
+                                    .flex_1()
+                                    .text_size(text(11.5))
+                                    .text_color(palette.text_secondary)
+                                    .child(format!("if #{alias_label} is from a room you deleted, you can release it.")),
+                            ).child(
+                                Button::new("release-alias")
+                                    .danger()
+                                    .small()
+                                    .disabled(self.busy)
+                                    .label(if self.busy { "releasing…" } else { "release & retry" })
+                                    .on_click(cx.listener(|this, _, _, cx| this.release_alias_and_retry(cx))),
+                            ),
+                        )
+                    })
+            }))
             .child(form)
             .into_any_element();
         let this = cx.weak_entity();

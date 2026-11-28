@@ -929,6 +929,21 @@ pub async fn update(
     Ok(())
 }
 
+/// Upload a new room avatar (`m.room.avatar`).
+pub async fn upload_avatar(core: &MatrixCore, room_id: &RoomId, bytes: Vec<u8>, mime_str: &str) -> Result<()> {
+    let room = core.room(&room_id.to_owned())?;
+    let mime: mime::Mime = mime_str.parse().map_err(|_| Error::Other("unsupported image format".into()))?;
+    room.upload_avatar(&mime, bytes, None).await?;
+    Ok(())
+}
+
+/// Remove the room's avatar (`m.room.avatar`).
+pub async fn remove_avatar(core: &MatrixCore, room_id: &RoomId) -> Result<()> {
+    let room = core.room(&room_id.to_owned())?;
+    room.remove_avatar().await?;
+    Ok(())
+}
+
 /// What this account is allowed to change about a room.
 ///
 /// Read once when the room panel opens rather than carried on every summary:
@@ -939,6 +954,7 @@ pub async fn update(
 pub struct RoomPermissions {
     pub can_rename: bool,
     pub can_set_topic: bool,
+    pub can_set_avatar: bool,
     pub can_invite: bool,
     /// Whether "delete" can work: it needs the power to lock the room and to
     /// remove every other member, which means outranking all of them.
@@ -963,6 +979,7 @@ pub async fn permissions(core: &MatrixCore, room_id: &RoomId) -> Result<RoomPerm
     Ok(RoomPermissions {
         can_rename: levels.user_can_send_state(&user_id, StateEventType::RoomName),
         can_set_topic: levels.user_can_send_state(&user_id, StateEventType::RoomTopic),
+        can_set_avatar: levels.user_can_send_state(&user_id, StateEventType::RoomAvatar),
         can_invite: levels.user_can_invite(&user_id),
         can_delete,
     })
@@ -993,7 +1010,20 @@ async fn others_in(room: &Room, us: &matrix_sdk::ruma::UserId) -> Vec<matrix_sdk
 /// still working through the list, and the removals before our leave because
 /// once we're out we have no power left to use.
 pub async fn delete(core: &MatrixCore, room_id: &RoomId) -> Result<()> {
-    use matrix_sdk::ruma::events::room::join_rules::{JoinRule, RoomJoinRulesEventContent};
+    use std::collections::HashSet;
+
+    use matrix_sdk::ruma::{
+        OwnedRoomAliasId,
+        api::client::{
+            alias::delete_alias,
+            directory::set_room_visibility,
+            room::{Visibility, aliases as room_aliases},
+        },
+        events::room::{
+            canonical_alias::RoomCanonicalAliasEventContent,
+            join_rules::{JoinRule, RoomJoinRulesEventContent},
+        },
+    };
 
     let room = core.room(&room_id.to_owned())?;
     let us = core.own_user_id()?;
@@ -1013,6 +1043,42 @@ pub async fn delete(core: &MatrixCore, room_id: &RoomId) -> Result<()> {
         }
     }
 
+    // Unpublish from the server's public room directory so it doesn't linger
+    // after deletion.
+    if let Err(e) = core
+        .client
+        .send(set_room_visibility::v3::Request::new(room_id.to_owned(), Visibility::Private))
+        .await
+    {
+        tracing::warn!("couldn't unpublish {room_id} from directory: {e}");
+    }
+
+    // Release all room aliases (canonical, alt, and any local aliases registered
+    // on the homeserver) so the address can be reused for a new room.
+    let mut aliases_to_delete: HashSet<OwnedRoomAliasId> = HashSet::new();
+    let had_canonical_state = room.canonical_alias().is_some() || !room.alt_aliases().is_empty();
+    if let Some(canonical) = room.canonical_alias() {
+        aliases_to_delete.insert(canonical);
+    }
+    for alt in room.alt_aliases() {
+        aliases_to_delete.insert(alt);
+    }
+    if let Ok(resp) = core.client.send(room_aliases::v3::Request::new(room_id.to_owned())).await {
+        for alias in resp.aliases {
+            aliases_to_delete.insert(alias);
+        }
+    }
+    if had_canonical_state
+        && let Err(e) = room.send_state_event(RoomCanonicalAliasEventContent::new()).await
+    {
+        tracing::warn!("couldn't clear canonical alias state on {room_id}: {e}");
+    }
+    for alias in aliases_to_delete {
+        if let Err(e) = core.client.send(delete_alias::v3::Request::new(alias.clone())).await {
+            tracing::warn!("couldn't delete alias {alias} for {room_id}: {e}");
+        }
+    }
+
     room.send_state_event(RoomJoinRulesEventContent::new(JoinRule::Invite)).await?;
 
     for user in others_in(&room, &us).await {
@@ -1029,6 +1095,28 @@ pub async fn delete(core: &MatrixCore, room_id: &RoomId) -> Result<()> {
             tracing::warn!("left {room_id} but couldn't forget it: {e}");
         }
     }
+    Ok(())
+}
+
+/// Delete a room alias from the user's homeserver directory (e.g. to release an
+/// address left behind by a previously deleted room).
+///
+/// Accepts either a bare localpart (`general`) or a full alias (`#general:server`).
+pub async fn delete_alias(core: &MatrixCore, alias_or_localpart: &str) -> Result<()> {
+    use matrix_sdk::ruma::{OwnedRoomAliasId, api::client::alias::delete_alias};
+
+    let clean = alias_or_localpart.trim().trim_start_matches('#');
+    if clean.is_empty() {
+        return Err(Error::Other("no address to release".into()));
+    }
+    let full = if clean.contains(':') {
+        format!("#{clean}")
+    } else {
+        format!("#{clean}:{}", core.own_user_id()?.server_name())
+    };
+    let alias = OwnedRoomAliasId::try_from(full.as_str())
+        .map_err(|e| Error::Other(format!("invalid room alias '{full}': {e}")))?;
+    core.client.send(delete_alias::v3::Request::new(alias)).await?;
     Ok(())
 }
 
@@ -1169,7 +1257,17 @@ pub fn parse_join_target(raw: &str) -> Option<(String, Vec<String>)> {
         // Strip leading `room/` if an Element-style `/#/room/!id` URL was pasted.
         let path = path.strip_prefix("room/").unwrap_or(path);
         let seg = path.split('/').next().unwrap_or("");
-        let target = decode(seg);
+        let mut target = decode(seg);
+        // Custom join links like `https://uwu.lt/join/#uwu:m.uwu.lt` lose the
+        // leading `#` because URL parsing treats `#` as the fragment delimiter.
+        if !target.starts_with('!')
+            && !target.starts_with('#')
+            && url.path().trim_end_matches('/').ends_with("/join")
+            && url.fragment().is_some_and(|f| !f.starts_with('/'))
+            && target.contains(':')
+        {
+            target = format!("#{target}");
+        }
         if target.starts_with('!') || target.starts_with('#') {
             // For v12 room IDs (no `:domain`), use the link's host as a `via`
             // fallback unless it's the generic `matrix.to` redirector.
@@ -1187,6 +1285,28 @@ pub fn parse_join_target(raw: &str) -> Option<(String, Vec<String>)> {
         }
     }
 
+    None
+}
+
+/// Extract the first Matrix / horo room or space invite URL from a message
+/// body (`horo://join/...`, `matrix:r/...`, `matrix:roomid/...`,
+/// `https://matrix.to/#/...`, or a custom homeserver `/#/` or `/join/` link).
+pub fn first_invite_link(body: &str) -> Option<String> {
+    for token in body.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\''));
+        let lower_prefix = trimmed.get(..8).unwrap_or(trimmed).to_ascii_lowercase();
+        let has_scheme = lower_prefix.starts_with("horo://")
+            || lower_prefix.starts_with("matrix:")
+            || lower_prefix.starts_with("https://")
+            || lower_prefix.starts_with("http://");
+        if !has_scheme {
+            continue;
+        }
+        let cleaned = trimmed.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | '?'));
+        if parse_join_target(cleaned).is_some() {
+            return Some(cleaned.to_owned());
+        }
+    }
     None
 }
 
@@ -1559,5 +1679,19 @@ mod room_type_tests {
             parse_join_target("#uwu:m.uwu.lt"),
             Some(("#uwu:m.uwu.lt".into(), vec![]))
         );
+        assert_eq!(
+            parse_join_target("https://uwu.lt/join/#uwu:m.uwu.lt"),
+            Some(("#uwu:m.uwu.lt".into(), vec![]))
+        );
+        assert_eq!(
+            first_invite_link("come join us at horo://join/#uwu:m.uwu.lt!"),
+            Some("horo://join/#uwu:m.uwu.lt".into())
+        );
+        assert_eq!(
+            first_invite_link("https://matrix.to/#/#uwu:m.uwu.lt"),
+            Some("https://matrix.to/#/#uwu:m.uwu.lt".into())
+        );
+        assert_eq!(first_invite_link("check https://example.com/hello"), None);
+        assert_eq!(first_invite_link("just talking about #uwu:m.uwu.lt"), None);
     }
 }

@@ -47,6 +47,7 @@ pub struct RoomSettings {
     name: Entity<InputState>,
     topic: Entity<TextareaState>,
     saving: bool,
+    uploading_avatar: bool,
     copied_address: bool,
     /// "Leave…" or "Delete…" was clicked once; its confirmation is showing.
     asked: Option<Confirm>,
@@ -82,6 +83,7 @@ impl RoomSettings {
             name,
             topic,
             saving: false,
+            uploading_avatar: false,
             copied_address: false,
             asked: None,
             acting: false,
@@ -189,6 +191,103 @@ impl RoomSettings {
         cx.notify();
     }
 
+    fn pick_avatar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.uploading_avatar {
+            return;
+        }
+        let picked = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("choose room photo".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picked.await else { return };
+            let Some(path) = paths.into_iter().next() else { return };
+            let bytes = match std::fs::read(&path) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.error = Some(format!("couldn't read image: {e}").into());
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let mime = match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+                Some("png") => "image/png",
+                Some("jpg" | "jpeg") => "image/jpeg",
+                Some("webp") => "image/webp",
+                Some("gif") => "image/gif",
+                Some("avif") => "image/avif",
+                _ => "image/png",
+            };
+            let Ok(task) = this.update(cx, |this, cx| {
+                let Ok(room) = OwnedRoomId::try_from(this.room_id.as_str()) else { return None };
+                this.uploading_avatar = true;
+                this.error = None;
+                cx.notify();
+                let backend = Backend::global(cx);
+                Some(backend.run({
+                    let (host, state) = (backend.host.clone(), backend.state.clone());
+                    async move {
+                        let core = state.core().await?;
+                        rooms::upload_avatar(&core, &room, bytes, mime).await?;
+                        rooms::emit_room_refresh(&host, &core, &room).await;
+                        Ok::<_, horo_core::Error>(())
+                    }
+                }))
+            }) else {
+                return;
+            };
+            let Some(task) = task else { return };
+            let error = match task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.uploading_avatar = false;
+                this.error = error.map(|e| format!("couldn't update photo: {e}").into());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn remove_avatar(&mut self, cx: &mut Context<Self>) {
+        if self.uploading_avatar {
+            return;
+        }
+        let Ok(room) = OwnedRoomId::try_from(self.room_id.as_str()) else { return };
+        self.uploading_avatar = true;
+        self.error = None;
+        cx.notify();
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let (host, state) = (backend.host.clone(), backend.state.clone());
+            async move {
+                let core = state.core().await?;
+                rooms::remove_avatar(&core, &room).await?;
+                rooms::emit_room_refresh(&host, &core, &room).await;
+                Ok::<_, horo_core::Error>(())
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let error = match task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.uploading_avatar = false;
+                this.error = error.map(|e| format!("couldn't remove photo: {e}").into());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Open at the "leave?" question (from a room's right-click menu).
     pub fn ask_to_leave(&mut self, cx: &mut Context<Self>) {
         self.asked = Some(Confirm::Leave);
@@ -278,16 +377,45 @@ impl RoomSettings {
         let address = room.canonical_alias.clone().unwrap_or_else(|| room.id.clone());
         let copy_addr = address.clone();
         let copied = self.copied_address;
+        let can_set_avatar = self.permissions.as_ref().is_some_and(|p| p.can_set_avatar);
         let face = avatar(&room.id, &room.name, room.avatar_url.as_deref(), zpx(48.), cx);
+        let face_slot: AnyElement = if can_set_avatar {
+            let uploading = self.uploading_avatar;
+            div()
+                .id("room-avatar-pick")
+                .relative()
+                .flex_none()
+                .when(!uploading, |d| d.cursor_pointer())
+                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("click to change room photo").build(window, cx))
+                .child(face)
+                .child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(corner(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(gpui::transparent_black())
+                        .opacity(0.)
+                        .when(!uploading, |d| d.hover(|d| d.bg(Hsla { a: 0.55, ..palette.app }).opacity(1.)))
+                        .child(icon("icons/pencil.svg").size(zpx(16.)).text_color(palette.text)),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.pick_avatar(window, cx)))
+                .into_any_element()
+        } else {
+            face
+        };
         let title = if room.is_direct { room.name.clone() } else { format!("# {}", room.name) };
         h_flex()
+            .items_center()
             .gap(space(14.))
             .p(space(12.))
             .rounded(corner(16.))
             .bg(palette.app)
             .border_1()
             .border_color(palette.border_subtle)
-            .child(face)
+            .child(face_slot)
             .child(
                 v_flex()
                     .flex_1()
@@ -342,6 +470,32 @@ impl RoomSettings {
                             ),
                     ),
             )
+            .when(can_set_avatar, |row| {
+                row.child(
+                    h_flex()
+                        .flex_none()
+                        .items_center()
+                        .gap(space(4.))
+                        .child(
+                            Button::new("room-avatar-upload")
+                                .ghost()
+                                .small()
+                                .label(if self.uploading_avatar { "uploading…" } else { "change photo" })
+                                .disabled(self.uploading_avatar)
+                                .on_click(cx.listener(|this, _, window, cx| this.pick_avatar(window, cx))),
+                        )
+                        .when(room.avatar_url.is_some(), |actions| {
+                            actions.child(
+                                Button::new("room-avatar-remove")
+                                    .ghost()
+                                    .small()
+                                    .label("remove")
+                                    .disabled(self.uploading_avatar)
+                                    .on_click(cx.listener(|this, _, _, cx| this.remove_avatar(cx))),
+                            )
+                        }),
+                )
+            })
             .into_any_element()
     }
 

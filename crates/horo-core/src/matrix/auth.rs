@@ -640,6 +640,7 @@ pub async fn bootstrap(
         shutting_down: AtomicBool::new(false),
     });
 
+    events::register_release_listener(host.clone(), &core.client);
     sync_service.start().await;
 
     let mut tasks = Vec::new();

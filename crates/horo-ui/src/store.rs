@@ -494,6 +494,13 @@ impl Store {
                 cx.emit(update);
                 return;
             }
+            Event::ReleaseAvailable { version } => {
+                if !matches!(self.update, UpdateState::Installing(_) | UpdateState::Installed(_))
+                    && self.update.release().is_none_or(|r| r.version != version)
+                {
+                    self.check_for_update(false, cx);
+                }
+            }
         }
         cx.notify();
     }

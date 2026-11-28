@@ -11,7 +11,7 @@ use std::{collections::{HashMap, HashSet}, rc::Rc};
 use chrono::{DateTime, Local, TimeZone};
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, Hsla, EventEmitter, InteractiveElement, KeyDownEvent, ListOffset, StatefulInteractiveElement, FontWeight, IntoElement, ListAlignment, ListState, ParentElement, Render, SharedString, Styled,
-    WeakEntity, Window, div, img, list, AnimationExt, prelude::FluentBuilder, StyledImage,
+    WeakEntity, Window, div, img, linear_color_stop, linear_gradient, list, AnimationExt, prelude::FluentBuilder, StyledImage,
 };
 use gpui_component::{
     Icon, IconName, h_flex,
@@ -19,8 +19,8 @@ use gpui_component::{
     v_flex,
 };
 use horo_core::{
-    dto::{ContentDto, Diff, EventItemDto, MediaInfoDto, ReactionDto, TimelineItemDto, TimelineRowKind, TimelineUpdate},
-    matrix::timeline,
+    dto::{ContentDto, Diff, EventItemDto, MediaInfoDto, ReactionDto, RoomMembership, TimelineItemDto, TimelineRowKind, TimelineUpdate},
+    matrix::{rooms, spaces::SpaceInvitePreview, timeline},
 };
 use matrix_sdk::ruma::OwnedRoomId;
 
@@ -31,12 +31,13 @@ use crate::{
     packs,
     rich::{self, Block},
     store::{Lightbox, LightboxItem, Store, apply_diff},
-    theme::{Palette, corner, space, text},
+    theme::{Palette, corner, heading, space, text},
     views::{
         avatar::{accent_for, avatar},
         menu,
         content::{self, Open},
         emoji_picker::{EmojiPicker, PickerEvent},
+        space_settings::banner_gradient,
         voice::icon,
     },
 };
@@ -99,6 +100,10 @@ pub struct Timeline {
     pin_cursor: usize,
     /// Cached OpenGraph link previews keyed by URL.
     link_previews: HashMap<String, LinkPreviewState>,
+    /// Cached rich Matrix Space / room invite previews keyed by raw invite link.
+    invite_previews: HashMap<String, InvitePreviewState>,
+    /// Invite links currently being joined (shows "Joining…" on the card button).
+    joining_invites: HashSet<String>,
     /// Message currently being edited inline in the timeline.
     editing: Option<InlineEdit>,
     /// Message text being forwarded to another room/DM, plus its room filter input.
@@ -116,6 +121,13 @@ struct InlineEdit {
 enum LinkPreviewState {
     Loading,
     Ready(horo_core::link_preview::LinkPreview),
+    None,
+}
+
+#[derive(Clone)]
+enum InvitePreviewState {
+    Loading,
+    Ready(SpaceInvitePreview),
     None,
 }
 
@@ -258,6 +270,8 @@ impl Timeline {
             pinned_ids: HashSet::new(),
             pin_cursor: 0,
             link_previews: HashMap::new(),
+            invite_previews: HashMap::new(),
+            joining_invites: HashSet::new(),
             editing: None,
             forwarding: None,
         };
@@ -2688,6 +2702,438 @@ impl Timeline {
         }
     }
 
+    /// Join (or navigate to) a Matrix Space / room from a rich invite card.
+    fn join_invite(&mut self, preview: SpaceInvitePreview, cx: &mut Context<Self>) {
+        let store_ref = self.store.read(cx);
+        let already_space = !preview.room_id.is_empty() && store_ref.spaces.iter().any(|s| s.id == preview.room_id);
+        let already_room = !preview.room_id.is_empty()
+            && store_ref
+                .rooms
+                .iter()
+                .any(|r| r.id == preview.room_id && r.membership == RoomMembership::Joined);
+        if already_space {
+            let id = preview.room_id.clone();
+            self.store.update(cx, |s, cx| s.open_space(Some(id), cx));
+            return;
+        }
+        if already_room {
+            let id = preview.room_id.clone();
+            self.store.update(cx, |s, cx| s.open_room(id, cx));
+            return;
+        }
+
+        if self.joining_invites.contains(&preview.raw_link) {
+            return;
+        }
+        let raw_link = preview.raw_link.clone();
+        self.joining_invites.insert(raw_link.clone());
+        cx.notify();
+
+        let backend = Backend::global(cx);
+        let is_space_hint = preview.is_space;
+        let room_id_hint = preview.room_id.clone();
+        let via = preview.via.clone();
+        let raw_for_join = raw_link.clone();
+        let task = backend.run({
+            let state = backend.state.clone();
+            async move {
+                let core = state.core().await?;
+                if is_space_hint
+                    && let Ok(rid) = OwnedRoomId::try_from(room_id_hint.as_str())
+                {
+                    let res = rooms::join_space(&core, &rid, &via).await?;
+                    return Ok::<_, horo_core::Error>((rid.to_string(), true, res.left_out));
+                }
+                let joined_id = rooms::join(&core, &raw_for_join, &via).await?;
+                let is_space = OwnedRoomId::try_from(joined_id.as_str())
+                    .ok()
+                    .and_then(|rid| core.client.get_room(&rid))
+                    .is_some_and(|r| r.is_space());
+                if is_space && let Ok(rid) = OwnedRoomId::try_from(joined_id.as_str()) {
+                    let left_out = rooms::join_space(&core, &rid, &via).await.map(|r| r.left_out).unwrap_or(0);
+                    return Ok((joined_id, true, left_out));
+                }
+                Ok((joined_id, is_space, 0))
+            }
+        });
+
+        let store = self.store.downgrade();
+        cx.spawn(async move |this, cx| {
+            let outcome = task
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()));
+            match outcome {
+                Ok((room_id, is_space, left_out)) => {
+                    let _ = store.update(cx, |s, cx| s.refresh_spaces_now(cx));
+                    let mut found_space = is_space;
+                    for _ in 0..(5000 / 120) {
+                        let (in_spaces, in_rooms) = store
+                            .update(cx, |s, _| {
+                                (
+                                    s.spaces.iter().any(|sp| sp.id == room_id),
+                                    s.rooms.iter().any(|r| r.id == room_id && !r.is_space && r.membership == RoomMembership::Joined),
+                                )
+                            })
+                            .unwrap_or((false, false));
+                        if in_spaces {
+                            found_space = true;
+                            break;
+                        }
+                        if in_rooms {
+                            found_space = false;
+                            break;
+                        }
+                        cx.background_executor().timer(std::time::Duration::from_millis(120)).await;
+                    }
+                    let _ = this.update(cx, |this, cx| {
+                        this.joining_invites.remove(&raw_link);
+                        if let Some(InvitePreviewState::Ready(p)) = this.invite_previews.get_mut(&raw_link) {
+                            p.membership = RoomMembership::Joined;
+                            if p.room_id.is_empty() {
+                                p.room_id = room_id.clone();
+                            }
+                        }
+                        let name = preview.name.clone();
+                        this.store.update(cx, |s, cx| {
+                            if found_space {
+                                s.open_space(Some(room_id.clone()), cx);
+                                if left_out > 0 {
+                                    let which = if left_out == 1 { "one room is".to_owned() } else { format!("{left_out} rooms are") };
+                                    s.show_banner(
+                                        crate::store::Tone::Info,
+                                        format!("joined {name}! {which} invite-only — ask someone there to let you in"),
+                                        cx,
+                                    );
+                                } else {
+                                    s.show_banner(crate::store::Tone::Info, format!("joined {name}!"), cx);
+                                }
+                            } else {
+                                s.open_room(room_id.clone(), cx);
+                                s.show_banner(crate::store::Tone::Info, format!("joined {name}!"), cx);
+                            }
+                        });
+                        cx.notify();
+                    });
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.joining_invites.remove(&raw_link);
+                        this.store.update(cx, |s, cx| {
+                            s.show_banner(crate::store::Tone::Error, format!("couldn't join: {e}"), cx);
+                        });
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Rich Discord-style embed card for a Matrix Space / room invite link in a message.
+    fn space_invite_card(&mut self, event: &EventItemDto, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let body = match &event.content {
+            ContentDto::Text { body, .. } => body,
+            _ => return None,
+        };
+        let link = rooms::first_invite_link(body)?;
+        match self.invite_previews.get(&link).cloned() {
+            Some(InvitePreviewState::Ready(preview)) => {
+                let store_ref = self.store.read(cx);
+                let already_joined = !preview.room_id.is_empty()
+                    && (store_ref.spaces.iter().any(|s| s.id == preview.room_id)
+                        || store_ref
+                            .rooms
+                            .iter()
+                            .any(|r| r.id == preview.room_id && r.membership == RoomMembership::Joined));
+                let is_joining = self.joining_invites.contains(&preview.raw_link);
+                let seed = if !preview.room_id.is_empty() { preview.room_id.as_str() } else { preview.name.as_str() };
+
+                let banner = {
+                    let base = if let Some(image) = preview
+                        .profile
+                        .banner_url
+                        .as_deref()
+                        .and_then(|mxc| Media::image(mxc, Some((680, 200)), cx))
+                    {
+                        div()
+                            .relative()
+                            .h(zpx(84.))
+                            .w_full()
+                            .overflow_hidden()
+                            .child(img(image).size_full().object_fit(gpui::ObjectFit::Cover))
+                    } else if let Some((a, b)) = preview.profile.banner.as_deref().and_then(banner_gradient) {
+                        div().relative().h(zpx(84.)).w_full().bg(linear_gradient(
+                            135.,
+                            linear_color_stop(gpui::rgb(a), 0.),
+                            linear_color_stop(gpui::rgb(b), 1.),
+                        ))
+                    } else {
+                        let c1 = accent_for(seed);
+                        let c2 = Hsla {
+                            h: (c1.h + 0.08) % 1.0,
+                            s: (c1.s + 0.08).min(1.0),
+                            l: (c1.l + 0.12).min(0.75),
+                            a: 1.0,
+                        };
+                        div().relative().h(zpx(84.)).w_full().bg(linear_gradient(
+                            135.,
+                            linear_color_stop(c1, 0.),
+                            linear_color_stop(c2, 1.),
+                        ))
+                    };
+                    base
+                };
+
+                let tag = preview
+                    .profile
+                    .tag
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(4).collect::<String>());
+
+                let est_label = preview.created_at.and_then(|ms| {
+                    Local
+                        .timestamp_millis_opt(ms as i64)
+                        .single()
+                        .map(|dt| format!("Est. {}", dt.format("%b %Y")))
+                });
+
+                let topic = preview.topic.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| {
+                    if t.chars().count() > 140 {
+                        let clipped: String = t.chars().take(139).collect();
+                        format!("{clipped}…")
+                    } else {
+                        t.to_owned()
+                    }
+                });
+
+                let btn_label = if is_joining {
+                    "Joining…"
+                } else if already_joined {
+                    if preview.is_space { "Go to Space" } else { "Go to Room" }
+                } else if preview.membership == RoomMembership::Invited {
+                    "Accept Invite"
+                } else if preview.join_rule == "knock" {
+                    "Request to Join"
+                } else if preview.is_space {
+                    "Join Space"
+                } else {
+                    "Join Room"
+                };
+
+                let btn_bg: Hsla = if is_joining {
+                    gpui::rgb(0x1E6B3A).into()
+                } else {
+                    gpui::rgb(0x248046).into()
+                };
+                let btn_hover: Hsla = gpui::rgb(0x1A6334).into();
+
+                let traits: Vec<_> = preview
+                    .profile
+                    .traits
+                    .iter()
+                    .filter(|t| !t.label.trim().is_empty())
+                    .take(4)
+                    .cloned()
+                    .collect();
+
+                let click_preview = preview.clone();
+                let ev_key = event_key(event);
+
+                Some(
+                    v_flex()
+                        .id(SharedString::from(format!("space-invite/{ev_key}")))
+                        .mt(zpx(8.))
+                        .w(zpx(340.))
+                        .max_w_full()
+                        .rounded(corner(16.))
+                        .overflow_hidden()
+                        .bg(palette.card)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(banner)
+                        .child(
+                            v_flex()
+                                .px(space(16.))
+                                .pb(space(16.))
+                                .child(
+                                    div()
+                                        .mt(zpx(-32.))
+                                        .size(zpx(64.))
+                                        .rounded(corner(16.))
+                                        .p(zpx(4.))
+                                        .bg(palette.card)
+                                        .child(
+                                            div()
+                                                .size(zpx(56.))
+                                                .rounded(corner(12.))
+                                                .overflow_hidden()
+                                                .child(avatar(seed, &preview.name, preview.avatar_url.as_deref(), zpx(56.), cx)),
+                                        ),
+                                )
+                                .child(
+                                    h_flex()
+                                        .mt(zpx(10.))
+                                        .gap(space(6.))
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_family(palette.heading_font.clone())
+                                                .font_weight(FontWeight::EXTRA_BOLD)
+                                                .text_size(heading(16.))
+                                                .text_color(palette.text)
+                                                .child(preview.name.clone()),
+                                        )
+                                        .children(tag.map(|t| {
+                                            div()
+                                                .flex_none()
+                                                .px(space(6.))
+                                                .py(zpx(1.))
+                                                .rounded(corner(6.))
+                                                .bg(Hsla { a: 0.16, ..palette.accent })
+                                                .font_family(palette.mono_font.clone())
+                                                .text_size(text(10.))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(palette.accent)
+                                                .child(t)
+                                        })),
+                                )
+                                .when(preview.member_count > 0 || preview.canonical_alias.is_some(), |col| {
+                                    col.child(
+                                        h_flex()
+                                            .mt(zpx(4.))
+                                            .gap(space(10.))
+                                            .items_center()
+                                            .flex_wrap()
+                                            .when(preview.member_count > 0, |row| {
+                                                let count = preview.member_count;
+                                                row.child(
+                                                    h_flex()
+                                                        .gap(zpx(5.))
+                                                        .items_center()
+                                                        .child(div().size(zpx(8.)).rounded_full().bg(palette.online))
+                                                        .child(
+                                                            div()
+                                                                .text_size(text(12.))
+                                                                .text_color(palette.text_secondary)
+                                                                .child(format!(
+                                                                    "{count} {}",
+                                                                    if count == 1 { "Member" } else { "Members" }
+                                                                )),
+                                                        ),
+                                                )
+                                            })
+                                            .when_some(preview.canonical_alias.clone().filter(|a| a != &preview.name), |row, alias| {
+                                                row.child(
+                                                    div()
+                                                        .truncate()
+                                                        .font_family(palette.mono_font.clone())
+                                                        .text_size(text(11.))
+                                                        .text_color(palette.text_tertiary)
+                                                        .child(alias),
+                                                )
+                                            }),
+                                    )
+                                })
+                                .children(est_label.map(|est| {
+                                    div()
+                                        .mt(zpx(3.))
+                                        .text_size(text(12.))
+                                        .text_color(palette.text_tertiary)
+                                        .child(est)
+                                }))
+                                .children(topic.map(|t| {
+                                    div()
+                                        .mt(zpx(6.))
+                                        .text_size(text(12.))
+                                        .line_height(gpui::relative(1.4))
+                                        .text_color(palette.text_secondary)
+                                        .child(t)
+                                }))
+                                .when(!traits.is_empty(), |col| {
+                                    col.child(
+                                        h_flex()
+                                            .mt(zpx(8.))
+                                            .flex_wrap()
+                                            .gap(zpx(5.))
+                                            .children(traits.into_iter().map(|tr| {
+                                                h_flex()
+                                                    .gap(zpx(4.))
+                                                    .items_center()
+                                                    .px(space(8.))
+                                                    .py(zpx(2.))
+                                                    .rounded(corner(8.))
+                                                    .bg(palette.raised)
+                                                    .border_1()
+                                                    .border_color(palette.border_subtle)
+                                                    .text_size(text(11.))
+                                                    .text_color(palette.text_secondary)
+                                                    .when(!tr.emoji.is_empty(), |r| r.child(tr.emoji))
+                                                    .child(tr.label)
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("space-invite-btn/{ev_key}")))
+                                        .mt(zpx(14.))
+                                        .h(zpx(38.))
+                                        .w_full()
+                                        .rounded(corner(8.))
+                                        .bg(btn_bg)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(text(13.5))
+                                        .text_color(gpui::rgb(0xFFFFFF))
+                                        .when(!is_joining, |d| {
+                                            d.cursor_pointer()
+                                                .hover(move |s| s.bg(btn_hover))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.join_invite(click_preview.clone(), cx);
+                                                }))
+                                        })
+                                        .child(btn_label),
+                                ),
+                        )
+                        .into_any_element(),
+                )
+            }
+            Some(InvitePreviewState::Loading | InvitePreviewState::None) => None,
+            None => {
+                self.invite_previews.insert(link.clone(), InvitePreviewState::Loading);
+                let fetch_link = link.clone();
+                let backend = Backend::global(cx);
+                let task = backend.run({
+                    let state = backend.state.clone();
+                    async move {
+                        let core = state.core().await?;
+                        horo_core::matrix::spaces::preview_invite(&core, &fetch_link).await
+                    }
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await.ok().and_then(|r| r.ok());
+                    let _ = this.update(cx, |this, cx| {
+                        this.invite_previews.insert(
+                            link,
+                            match result {
+                                Some(preview) => InvitePreviewState::Ready(preview),
+                                None => InvitePreviewState::None,
+                            },
+                        );
+                        cx.notify();
+                    });
+                })
+                .detach();
+                None
+            }
+        }
+    }
+
     /// One message, as MessageRow.tsx lays it out: a 40px column with the
     /// face (or, continuing a group, the time on hover), then the sender in
     /// their accent, the time and any device warning, the reply, the body,
@@ -3012,7 +3458,11 @@ impl Timeline {
                 .children(shield)
         });
 
-        let preview_card = if is_editing { None } else { self.link_preview(event, palette, cx) };
+        let preview_card = if is_editing {
+            None
+        } else {
+            self.space_invite_card(event, palette, cx).or_else(|| self.link_preview(event, palette, cx))
+        };
         let content = v_flex()
             .flex_1()
             .min_w_0()
