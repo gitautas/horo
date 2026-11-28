@@ -196,8 +196,9 @@ impl Screens {
     }
 
     fn set(&self, identity: &str, frame: Frame) {
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         if let Ok(mut map) = self.0.lock() {
-            let seq = map.get(identity).map_or(0, |p| p.seq + 1);
+            let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
             map.insert(identity.to_owned(), Picture { frame: Arc::new(frame), seq });
         }
     }

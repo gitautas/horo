@@ -68,6 +68,8 @@ pub struct Settings {
     meter: Option<Preview<horo_rtc::voice::Meter>>,
     /// Live mic-to-speaker loopback ("let's check" test), while active.
     loopback: Option<horo_rtc::voice::Loopback>,
+    /// True while listening for the next keypress to bind as Push-to-Talk.
+    recording_ptt: bool,
     /// The chosen camera, likewise; and the cameras there are.
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     camera: Option<Preview<crate::camera::Camera>>,
@@ -247,6 +249,7 @@ impl Settings {
             devices: None,
             meter: None,
             loopback: None,
+            recording_ptt: false,
             sensitivity,
             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
             camera: None,
@@ -785,42 +788,95 @@ impl Settings {
                                     .hover(|d| d.text_color(palette.text))
                                     .child(label)
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !ptt {
+                                            this.recording_ptt = false;
+                                        }
                                         this.store.update(cx, |s, cx| s.update_prefs(|p| p.push_to_talk = ptt, cx));
                                     }))
                             })),
                     )
                     .when(prefs.push_to_talk, |c| {
-                        let key_choices = [
-                            ("`", "` (backtick)"),
-                            ("v", "V"),
-                            ("f13", "F13"),
-                            ("capslock", "Caps Lock"),
-                        ];
+                        let recording = self.recording_ptt;
+                        let key_label = format_ptt_key(&prefs.ptt_key);
                         let delay_choices = [(0u32, "0 ms"), (200u32, "200 ms"), (500u32, "500 ms")];
                         c.child(
-                            h_flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap_2()
-                                .child(div().text_xs().text_color(palette.text_tertiary).child("key:"))
-                                .children(key_choices.into_iter().enumerate().map(|(i, (k, label))| {
-                                    let on = prefs.ptt_key == k;
-                                    div()
-                                        .id(("ptt-key", i))
-                                        .px_2p5()
-                                        .py(zpx(4.))
-                                        .rounded_full()
+                            v_flex()
+                                .gap(zpx(6.))
+                                .child(div().text_xs().text_color(palette.text_tertiary).child("shortcut"))
+                                .child(
+                                    h_flex()
+                                        .id("ptt-keybind-box")
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_3()
+                                        .max_w(zpx(340.))
+                                        .px(space(12.))
+                                        .py(zpx(8.))
+                                        .rounded(corner(10.))
+                                        .bg(if recording { gpui::Hsla { a: 0.10, ..palette.danger } } else { palette.inset })
                                         .border_1()
-                                        .border_color(if on { palette.accent } else { palette.border })
-                                        .when(on, |d| d.bg(gpui::Hsla { a: 0.12, ..palette.accent }))
-                                        .text_xs()
-                                        .text_color(if on { palette.text } else { palette.text_secondary })
+                                        .border_color(if recording { palette.danger } else { palette.border })
                                         .cursor_pointer()
-                                        .child(label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.store.update(cx, |s, cx| s.update_prefs(|p| p.ptt_key = k.to_owned(), cx));
+                                        .hover(|d| {
+                                            d.border_color(if recording { palette.danger } else { palette.accent })
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.recording_ptt = !this.recording_ptt;
+                                            if this.recording_ptt {
+                                                this.focus.focus(window, cx);
+                                            }
+                                            cx.notify();
                                         }))
-                                })),
+                                        .child(if recording {
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(div().size(zpx(8.)).rounded_full().bg(palette.danger))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(palette.text)
+                                                        .child("press any key…"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.text_tertiary)
+                                                        .child("esc to cancel"),
+                                                )
+                                                .into_any_element()
+                                        } else {
+                                            h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .px(space(8.))
+                                                        .py(zpx(3.))
+                                                        .rounded(corner(6.))
+                                                        .bg(palette.raised)
+                                                        .border_1()
+                                                        .border_color(palette.border)
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(palette.text)
+                                                        .child(key_label),
+                                                )
+                                                .into_any_element()
+                                        })
+                                        .child(
+                                            div()
+                                                .px(space(8.))
+                                                .py(zpx(4.))
+                                                .rounded(corner(6.))
+                                                .bg(if recording { palette.danger } else { palette.raised })
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(if recording { gpui::white() } else { palette.text_secondary })
+                                                .child(if recording { "stop" } else { "edit keybind" }),
+                                        ),
+                                ),
                         )
                         .child(
                             h_flex()
@@ -1522,9 +1578,43 @@ impl Render for Settings {
                 .id("settings")
                 .track_focus(&self.focus)
                 .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if this.recording_ptt {
+                        let key = event.keystroke.key.as_str();
+                        if key == "escape" {
+                            this.recording_ptt = false;
+                        } else if !key.is_empty() {
+                            let normalized = key.to_lowercase();
+                            this.recording_ptt = false;
+                            this.store.update(cx, |s, cx| s.update_prefs(|p| p.ptt_key = normalized, cx));
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
                     if event.keystroke.key == "escape" {
                         this.close(cx);
                         cx.stop_propagation();
+                    }
+                }))
+                .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                    if !this.recording_ptt {
+                        return;
+                    }
+                    let m = event.modifiers;
+                    let picked = if m.alt && !m.control && !m.shift && !m.platform {
+                        Some("alt")
+                    } else if m.control && !m.alt && !m.shift && !m.platform {
+                        Some("control")
+                    } else if m.shift && !m.alt && !m.control && !m.platform {
+                        Some("shift")
+                    } else {
+                        None
+                    };
+                    if let Some(key) = picked {
+                        this.recording_ptt = false;
+                        this.store.update(cx, |s, cx| s.update_prefs(|p| p.ptt_key = key.to_owned(), cx));
+                        cx.stop_propagation();
+                        cx.notify();
                     }
                 }))
                 .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, cx| this.close(cx)))
@@ -1581,7 +1671,7 @@ fn section_matches(section: SettingsSection, needle: &str) -> bool {
     let keywords: &[&str] = match section {
         SettingsSection::Account => &["profile", "bio", "status", "avatar", "cover", "sign out", "logout", "user", "homeserver"],
         SettingsSection::Security => &["device", "verify", "backup", "recovery", "key", "encryption", "cross-signing"],
-        SettingsSection::Voice => &["mic", "microphone", "speaker", "audio", "camera", "video", "noise", "gate", "sensitivity", "call"],
+        SettingsSection::Voice => &["mic", "microphone", "speaker", "audio", "camera", "video", "noise", "gate", "sensitivity", "call", "push", "ptt", "keybind", "shortcut"],
         SettingsSection::Notifications => &["banner", "sound", "volume", "ring", "alert", "ping", "mute"],
         SettingsSection::Packs => &["emoji", "emote", "sticker", "pack", "shortcode"],
         SettingsSection::Appearance => &["theme", "accent", "color", "colour", "shade", "contrast", "font", "text", "size", "zoom", "link", "preview"],
@@ -1609,4 +1699,34 @@ fn field(palette: &Palette, label: &str, hint: Option<&str>) -> gpui::Div {
         .pt_1()
         .child(div().text_sm().text_color(palette.text_secondary).child(SharedString::from(label.to_owned())))
         .children(hint.map(|h| div().text_xs().text_color(palette.text_tertiary).child(SharedString::from(h.to_owned()))))
+}
+
+/// Human-friendly label for a saved Push-to-Talk key name.
+fn format_ptt_key(key: &str) -> String {
+    match key.to_ascii_lowercase().as_str() {
+        "`" => "` (Backtick)".into(),
+        " " | "space" => "Space".into(),
+        "tab" => "Tab".into(),
+        "enter" | "return" => "Enter".into(),
+        "backspace" => "Backspace".into(),
+        "delete" => "Delete".into(),
+        "capslock" => "Caps Lock".into(),
+        "alt" => if cfg!(target_os = "macos") { "Option (Alt)".into() } else { "Alt".into() },
+        "control" => "Ctrl".into(),
+        "shift" => "Shift".into(),
+        "up" => "↑".into(),
+        "down" => "↓".into(),
+        "left" => "←".into(),
+        "right" => "→".into(),
+        other if other.is_empty() => "Not set".into(),
+        other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) => other.to_ascii_uppercase(),
+        other if other.chars().count() == 1 => other.to_uppercase(),
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => "Not set".into(),
+            }
+        }
+    }
 }

@@ -2531,6 +2531,24 @@ impl Render for Shell {
                     this.store.update(cx, |s, cx| s.set_ptt_active(false, cx));
                 }
             }))
+            .on_modifiers_changed(cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                let (ptt, key, settings_open) = {
+                    let s = this.store.read(cx);
+                    (s.prefs.push_to_talk, s.prefs.ptt_key.clone(), s.settings.is_some())
+                };
+                if !ptt || settings_open {
+                    return;
+                }
+                let active = match key.to_ascii_lowercase().as_str() {
+                    "alt" => Some(event.modifiers.alt),
+                    "control" => Some(event.modifiers.control),
+                    "shift" => Some(event.modifiers.shift),
+                    _ => None,
+                };
+                if let Some(active) = active {
+                    this.store.update(cx, |s, cx| s.set_ptt_active(active, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 if this.store.read(cx).settings.is_none() {
                     this.open_settings(cx);

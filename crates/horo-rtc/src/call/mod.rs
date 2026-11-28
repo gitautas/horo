@@ -1291,7 +1291,8 @@ impl Engine {
                     }
                 }
                 self.owners.extend(incoming);
-                let answer = match self.link.subscriber.accept_offer(&offer.sdp).await {
+                let reset_mid_ids: Vec<Mid> = reset_mids.iter().map(|m| Mid::from(m.as_str())).collect();
+                let answer = match self.link.subscriber.accept_offer(&offer.sdp, reset_mid_ids).await {
                     Ok(answer) => answer,
                     Err(e) => return Err(Trouble::Rejoin(format!("subscriber offer: {e}"))),
                 };

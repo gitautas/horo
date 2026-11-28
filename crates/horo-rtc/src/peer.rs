@@ -198,7 +198,7 @@ pub enum PeerEvent {
 enum Command {
     OfferMedia { kind: MediaKind, stream_id: String, track_id: String, rids: Vec<String>, reply: oneshot::Sender<Result<(String, Mid)>> },
     AcceptAnswer { sdp: String, reply: oneshot::Sender<Result<()>> },
-    AcceptOffer { sdp: String, reply: oneshot::Sender<Result<String>> },
+    AcceptOffer { sdp: String, reset_mids: Vec<Mid>, reply: oneshot::Sender<Result<String>> },
     RemoteCandidate(String),
     WriteAudio { mid: Mid, rtp_time: u64, data: Vec<u8>, audio_level: Option<(i8, bool)> },
     RequestKeyframe { mid: Mid },
@@ -279,8 +279,10 @@ impl Peer {
     }
 
     /// Answer the remote side's offer (the subscriber connection).
-    pub async fn accept_offer(&self, sdp: &str) -> Result<String> {
-        self.ask(|reply| Command::AcceptOffer { sdp: sdp.into(), reply }).await
+    /// `reset_mids` lists media lines whose `a=msid` owner changed so stale
+    /// `StreamRx` SSRCs from a previous participant/track are purged first.
+    pub async fn accept_offer(&self, sdp: &str, reset_mids: Vec<Mid>) -> Result<String> {
+        self.ask(|reply| Command::AcceptOffer { sdp: sdp.into(), reset_mids, reply }).await
     }
 
     /// A remote candidate, as an SDP `candidate:` line. An empty line is
@@ -763,8 +765,18 @@ impl Driver {
                 })();
                 let _ = reply.send(result);
             }
-            Command::AcceptOffer { sdp, reply } => {
+            Command::AcceptOffer { sdp, reset_mids, reply } => {
                 let result = (|| {
+                    // str0m keeps old `StreamRx` entries when a transceiver goes
+                    // `a=inactive` or is recycled for a new participant/SSRC,
+                    // causing `writer.request_keyframe()` to send PLIs to the
+                    // dead SSRC. Purge stale receive streams on inactive or
+                    // reassigned mids before accepting the new offer.
+                    for mid in reset_mids.into_iter().chain(inactive_mids(&sdp)) {
+                        while let Some(ssrc) = self.rtc.direct_api().stream_rx_by_mid(mid, None).map(|s| s.ssrc()) {
+                            self.rtc.direct_api().remove_stream_rx(ssrc);
+                        }
+                    }
                     let offer = SdpOffer::from_sdp_string(&sdp).map_err(|e| PeerError::Sdp(e.to_string()))?;
                     let answer = self.rtc.sdp_api().accept_offer(offer)?;
                     self.drain()?;
@@ -1028,9 +1040,44 @@ fn spawn_rfc4571_reader(
     })
 }
 
+/// Media lines marked `a=inactive` in an SDP offer (e.g. a participant left
+/// and LiveKit deactivated their transceiver for later reuse).
+fn inactive_mids(sdp: &str) -> Vec<Mid> {
+    let mut out = Vec::new();
+    let mut mid: Option<&str> = None;
+    let mut inactive = false;
+    let flush = |mid: &mut Option<&str>, inactive: &mut bool, out: &mut Vec<Mid>| {
+        if *inactive
+            && let Some(m) = mid.take()
+        {
+            out.push(Mid::from(m));
+        }
+        *mid = None;
+        *inactive = false;
+    };
+    for line in sdp.lines() {
+        let line = line.trim();
+        if line.starts_with("m=") {
+            flush(&mut mid, &mut inactive, &mut out);
+        } else if let Some(m) = line.strip_prefix("a=mid:") {
+            mid = Some(m);
+        } else if line == "a=inactive" {
+            inactive = true;
+        }
+    }
+    flush(&mut mid, &mut inactive, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inactive_mids_finds_deactivated_transceivers() {
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendonly\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=inactive\r\na=mid:1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:2\r\na=inactive\r\n";
+        assert_eq!(inactive_mids(sdp), vec![Mid::from("1"), Mid::from("2")]);
+    }
 
     #[test]
     fn turn_uris_in_the_shapes_servers_hand_out() {

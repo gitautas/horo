@@ -1666,7 +1666,12 @@ fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::
     thread_local! {
         static CONVERTED: RefCell<HashMap<String, Converted>> = RefCell::new(HashMap::new());
     }
-    let picture = screens.get(identity)?;
+    let Some(picture) = screens.get(identity) else {
+        CONVERTED.with_borrow_mut(|cache| {
+            cache.remove(identity);
+        });
+        return None;
+    };
     let buffer = CONVERTED.with_borrow_mut(|cache| {
         match cache.get(identity) {
             Some((seq, buffer)) if *seq == picture.seq => Some(buffer.clone()),
