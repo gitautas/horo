@@ -26,6 +26,67 @@ use crate::{
 };
 
 pub const PROFILE_EVENT_TYPE: &str = "im.horo.space_profile";
+pub const RTC_CONFIG_EVENT_TYPE: &str = "im.horo.rtc_config";
+
+/// Admin-configurable LiveKit / WebRTC call defaults and limits, stored as
+/// `im.horo.rtc_config` (state key `""`) on a Space or voice room, or published
+/// homeserver-wide under `im.horo.rtc_defaults` in `/.well-known/matrix/client`.
+///
+/// Any `None` field inherits from the next lower layer (room → space →
+/// homeserver `.well-known` → built-in defaults).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RtcConfigDto {
+    /// Voice microphone Opus bitrate in kbit/s (e.g. 24, 32, 64, 96, 128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_bitrate_kbps: Option<u32>,
+    /// Screen-share audio Opus bitrate in kbit/s (e.g. 32, 64, 96, 128).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_audio_bitrate_kbps: Option<u32>,
+    /// Camera VP8 reference bitrate at 720p in kbit/s (e.g. 600, 1200, 2000, 3000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_bitrate_kbps: Option<u32>,
+    /// Camera maximum FPS (e.g. 15, 24, 30).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera_max_fps: Option<u32>,
+    /// Screen-share VP8 reference bitrate at 1080p in kbit/s (e.g. 1200, 2500, 4000, 6000).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_bitrate_kbps: Option<u32>,
+    /// Screen-share max resolution preset ("720p" or "1080p").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_max_resolution: Option<String>,
+    /// Screen-share maximum FPS (e.g. 15, 30, 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_max_fps: Option<u32>,
+    /// Optional custom LiveKit focus service URL overriding `.well-known`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub livekit_service_url: Option<String>,
+}
+
+impl RtcConfigDto {
+    /// Overlay `higher` on top of `self`: every `Some` field in `higher` wins.
+    pub fn merge(&self, higher: &RtcConfigDto) -> RtcConfigDto {
+        RtcConfigDto {
+            audio_bitrate_kbps: higher.audio_bitrate_kbps.or(self.audio_bitrate_kbps),
+            screen_audio_bitrate_kbps: higher.screen_audio_bitrate_kbps.or(self.screen_audio_bitrate_kbps),
+            camera_bitrate_kbps: higher.camera_bitrate_kbps.or(self.camera_bitrate_kbps),
+            camera_max_fps: higher.camera_max_fps.or(self.camera_max_fps),
+            screen_bitrate_kbps: higher.screen_bitrate_kbps.or(self.screen_bitrate_kbps),
+            screen_max_resolution: higher
+                .screen_max_resolution
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| self.screen_max_resolution.clone()),
+            screen_max_fps: higher.screen_max_fps.or(self.screen_max_fps),
+            livekit_service_url: higher
+                .livekit_service_url
+                .clone()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| self.livekit_service_url.clone()),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,10 +160,12 @@ pub struct SpaceDetailsDto {
     pub member_count: u64,
     pub join_rule: String,
     pub profile: SpaceProfileDto,
+    pub rtc_config: RtcConfigDto,
     pub can_edit_name: bool,
     pub can_edit_topic: bool,
     pub can_edit_avatar: bool,
     pub can_edit_profile: bool,
+    pub can_edit_rtc_config: bool,
     pub can_edit_access: bool,
     pub can_edit_alias: bool,
     pub can_manage_roles: bool,
@@ -112,7 +175,34 @@ pub struct SpaceDetailsDto {
 }
 
 /// Read `im.horo.space_profile` from a Space.
+///
+/// Sliding Sync's `RoomListService` uses a fixed `required_state` set that
+/// doesn't include custom state event types like `im.horo.space_profile`, so
+/// the local SDK store won't receive it via sync. Query the homeserver
+/// directly and fall back to the local cache only when offline.
 pub async fn get_profile(core: &MatrixCore, space_id: &RoomId) -> Result<SpaceProfileDto> {
+    use matrix_sdk::ruma::api::{client::state::get_state_event_for_key, error::ErrorKind};
+
+    let req = get_state_event_for_key::v3::Request::new(
+        space_id.to_owned(),
+        StateEventType::from(PROFILE_EVENT_TYPE),
+        String::new(),
+    );
+    match core.client.send(req).await {
+        Ok(resp) => {
+            return Ok(resp
+                .into_content()
+                .deserialize_as_unchecked::<SpaceProfileDto>()
+                .unwrap_or_default());
+        }
+        Err(err) if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound)) => {
+            return Ok(SpaceProfileDto::default());
+        }
+        Err(err) => {
+            tracing::debug!("couldn't fetch {PROFILE_EVENT_TYPE} for {space_id} from server, falling back to cache: {err}");
+        }
+    }
+
     let room = core.room(&space_id.to_owned())?;
     let Some(event) = room.get_state_event(StateEventType::from(PROFILE_EVENT_TYPE), "").await? else {
         return Ok(SpaceProfileDto::default());
@@ -136,6 +226,92 @@ pub async fn save_profile(core: &MatrixCore, space_id: &RoomId, profile: &SpaceP
     Ok(())
 }
 
+/// Read `im.horo.rtc_config` from a Space or voice room (direct homeserver
+/// query with offline cache fallback, since Sliding Sync doesn't include
+/// custom state event types).
+pub async fn get_rtc_config(core: &MatrixCore, room_id: &RoomId) -> Result<RtcConfigDto> {
+    use matrix_sdk::ruma::api::{client::state::get_state_event_for_key, error::ErrorKind};
+
+    let req = get_state_event_for_key::v3::Request::new(
+        room_id.to_owned(),
+        StateEventType::from(RTC_CONFIG_EVENT_TYPE),
+        String::new(),
+    );
+    match core.client.send(req).await {
+        Ok(resp) => {
+            return Ok(resp
+                .into_content()
+                .deserialize_as_unchecked::<RtcConfigDto>()
+                .unwrap_or_default());
+        }
+        Err(err) if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound)) => {
+            return Ok(RtcConfigDto::default());
+        }
+        Err(err) => {
+            tracing::debug!("couldn't fetch {RTC_CONFIG_EVENT_TYPE} for {room_id} from server, falling back to cache: {err}");
+        }
+    }
+
+    let room = core.room(&room_id.to_owned())?;
+    let Some(event) = room.get_state_event(StateEventType::from(RTC_CONFIG_EVENT_TYPE), "").await? else {
+        return Ok(RtcConfigDto::default());
+    };
+    let value = match &event {
+        RawAnySyncOrStrippedState::Sync(raw) => raw.deserialize_as_unchecked::<serde_json::Value>(),
+        RawAnySyncOrStrippedState::Stripped(raw) => raw.deserialize_as_unchecked::<serde_json::Value>(),
+    };
+    let Ok(value) = value else {
+        return Ok(RtcConfigDto::default());
+    };
+    let content = value.get("content").cloned().unwrap_or_default();
+    Ok(serde_json::from_value(content).unwrap_or_default())
+}
+
+/// Write `im.horo.rtc_config` to a Space or voice room.
+pub async fn save_rtc_config(core: &MatrixCore, room_id: &RoomId, cfg: &RtcConfigDto) -> Result<()> {
+    let room = core.room(&room_id.to_owned())?;
+    let body = serde_json::to_value(cfg).map_err(|e| Error::Other(e.to_string()))?;
+    room.send_state_event_raw(RTC_CONFIG_EVENT_TYPE, "", body).await?;
+    Ok(())
+}
+
+/// Read optional homeserver-wide RTC defaults from `/.well-known/matrix/client`
+/// under `"im.horo.rtc_defaults"`.
+pub async fn discover_well_known_rtc_config(homeserver_url: &str) -> Option<RtcConfigDto> {
+    let base = url::Url::parse(homeserver_url).ok()?;
+    let well_known = base.join("/.well-known/matrix/client").ok()?;
+    let body: serde_json::Value = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .ok()?
+        .get(well_known)
+        .send()
+        .await
+        .ok()?
+        .json()
+        .await
+        .ok()?;
+    let block = body.get("im.horo.rtc_defaults")?;
+    serde_json::from_value(block.clone()).ok()
+}
+
+/// Resolve the effective RTC config for a call in `room_id`, layering:
+/// homeserver `.well-known` → parent Space `im.horo.rtc_config` → room `im.horo.rtc_config`.
+pub async fn resolve_rtc_config(core: &MatrixCore, room_id: &RoomId, space_id: Option<&RoomId>) -> RtcConfigDto {
+    let hs_url = core.client.homeserver().to_string();
+    let (wk, space_cfg, room_cfg) = tokio::join!(
+        discover_well_known_rtc_config(&hs_url),
+        async {
+            match space_id {
+                Some(sid) => get_rtc_config(core, sid).await.unwrap_or_default(),
+                None => RtcConfigDto::default(),
+            }
+        },
+        async { get_rtc_config(core, room_id).await.unwrap_or_default() },
+    );
+    wk.unwrap_or_default().merge(&space_cfg).merge(&room_cfg)
+}
+
 /// Read full Space details, permissions, and custom profile for Space Settings.
 pub async fn details(core: &MatrixCore, space_id: &RoomId) -> Result<SpaceDetailsDto> {
     let room = core.room(&space_id.to_owned())?;
@@ -152,13 +328,17 @@ pub async fn details(core: &MatrixCore, space_id: &RoomId) -> Result<SpaceDetail
         _ => "invite",
     }
     .to_owned();
-    let profile = get_profile(core, space_id).await.unwrap_or_default();
+    let (profile, rtc_config) = tokio::join!(
+        async { get_profile(core, space_id).await.unwrap_or_default() },
+        async { get_rtc_config(core, space_id).await.unwrap_or_default() },
+    );
 
     let (
         can_edit_name,
         can_edit_topic,
         can_edit_avatar,
         can_edit_profile,
+        can_edit_rtc_config,
         can_edit_access,
         can_edit_alias,
         can_manage_roles,
@@ -171,6 +351,7 @@ pub async fn details(core: &MatrixCore, space_id: &RoomId) -> Result<SpaceDetail
             pl.user_can_send_state(&own, StateEventType::RoomTopic),
             pl.user_can_send_state(&own, StateEventType::RoomAvatar),
             pl.user_can_send_state(&own, StateEventType::from(PROFILE_EVENT_TYPE)),
+            pl.user_can_send_state(&own, StateEventType::from(RTC_CONFIG_EVENT_TYPE)),
             pl.user_can_send_state(&own, StateEventType::RoomJoinRules),
             pl.user_can_send_state(&own, StateEventType::RoomCanonicalAlias),
             pl.user_can_send_state(&own, StateEventType::from(roles::EVENT_TYPE)),
@@ -178,7 +359,7 @@ pub async fn details(core: &MatrixCore, space_id: &RoomId) -> Result<SpaceDetail
             pl.user_can_do(&own, PowerLevelAction::Ban),
             pl.user_can_send_state(&own, StateEventType::RoomPowerLevels),
         ),
-        Err(_) => (false, false, false, false, false, false, false, false, false, false),
+        Err(_) => (false, false, false, false, false, false, false, false, false, false, false),
     };
 
     let creator_domain = room
@@ -215,10 +396,12 @@ pub async fn details(core: &MatrixCore, space_id: &RoomId) -> Result<SpaceDetail
         member_count,
         join_rule,
         profile,
+        rtc_config,
         can_edit_name,
         can_edit_topic,
         can_edit_avatar,
         can_edit_profile,
+        can_edit_rtc_config,
         can_edit_access,
         can_edit_alias,
         can_manage_roles,
@@ -383,5 +566,33 @@ mod tests {
         );
         assert_eq!(space_invite_url(Some("https://matrix.to/#/"), "#uwu:m.uwu.lt", Some("m.uwu.lt")), "https://matrix.to/#/#uwu:m.uwu.lt");
         assert_eq!(space_invite_url(Some("https://uwu.lt/join"), "#uwu:m.uwu.lt", None), "https://uwu.lt/join/#uwu:m.uwu.lt");
+    }
+
+    #[test]
+    fn rtc_config_round_trips_and_merges_layers() {
+        let base = RtcConfigDto {
+            audio_bitrate_kbps: Some(32),
+            screen_audio_bitrate_kbps: Some(64),
+            camera_bitrate_kbps: Some(1200),
+            camera_max_fps: Some(30),
+            screen_bitrate_kbps: Some(2500),
+            screen_max_resolution: Some("1080p".into()),
+            screen_max_fps: Some(30),
+            livekit_service_url: Some("https://lk.example.org".into()),
+        };
+        let json = serde_json::to_value(&base).unwrap();
+        let back: RtcConfigDto = serde_json::from_value(json).unwrap();
+        assert_eq!(back, base);
+
+        let override_cfg = RtcConfigDto {
+            audio_bitrate_kbps: Some(96),
+            screen_max_fps: Some(60),
+            ..Default::default()
+        };
+        let merged = base.merge(&override_cfg);
+        assert_eq!(merged.audio_bitrate_kbps, Some(96));
+        assert_eq!(merged.screen_max_fps, Some(60));
+        assert_eq!(merged.camera_bitrate_kbps, Some(1200));
+        assert_eq!(merged.livekit_service_url.as_deref(), Some("https://lk.example.org"));
     }
 }

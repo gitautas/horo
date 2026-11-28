@@ -164,6 +164,8 @@ impl Contrast {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Appearance {
     pub theme: ThemeName,
+    /// Optional filename stem (without `.toml`) of a custom theme in `<data_dir>/themes/`.
+    pub custom_theme: Option<String>,
     pub accent: Accent,
     pub shade: Shade,
     pub contrast: Contrast,
@@ -172,6 +174,190 @@ pub struct Appearance {
     pub font_family: String,
     /// Message text, in px.
     pub message_font_size: f32,
+}
+
+/// A user-authored TOML theme file loaded from `<data_dir>/themes/<id>.toml`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CustomThemeFile {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    /// Built-in base theme to inherit unset tokens from (`"horo"` or `"classic"`).
+    pub base: Option<ThemeName>,
+    pub colors: CustomThemeColors,
+    pub fonts: CustomThemeFonts,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CustomThemeColors {
+    pub app: Option<String>,
+    pub card: Option<String>,
+    pub raised: Option<String>,
+    pub inset: Option<String>,
+    pub text: Option<String>,
+    pub text_secondary: Option<String>,
+    pub text_tertiary: Option<String>,
+    pub text_on_accent: Option<String>,
+    pub accent: Option<String>,
+    pub accent_hover: Option<String>,
+    pub accent_press: Option<String>,
+    pub accent_secondary: Option<String>,
+    pub accent_tertiary: Option<String>,
+    pub accent_quaternary: Option<String>,
+    pub border_subtle: Option<String>,
+    pub border: Option<String>,
+    pub border_strong: Option<String>,
+    pub online: Option<String>,
+    pub idle: Option<String>,
+    pub offline: Option<String>,
+    pub danger: Option<String>,
+    pub overlay: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CustomThemeFonts {
+    pub body: Option<String>,
+    pub heading: Option<String>,
+    pub mono: Option<String>,
+}
+
+/// One discovered custom TOML theme.
+#[derive(Debug, Clone)]
+pub struct CustomTheme {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub file: CustomThemeFile,
+}
+
+/// Directory storing user TOML themes (`<data_dir>/themes`).
+pub fn themes_dir(data_dir: &std::path::Path) -> std::path::PathBuf {
+    data_dir.join("themes")
+}
+
+/// Parse a `#RGB`, `#RRGGBB`, or `#RRGGBBAA` hex color string into `Hsla`.
+pub fn parse_hex_color(raw: &str) -> Option<Hsla> {
+    let s = raw.trim().trim_start_matches('#');
+    let (r, g, b, a) = match s.len() {
+        3 => {
+            let r = u8::from_str_radix(&s[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&s[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&s[2..3], 16).ok()? * 17;
+            (r, g, b, 255u8)
+        }
+        6 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            (r, g, b, 255u8)
+        }
+        8 => {
+            let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&s[6..8], 16).ok()?;
+            (r, g, b, a)
+        }
+        _ => return None,
+    };
+    Some(Rgba { r: f32::from(r) / 255., g: f32::from(g) / 255., b: f32::from(b) / 255., a: f32::from(a) / 255. }.into())
+}
+
+fn parse_hex_rgb_u32(raw: &str) -> Option<u32> {
+    let s = raw.trim().trim_start_matches('#');
+    if s.len() == 6 || s.len() == 8 {
+        u32::from_str_radix(&s[0..6], 16).ok()
+    } else {
+        None
+    }
+}
+
+/// List all valid `*.toml` custom themes in `<data_dir>/themes/`.
+pub fn list_custom_themes(data_dir: &std::path::Path) -> Vec<CustomTheme> {
+    let dir = themes_dir(data_dir);
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned) else { continue };
+        let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+        match toml::from_str::<CustomThemeFile>(&raw) {
+            Ok(file) => {
+                let name = file.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| id.clone());
+                let description = file.description.clone().filter(|s| !s.trim().is_empty());
+                out.push(CustomTheme { id, name, description, file });
+            }
+            Err(e) => tracing::warn!("ignoring invalid custom theme {}: {e}", path.display()),
+        }
+    }
+    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out
+}
+
+/// Load a single custom theme by its filename stem (`id`).
+pub fn load_custom_theme(data_dir: &std::path::Path, id: &str) -> Option<CustomTheme> {
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return None;
+    }
+    let path = themes_dir(data_dir).join(format!("{id}.toml"));
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let file = toml::from_str::<CustomThemeFile>(&raw).ok()?;
+    let name = file.name.clone().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| id.to_owned());
+    let description = file.description.clone().filter(|s| !s.trim().is_empty());
+    Some(CustomTheme { id: id.to_owned(), name, description, file })
+}
+
+const EXAMPLE_THEME_TOML: &str = r##"# Example custom horo theme.
+# Drop any `.toml` file into this folder and click "reload" in Settings -> Appearance.
+# Every field is optional; omitted fields inherit from `base` ("horo" or "classic").
+
+name = "Catppuccin Mocha"
+description = "Soothing pastel dark theme"
+base = "horo"
+
+[colors]
+app = "#1e1e2e"
+card = "#181825"
+raised = "#313244"
+inset = "#11111b"
+text = "#cdd6f4"
+text_secondary = "#bac2de"
+text_tertiary = "#a6adc8"
+text_on_accent = "#11111b"
+accent = "#cba6f7"
+accent_hover = "#d8b4fe"
+accent_press = "#b48ead"
+accent_secondary = "#f38ba8"
+accent_tertiary = "#89b4fa"
+accent_quaternary = "#94e2d5"
+border_subtle = "#313244"
+border = "#45475a"
+border_strong = "#585b70"
+online = "#a6e3a1"
+idle = "#f9e2af"
+offline = "#6c7086"
+danger = "#f38ba8"
+
+[fonts]
+# body = "Sora"
+# heading = "Crimson Pro"
+# mono = "JetBrains Mono"
+"##;
+
+/// Ensure `<data_dir>/themes/` exists and write `catppuccin-mocha.toml` as a starter template.
+pub fn write_example_theme(data_dir: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let dir = themes_dir(data_dir);
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("catppuccin-mocha.toml");
+    if !path.exists() {
+        std::fs::write(&path, EXAMPLE_THEME_TOML)?;
+    }
+    Ok(path)
 }
 
 /// The range the message text size covers.
@@ -388,6 +574,49 @@ impl Palette {
             mono_font: MONO_FONT.into(),
         }
     }
+
+    /// Apply a custom TOML theme's color and font overrides onto this palette.
+    pub fn apply_custom(&mut self, file: &CustomThemeFile) {
+        let c = &file.colors;
+        macro_rules! color {
+            ($field:ident) => {
+                if let Some(v) = c.$field.as_deref().and_then(parse_hex_color) {
+                    self.$field = v;
+                }
+            };
+        }
+        color!(app);
+        color!(card);
+        color!(raised);
+        color!(inset);
+        color!(text);
+        color!(text_secondary);
+        color!(text_tertiary);
+        color!(text_on_accent);
+        color!(accent);
+        color!(accent_hover);
+        color!(accent_press);
+        color!(accent_secondary);
+        color!(accent_tertiary);
+        color!(accent_quaternary);
+        color!(border_subtle);
+        color!(border);
+        color!(border_strong);
+        color!(online);
+        color!(idle);
+        color!(offline);
+        color!(danger);
+        color!(overlay);
+        if let Some(f) = file.fonts.body.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.body_font = f.to_owned().into();
+        }
+        if let Some(f) = file.fonts.heading.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.heading_font = f.to_owned().into();
+        }
+        if let Some(f) = file.fonts.mono.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            self.mono_font = f.to_owned().into();
+        }
+    }
 }
 
 /// The theme's scales and the message size, read by the size helpers
@@ -485,13 +714,14 @@ pub fn install(cx: &mut App) {
     if let Err(e) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
         tracing::warn!("couldn't load horo's fonts: {e}");
     }
-    apply(&Appearance::default(), cx);
+    apply(&Appearance::default(), None, cx);
 }
 
 impl Default for Appearance {
     fn default() -> Appearance {
         Appearance {
             theme: ThemeName::default(),
+            custom_theme: None,
             accent: Accent::default(),
             shade: Shade::default(),
             contrast: Contrast::default(),
@@ -503,16 +733,34 @@ impl Default for Appearance {
 
 /// Make `appearance` the look: the palette global, the scales, and
 /// gpui-component dressed to match. The caller redraws.
-pub fn apply(appearance: &Appearance, cx: &mut App) {
-    let palette = Palette::build(appearance);
-    let b = base(appearance.theme);
+pub fn apply(appearance: &Appearance, data_dir: Option<&std::path::Path>, cx: &mut App) {
+    let custom = appearance
+        .custom_theme
+        .as_deref()
+        .and_then(|id| data_dir.and_then(|dir| load_custom_theme(dir, id)));
+    let effective_theme = custom.as_ref().and_then(|t| t.file.base).unwrap_or(appearance.theme);
+    let mut palette = Palette::build(&Appearance { theme: effective_theme, ..appearance.clone() });
+    if let Some(ref ct) = custom {
+        palette.apply_custom(&ct.file);
+    }
+    let b = base(effective_theme);
     let primary = match appearance.accent {
         Accent::Acid => b.acid[0],
         Accent::Pink => b.pink[0],
         Accent::Violet => b.violet[0],
         Accent::Cyan => b.cyan[0],
     };
-    for (slot, colour) in NAME_COLOURS.iter().zip([primary, b.pink[0], b.violet[0], b.cyan[0]]) {
+    let name_hex = if let Some(ref ct) = custom {
+        [
+            ct.file.colors.accent.as_deref().and_then(parse_hex_rgb_u32).unwrap_or(primary),
+            ct.file.colors.accent_secondary.as_deref().and_then(parse_hex_rgb_u32).unwrap_or(b.pink[0]),
+            ct.file.colors.accent_tertiary.as_deref().and_then(parse_hex_rgb_u32).unwrap_or(b.violet[0]),
+            ct.file.colors.accent_quaternary.as_deref().and_then(parse_hex_rgb_u32).unwrap_or(b.cyan[0]),
+        ]
+    } else {
+        [primary, b.pink[0], b.violet[0], b.cyan[0]]
+    };
+    for (slot, colour) in NAME_COLOURS.iter().zip(name_hex) {
         slot.store(colour, Ordering::Relaxed);
     }
     let scales = b.scales;

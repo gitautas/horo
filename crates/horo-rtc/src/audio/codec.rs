@@ -14,14 +14,19 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    /// Voice mode, 32 kb/s, in-band FEC on: each packet carries a coarse copy
+    /// Voice mode, default 32 kb/s, in-band FEC on: each packet carries a coarse copy
     /// of the previous frame, so one lost packet can be rebuilt from the next
     /// (see [`super::jitter`]). DTX stays off: a sender that goes quiet looks
     /// exactly like loss to the receiver, and the gate already sends silence
     /// cheaply.
     pub fn new() -> Result<Encoder, CodecError> {
+        Self::with_bitrate(32_000)
+    }
+
+    /// Voice mode at an explicit Opus bitrate (bits/sec, clamped to 12..=128 kbps).
+    pub fn with_bitrate(bitrate_bps: i32) -> Result<Encoder, CodecError> {
         let mut inner = opus::Encoder::new(SAMPLE_RATE, opus::Channels::Mono, opus::Application::Voip)?;
-        inner.set_bitrate(opus::Bitrate::Bits(32_000))?;
+        inner.set_bitrate(opus::Bitrate::Bits(bitrate_bps.clamp(12_000, 128_000)))?;
         inner.set_inband_fec(true)?;
         // FEC is only produced when the encoder expects loss.
         inner.set_packet_loss_perc(10)?;

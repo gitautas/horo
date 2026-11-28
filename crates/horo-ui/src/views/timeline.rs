@@ -95,6 +95,8 @@ pub struct Timeline {
     pins_open: bool,
     pins: Option<Vec<TimelineItemDto>>,
     pinned_ids: HashSet<String>,
+    /// Which pinned message is shown in the top Telegram-style banner (newest first).
+    pin_cursor: usize,
     /// Cached OpenGraph link previews keyed by URL.
     link_previews: HashMap<String, LinkPreviewState>,
     /// Message currently being edited inline in the timeline.
@@ -254,6 +256,7 @@ impl Timeline {
             pins_open: false,
             pins: None,
             pinned_ids: HashSet::new(),
+            pin_cursor: 0,
             link_previews: HashMap::new(),
             editing: None,
             forwarding: None,
@@ -290,6 +293,9 @@ impl Timeline {
         }
         self.mark_read(cx);
         self.report_people(cx);
+        if self.thread_root.is_none() {
+            self.load_pins(cx);
+        }
         cx.notify();
     }
 
@@ -360,6 +366,9 @@ impl Timeline {
         }
         self.mark_read(cx);
         self.report_people(cx);
+        if self.thread_root.is_none() {
+            self.load_pins(cx);
+        }
         cx.notify();
     }
 
@@ -539,9 +548,8 @@ impl Timeline {
                     } else {
                         this.pinned_ids.remove(&event_id);
                     }
-                    if this.pins_open {
-                        this.load_pins(cx);
-                    }
+                    this.pin_cursor = 0;
+                    this.load_pins(cx);
                     cx.notify();
                 }
                 Ok(Err(e)) => {
@@ -713,6 +721,119 @@ impl Timeline {
                                 })),
                         ),
                 )
+                .into_any_element(),
+        )
+    }
+
+    /// Telegram-style pinned message banner anchored at the top of the room:
+    /// shows the active pinned message with stacked left accent bars, clicking
+    /// jumps to it and cycles through pins; a button on the right opens all pins.
+    fn pinned_banner(&self, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.thread_root.is_some() {
+            return None;
+        }
+        let pins = self.pins.as_ref()?;
+        let events: Vec<&EventItemDto> = pins.iter().rev().filter_map(|i| i.event.as_deref()).collect();
+        let total = events.len();
+        if total == 0 {
+            return None;
+        }
+        let idx = self.pin_cursor % total;
+        let active = events[idx];
+        let sender = active.sender_name.clone().unwrap_or_else(|| localpart(&active.sender).to_owned());
+        let (raw_body, _) = body_text(&active.content);
+        let preview = raw_body.replace('\n', " ");
+        let target_id = active.event_id.clone();
+        let title = if total == 1 {
+            format!("Pinned Message · {sender}")
+        } else {
+            format!("Pinned Message #{} of {} · {sender}", total - idx, total)
+        };
+        // Telegram-style stacked vertical accent bars (up to 4 segments).
+        let segments = total.min(4);
+        let active_seg = if total <= 4 { idx } else { (idx * segments) / total };
+        let bars = v_flex().flex_none().gap(zpx(2.)).h(zpx(28.)).justify_center().children((0..segments).map(|s| {
+            div()
+                .w(zpx(2.5))
+                .flex_1()
+                .rounded_full()
+                .bg(if s == active_seg { palette.accent } else { palette.border })
+        }));
+
+        Some(
+            h_flex()
+                .id("pinned-banner")
+                .flex_none()
+                .w_full()
+                .items_center()
+                .gap(space(10.))
+                .px(space(18.))
+                .py(space(7.))
+                .bg(palette.card)
+                .border_b_1()
+                .border_color(palette.border_subtle)
+                .cursor_pointer()
+                .hover(|d| d.bg(palette.raised))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(eid) = &target_id
+                        && let Some(row_ix) = this.items.iter().position(|i| i.event.as_deref().and_then(|e| e.event_id.as_deref()) == Some(eid.as_str()))
+                    {
+                        this.list.scroll_to_reveal_item(row_ix);
+                    }
+                    if total > 1 {
+                        this.pin_cursor = (this.pin_cursor + 1) % total;
+                    }
+                    cx.notify();
+                }))
+                .child(bars)
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .gap(zpx(1.))
+                        .child(div().truncate().text_size(text(11.5)).font_weight(FontWeight::BOLD).text_color(palette.accent).child(title))
+                        .child(div().truncate().text_size(text(12.5)).text_color(palette.text_secondary).child(preview)),
+                )
+                .when(total > 1, |row| {
+                    row.child(
+                        div()
+                            .id("pinned-banner-all")
+                            .flex_none()
+                            .px(space(8.))
+                            .py(zpx(3.))
+                            .rounded(corner(8.))
+                            .bg(palette.inset)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .text_size(text(11.))
+                            .text_color(palette.text_secondary)
+                            .hover(|d| d.border_color(palette.accent).text_color(palette.text))
+                            .child(format!("all ({total})"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_pins(cx);
+                            })),
+                    )
+                })
+                .when_some(active.event_id.clone(), |row, eid| {
+                    row.child(
+                        div()
+                            .id("pinned-banner-unpin")
+                            .flex_none()
+                            .px(space(6.))
+                            .py(zpx(2.))
+                            .rounded(corner(6.))
+                            .text_xs()
+                            .text_color(palette.text_tertiary)
+                            .hover(|d| d.bg(palette.inset).text_color(palette.text))
+                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("unpin message").build(window, cx))
+                            .child("✕")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.set_pin(eid.clone(), false, cx);
+                            })),
+                    )
+                })
                 .into_any_element(),
         )
     }
@@ -1535,6 +1656,7 @@ impl Render for Timeline {
         v_flex()
             .relative()
             .size_full()
+            .children(self.pinned_banner(&palette, cx))
             .children(self.search_bar(&palette, cx))
             .child(
                 list(self.list.clone(), move |ix, _, cx| {
@@ -1841,12 +1963,15 @@ impl Timeline {
                 // Call bookkeeping: the call UI already says who's in it.
                 Some(event) if !worth_showing(&event.content) => div().into_any_element(),
                 Some(event) => {
-                    let continues = self.items[..ix]
-                        .iter()
-                        .rev()
-                        .find(|i| i.kind != TimelineRowKind::ReadMarker && i.event.as_deref().is_none_or(|e| worth_showing(&e.content)))
-                        .and_then(|prev| prev.event.as_deref())
-                        .is_some_and(|prev| continues_group(prev, event));
+                    // Replies always show the full header + avatar so the
+                    // Discord-style curved reply spine connects cleanly to the avatar.
+                    let continues = event.reply.is_none()
+                        && self.items[..ix]
+                            .iter()
+                            .rev()
+                            .find(|i| i.kind != TimelineRowKind::ReadMarker && i.event.as_deref().is_none_or(|e| worth_showing(&e.content)))
+                            .and_then(|prev| prev.event.as_deref())
+                            .is_some_and(|prev| continues_group(prev, event));
                     let search_hit = self.search_matches.get(self.search_cursor) == Some(&ix);
                     self.message(event, continues, search_hit, palette, cx)
                 }
@@ -2709,22 +2834,78 @@ impl Timeline {
                 .into_any_element()
         };
 
-        let reply = event.reply.as_ref().map(|reply| {
-            let who = reply.sender_name.clone().or_else(|| reply.sender.clone()).unwrap_or_default();
+        let reply_header = event.reply.as_ref().map(|reply| {
+            let sender_id = reply.sender.as_deref().unwrap_or_default();
+            let raw_who = reply.sender_name.clone().or_else(|| reply.sender.clone()).unwrap_or_default();
+            let who = if raw_who.starts_with('@') { raw_who } else { format!("@{raw_who}") };
+            let reply_color = self
+                .store
+                .read(cx)
+                .role_color_for(self.room_id.as_str(), sender_id)
+                .unwrap_or_else(|| accent_for(sender_id));
+            let reply_avatar_url = self
+                .store
+                .read(cx)
+                .profiles
+                .get(sender_id)
+                .and_then(|k| k.avatar.clone())
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .filter_map(|i| i.event.as_deref())
+                        .find(|e| e.event_id.as_deref() == Some(reply.event_id.as_str()) || e.sender == sender_id)
+                        .and_then(|e| e.sender_avatar.clone())
+                });
+            let mini_face = avatar(sender_id, &who, reply_avatar_url.as_deref(), zpx(16.), cx);
+            let target_id = reply.event_id.clone();
+            let preview_text = reply.body.clone().unwrap_or_else(|| "…".into()).replace('\n', " ");
+
             h_flex()
-                .mb(zpx(5.))
-                .gap(space(8.))
-                .px(space(11.))
-                .py(space(5.))
-                .max_w(zpx(520.))
-                .rounded(corner(12.))
-                .bg(gpui::Hsla { a: 0.04, ..gpui::white() })
-                .border_l_2()
-                .border_color(palette.accent_tertiary)
-                .text_size(text(12.))
-                .text_color(palette.text_secondary)
-                .child(div().flex_none().font_weight(FontWeight::BOLD).text_color(accent_for(reply.sender.as_deref().unwrap_or_default())).child(who))
-                .child(div().min_w_0().truncate().child(reply.body.clone().unwrap_or_else(|| "…".into()).replace('\n', " ")))
+                .id(SharedString::from(format!("reply/{}", event_key(event))))
+                .w_full()
+                .items_center()
+                .gap(space(12.))
+                .mb(zpx(2.))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(ix) = this.items.iter().position(|i| i.event.as_deref().and_then(|e| e.event_id.as_deref()) == Some(target_id.as_str())) {
+                        this.list.scroll_to_reveal_item(ix);
+                        cx.notify();
+                    }
+                }))
+                // Curved L-shaped Discord reply spine aligned with the 40px avatar column below.
+                .child(
+                    div()
+                        .w(zpx(40.))
+                        .h(zpx(18.))
+                        .flex_none()
+                        .relative()
+                        .child(
+                            div()
+                                .absolute()
+                                .left(zpx(19.))
+                                .top(zpx(8.))
+                                .right(zpx(-4.))
+                                .bottom(zpx(-4.))
+                                .border_t_2()
+                                .border_l_2()
+                                .rounded_tl(zpx(6.))
+                                .border_color(palette.border),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(space(6.))
+                        .text_size(text(12.))
+                        .text_color(palette.text_secondary)
+                        .hover(|d| d.text_color(palette.text))
+                        .child(mini_face)
+                        .child(div().flex_none().font_weight(FontWeight::SEMIBOLD).text_color(reply_color).child(who))
+                        .child(div().min_w_0().truncate().child(preview_text)),
+                )
         });
 
         let reactions = (!event.reactions.is_empty()).then(|| {
@@ -2836,7 +3017,6 @@ impl Timeline {
             .flex_1()
             .min_w_0()
             .children(header)
-            .children(reply)
             .child(body)
             .children(preview_card)
             .children(reactions)
@@ -2883,17 +3063,20 @@ impl Timeline {
             .px(space(22.))
             .when(!continues, |d| d.pt(space(14.)))
             .child(
-                h_flex()
+                v_flex()
                     .group("message")
                     .relative()
                     .w_full()
-                    .items_start()
-                    .gap(space(12.))
                     .px(space(8.))
-                    .py(zpx(2.))
+                    .py(zpx(3.))
                     .rounded(corner(8.))
                     .when(!event.is_highlighted && !search_hit && !is_editing, |row| row.hover(|row| row.bg(gpui::Hsla { a: 0.035, ..gpui::white() })))
-                    .when(event.is_highlighted && !search_hit && !is_editing, |row| row.bg(gpui::Hsla { a: 0.08, ..palette.accent_secondary }))
+                    .when(event.is_highlighted && !search_hit && !is_editing, |row| {
+                        row.border_l_2()
+                            .border_color(palette.idle)
+                            .bg(gpui::Hsla { a: 0.09, ..palette.idle })
+                            .hover(|row| row.bg(gpui::Hsla { a: 0.13, ..palette.idle }))
+                    })
                     .when(is_editing, |row| row.bg(gpui::Hsla { a: 0.06, ..palette.accent }))
                     .when(search_hit && !is_editing, |row| row.bg(gpui::Hsla { a: 0.16, ..palette.accent }))
                     .when(pending, |row| row.opacity(0.72))
@@ -2908,8 +3091,8 @@ impl Timeline {
                         )
                     })
                     .children(actions)
-                    .child(column)
-                    .child(content),
+                    .children(reply_header)
+                    .child(h_flex().w_full().items_start().gap(space(12.)).child(column).child(content)),
             )
             .into_any_element()
     }

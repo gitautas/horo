@@ -141,6 +141,17 @@ fn state_key(core: &MatrixCore) -> Result<CallMemberStateKey> {
 
 /// Announce that we're in the call, and get credentials for the SFU.
 pub async fn join(core: &MatrixCore, room_id: &RoomId, video: bool) -> Result<CallCredentials> {
+    join_with_focus(core, room_id, video, None).await
+}
+
+/// Like [`join`], with an optional LiveKit focus service URL override (used
+/// when starting a call in a Space/room with a custom `im.horo.rtc_config`).
+pub async fn join_with_focus(
+    core: &MatrixCore,
+    room_id: &RoomId,
+    video: bool,
+    focus_override: Option<String>,
+) -> Result<CallCredentials> {
     let room = core.room(&room_id.to_owned())?;
     // Read before our own membership goes in: nobody here yet means we are the
     // one starting the call, and the one who has to ring everyone else.
@@ -152,7 +163,10 @@ pub async fn join(core: &MatrixCore, room_id: &RoomId, video: bool) -> Result<Ca
     let starting = existing.is_none() && !is_voice_room(&room);
     let service_url = match existing {
         Some(url) => url,
-        None => own_focus(core).await?,
+        None => match focus_override.map(|u| u.trim().to_owned()).filter(|u| !u.is_empty()) {
+            Some(url) => url,
+            None => own_focus(core).await?,
+        },
     };
     // Every client uses the Matrix room ID as the LiveKit room name, which is
     // what puts us all in the same SFU room.

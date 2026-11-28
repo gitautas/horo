@@ -325,9 +325,11 @@ impl Settings {
                 this.busy = false;
                 match outcome {
                     Ok(Ok(profile)) => {
+                        let uid = profile.user_id.clone();
                         this.cover = profile.cover_url.clone().unwrap_or_default();
                         this.profile = Some(profile);
                         this.saved = true;
+                        this.store.update(cx, |s, _| s.invalidate_profile_card(&uid));
                     }
                     Ok(Err(e)) => this.error = Some(format!("couldn't save: {e}").into()),
                     Err(e) => this.error = Some(format!("couldn't save: {e}").into()),
@@ -1102,7 +1104,7 @@ impl Settings {
         };
 
         let themes = h_flex().gap_2().children(ThemeName::ALL.into_iter().enumerate().map(|(i, t)| {
-            let on = prefs.theme == t;
+            let on = prefs.custom_theme.is_none() && prefs.theme == t;
             v_flex()
                 .id(("theme", i))
                 .flex_1()
@@ -1115,8 +1117,103 @@ impl Settings {
                 .cursor_pointer()
                 .child(div().font_family(palette.heading_font.clone()).text_size(crate::theme::heading(15.)).child(t.label()))
                 .child(div().text_size(text(11.5)).text_color(palette.text_tertiary).child(t.hint()))
-                .on_click(cx.listener(set(|p, v| p.theme = ThemeName::ALL[v as usize], i as u8)))
+                .on_click(cx.listener(set(
+                    |p, v| {
+                        p.theme = ThemeName::ALL[v as usize];
+                        p.custom_theme = None;
+                    },
+                    i as u8,
+                )))
         }));
+
+        let data_dir = Backend::global(cx).data_dir.clone();
+        let custom_themes = crate::theme::list_custom_themes(&data_dir);
+        let custom_theme_cards = (!custom_themes.is_empty()).then(|| {
+            h_flex().flex_wrap().gap_2().children(custom_themes.into_iter().enumerate().map(|(i, ct)| {
+                let on = prefs.custom_theme.as_deref() == Some(ct.id.as_str());
+                let mut preview = crate::theme::Palette::build(&crate::theme::Appearance {
+                    theme: ct.file.base.unwrap_or(prefs.theme),
+                    ..prefs.appearance()
+                });
+                preview.apply_custom(&ct.file);
+                let ct_id = ct.id.clone();
+                let dots = h_flex()
+                    .gap(zpx(4.))
+                    .children([preview.app, preview.card, preview.accent, preview.text].into_iter().map(|c| {
+                        div().size(zpx(10.)).rounded_full().bg(c).border_1().border_color(palette.border_subtle)
+                    }));
+                v_flex()
+                    .id(("custom-theme", i))
+                    .min_w(zpx(150.))
+                    .flex_1()
+                    .gap_1()
+                    .p(space(10.))
+                    .rounded(corner(12.))
+                    .border_1()
+                    .border_color(if on { palette.accent } else { palette.border })
+                    .bg(if on { palette.raised } else { palette.inset })
+                    .cursor_pointer()
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(div().truncate().font_family(palette.heading_font.clone()).text_size(crate::theme::heading(14.)).child(ct.name))
+                            .child(dots),
+                    )
+                    .children(ct.description.map(|d| div().truncate().text_size(text(11.)).text_color(palette.text_tertiary).child(d)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let id = ct_id.clone();
+                        this.store.update(cx, |s, cx| s.set_appearance(|p| p.custom_theme = Some(id), cx));
+                    }))
+            }))
+        });
+        let (dir_open, dir_template) = (data_dir.clone(), data_dir);
+        let custom_theme_actions = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                Button::new("custom-theme-open-dir")
+                    .ghost()
+                    .label("open themes folder")
+                    .on_click(cx.listener(move |_, _, _, _| {
+                        let dir = crate::theme::themes_dir(&dir_open);
+                        let _ = std::fs::create_dir_all(&dir);
+                        #[cfg(target_os = "macos")]
+                        let _ = std::process::Command::new("open").arg(&dir).spawn();
+                        #[cfg(target_os = "windows")]
+                        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                        #[cfg(target_os = "linux")]
+                        let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                    })),
+            )
+            .child(
+                Button::new("custom-theme-example")
+                    .ghost()
+                    .label("create example.toml")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        match crate::theme::write_example_theme(&dir_template) {
+                            Ok(_) => {
+                                this.store.update(cx, |s, cx| {
+                                    s.set_appearance(|p| p.custom_theme = Some("catppuccin-mocha".to_owned()), cx);
+                                });
+                            }
+                            Err(e) => {
+                                this.error = Some(format!("couldn't write example theme: {e}").into());
+                                cx.notify();
+                            }
+                        }
+                    })),
+            )
+            .child(
+                Button::new("custom-theme-reload")
+                    .ghost()
+                    .label("reload")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.store.update(cx, |s, cx| s.set_appearance(|_| {}, cx));
+                        cx.notify();
+                    })),
+            );
 
         let swatches = h_flex().gap_3().children(Accent::ALL.into_iter().enumerate().map(|(i, a)| {
             let on = prefs.accent == a;
@@ -1162,6 +1259,9 @@ impl Settings {
                 card(palette)
                     .child(field(palette, "theme", None))
                     .child(themes)
+                    .child(field(palette, "custom themes (toml)", Some("drop .toml theme files into the themes folder to customize colors and fonts.")))
+                    .children(custom_theme_cards)
+                    .child(custom_theme_actions)
                     .child(field(palette, "accent", None))
                     .child(swatches)
                     .child(field(palette, "shade", Some("how far the surfaces lean toward black.")))

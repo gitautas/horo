@@ -927,43 +927,55 @@ impl gpui::Render for CallPopoutWindow {
             .map(|r| r.name.clone())
             .unwrap_or_else(|| call.room_id.clone());
         let (zoom, viewport) = (crate::theme::zoom(), window.viewport_size());
-        let area = ((f32::from(viewport.width) / zoom - 32.).max(120.), (f32::from(viewport.height) / zoom - 32. - 40. - 44. - 24.).max(120.));
+        let title_bar_h = if cfg!(target_os = "windows") && !window.is_fullscreen() { crate::views::title_bar::HEIGHT } else { 0. };
+        let area = (
+            (f32::from(viewport.width) / zoom - 32.).max(120.),
+            ((f32::from(viewport.height) - title_bar_h) / zoom - 32. - 40. - 44. - 24.).max(120.),
+        );
         let dock_back = self.store.clone();
         if any_camera(&self.store, cx) {
             window.request_animation_frame();
         }
+        let bar_title = format!("horo — {room_name}");
         v_flex()
             .id("call-popout-window")
-            .relative()
             .size_full()
             .bg(palette.app)
             .text_color(palette.text)
             .font_family(palette.body_font.clone())
-            .p_4()
-            .gap_3()
+            .children(crate::views::title_bar::render(bar_title, &palette, window))
             .child(
-                h_flex()
-                    .gap_2()
-                    .pl(if cfg!(target_os = "macos") { zpx(64.) } else { zpx(0.) })
-                    .items_center()
-                    .child(icon("icons/phone-call.svg").size(zpx(16.)).text_color(palette.online))
-                    .child(div().flex_1().truncate().font_family(palette.heading_font.clone()).text_lg().font_weight(FontWeight::SEMIBOLD).child(room_name))
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .p_4()
+                    .gap_3()
                     .child(
-                        Button::new("call-popout-dock")
-                            .ghost()
-                            .icon(icon("icons/minimize-2.svg"))
-                            .tooltip("dock back into main window")
-                            .on_click(move |_, window, cx| {
-                                dock_back.update(cx, |s, cx| s.set_call_popped_out(false, cx));
-                                window.remove_window();
-                            }),
-                    ),
+                        h_flex()
+                            .gap_2()
+                            .pl(if cfg!(target_os = "macos") { zpx(64.) } else { zpx(0.) })
+                            .items_center()
+                            .child(icon("icons/phone-call.svg").size(zpx(16.)).text_color(palette.online))
+                            .child(div().flex_1().truncate().font_family(palette.heading_font.clone()).text_lg().font_weight(FontWeight::SEMIBOLD).child(room_name))
+                            .child(
+                                Button::new("call-popout-dock")
+                                    .ghost()
+                                    .icon(icon("icons/minimize-2.svg"))
+                                    .tooltip("dock back into main window")
+                                    .on_click(move |_, window, cx| {
+                                        dock_back.update(cx, |s, cx| s.set_call_popped_out(false, cx));
+                                        window.remove_window();
+                                    }),
+                            ),
+                    )
+                    .child(stage(&call, &self.store, &palette, true, area, cx))
+                    .child(h_flex().flex_none().justify_center().child(controls(&self.store, &call, "popout")))
+                    .children(mixer(&self.store, &palette, window, cx))
+                    .children(stats_popover(&self.store, &palette, cx))
+                    .children(participant_menu(&self.store, &palette, window, cx)),
             )
-            .child(stage(&call, &self.store, &palette, true, area, cx))
-            .child(h_flex().flex_none().justify_center().child(controls(&self.store, &call, "popout")))
-            .children(mixer(&self.store, &palette, window, cx))
-            .children(stats_popover(&self.store, &palette, cx))
-            .children(participant_menu(&self.store, &palette, window, cx))
             .into_any_element()
     }
 }
@@ -1026,8 +1038,8 @@ pub fn fullscreen(store: &Entity<Store>, palette: &Palette, window: &gpui::Windo
             .child(
                 h_flex()
                     .gap_2()
-                    // Clear of the window's traffic lights.
-                    .pl(zpx(64.))
+                    // Clear of the window's traffic lights on macOS.
+                    .pl(if cfg!(target_os = "macos") { zpx(64.) } else { zpx(0.) })
                     .child(icon("icons/phone-call.svg").size(zpx(16.)).text_color(palette.online))
                     .child(div().flex_1().truncate().font_family(palette.heading_font.clone()).text_lg().font_weight(FontWeight::SEMIBOLD).child(room_name))
                     .child(
@@ -1042,6 +1054,40 @@ pub fn fullscreen(store: &Entity<Store>, palette: &Palette, window: &gpui::Windo
             .child(h_flex().justify_center().child(controls(store, &call, "full")))
             .into_any_element(),
     )
+}
+
+/// Draggable `0%–200%` volume slider with scale labels. Double-clicking
+/// anywhere on the slider resets it to the default (`100%`).
+fn volume_slider(
+    slider: &Entity<gpui_component::slider::SliderState>,
+    palette: &Palette,
+    on_reset: impl Fn(&mut gpui::Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let slider_reset = slider.clone();
+    v_flex()
+        .gap(zpx(2.))
+        .child(
+            div()
+                .mx(gpui::px(-8.))
+                .px(gpui::px(8.))
+                .capture_any_mouse_down(move |event: &gpui::MouseDownEvent, window, cx| {
+                    if event.button == gpui::MouseButton::Left && event.click_count >= 2 {
+                        cx.stop_propagation();
+                        slider_reset.update(cx, |s, cx| s.set_value(1.0, window, cx));
+                        on_reset(window, cx);
+                    }
+                })
+                .child(Slider::new(slider)),
+        )
+        .child(
+            h_flex()
+                .justify_between()
+                .text_size(text(9.5))
+                .text_color(palette.text_tertiary)
+                .child("0%")
+                .child("100%")
+                .child("200%"),
+        )
 }
 
 /// Right-click context menu for a remote call participant: smooth draggable
@@ -1075,7 +1121,9 @@ pub fn participant_menu(store: &Entity<Store>, palette: &Palette, window: &mut g
     });
 
     let face = avatar(&target.user_id, &target.name, target.avatar.as_deref(), zpx(22.), cx);
-    let (close_out, s_mute, s_screen_mute, s_reset, s_mixer, s_profile) = (
+    let (close_out, s_mute, s_vol_reset, s_screen_mute, s_screen_reset, s_reset, s_mixer, s_profile) = (
+        store.clone(),
+        store.clone(),
         store.clone(),
         store.clone(),
         store.clone(),
@@ -1083,7 +1131,9 @@ pub fn participant_menu(store: &Entity<Store>, palette: &Palette, window: &mut g
         store.clone(),
         store.clone(),
     );
-    let (id_mute, id_screen_mute, id_reset, uid_profile) = (
+    let (id_mute, id_vol_reset, id_screen_mute, id_screen_reset, id_reset, uid_profile) = (
+        target.identity.clone(),
+        target.identity.clone(),
         target.identity.clone(),
         target.identity.clone(),
         target.identity.clone(),
@@ -1128,20 +1178,10 @@ pub fn participant_menu(store: &Entity<Store>, palette: &Palette, window: &mut g
                                 .child(if muted { "muted".to_owned() } else { format!("{pct}%") }),
                         ),
                 )
-                .child(
-                    v_flex()
-                        .gap(zpx(2.))
-                        .child(Slider::new(&slider))
-                        .child(
-                            h_flex()
-                                .justify_between()
-                                .text_size(text(9.5))
-                                .text_color(palette.text_tertiary)
-                                .child("0%")
-                                .child("100%")
-                                .child("200%"),
-                        ),
-                )
+                .child(volume_slider(&slider, palette, move |_, cx| {
+                    let id = id_vol_reset.clone();
+                    s_vol_reset.update(cx, |s, cx| s.set_participant_volume(id, 1.0, cx));
+                }))
                 .when_some(screen_slider, |col, screen_slider| {
                     col.child(
                         v_flex()
@@ -1185,20 +1225,10 @@ pub fn participant_menu(store: &Entity<Store>, palette: &Palette, window: &mut g
                                             }),
                                     ),
                             )
-                            .child(
-                                v_flex()
-                                    .gap(zpx(2.))
-                                    .child(Slider::new(&screen_slider))
-                                    .child(
-                                        h_flex()
-                                            .justify_between()
-                                            .text_size(text(9.5))
-                                            .text_color(palette.text_tertiary)
-                                            .child("0%")
-                                            .child("100%")
-                                            .child("200%"),
-                                    ),
-                            ),
+                            .child(volume_slider(&screen_slider, palette, move |_, cx| {
+                                let id = id_screen_reset.clone();
+                                s_screen_reset.update(cx, |s, cx| s.set_screen_audio_volume(id, 1.0, cx));
+                            })),
                     )
                 }),
         )
@@ -1293,9 +1323,13 @@ pub fn mixer(store: &Entity<Store>, palette: &Palette, window: &mut gpui::Window
                 });
                 let face = avatar(&p.user_id, &p.real_name, p.avatar.as_deref(), zpx(26.), cx);
                 let s_mute = store.clone();
+                let s_vol_reset = store.clone();
                 let s_screen_mute = store.clone();
+                let s_screen_reset = store.clone();
                 let id_mute = id.clone();
+                let id_vol_reset = id.clone();
                 let id_screen_mute = id.clone();
+                let id_screen_reset = id.clone();
 
                 v_flex()
                     .gap(zpx(6.))
@@ -1344,20 +1378,10 @@ pub fn mixer(store: &Entity<Store>, palette: &Palette, window: &mut gpui::Window
                                     }),
                             ),
                     )
-                    .child(
-                        v_flex()
-                            .gap(zpx(2.))
-                            .child(Slider::new(&slider))
-                            .child(
-                                h_flex()
-                                    .justify_between()
-                                    .text_size(text(9.5))
-                                    .text_color(palette.text_tertiary)
-                                    .child("0%")
-                                    .child("100%")
-                                    .child("200%"),
-                            ),
-                    )
+                    .child(volume_slider(&slider, palette, move |_, cx| {
+                        let id = id_vol_reset.clone();
+                        s_vol_reset.update(cx, |s, cx| s.set_participant_volume(id, 1.0, cx));
+                    }))
                     .when_some(screen_slider, |card, screen_slider| {
                         card.child(
                             v_flex()
@@ -1403,20 +1427,10 @@ pub fn mixer(store: &Entity<Store>, palette: &Palette, window: &mut gpui::Window
                                                 }),
                                         ),
                                 )
-                                .child(
-                                    v_flex()
-                                        .gap(zpx(2.))
-                                        .child(Slider::new(&screen_slider))
-                                        .child(
-                                            h_flex()
-                                                .justify_between()
-                                                .text_size(text(9.5))
-                                                .text_color(palette.text_tertiary)
-                                                .child("0%")
-                                                .child("100%")
-                                                .child("200%"),
-                                        ),
-                                ),
+                                .child(volume_slider(&screen_slider, palette, move |_, cx| {
+                                    let id = id_screen_reset.clone();
+                                    s_screen_reset.update(cx, |s, cx| s.set_screen_audio_volume(id, 1.0, cx));
+                                })),
                         )
                     })
             }))

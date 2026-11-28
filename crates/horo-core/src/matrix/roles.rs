@@ -61,9 +61,36 @@ pub fn slug(name: &str) -> String {
 }
 
 /// Read the custom roles defined on `room_id` (a space or a room).
+///
+/// Sliding Sync's `RoomListService` doesn't request custom state events like
+/// `im.horo.roles`, so query the homeserver directly and fall back to the
+/// local cache when offline.
 pub async fn list(core: &MatrixCore, room_id: &RoomId) -> Result<Vec<RoleDto>> {
-    let room = core.room(&room_id.to_owned())?;
+    use matrix_sdk::ruma::api::{client::state::get_state_event_for_key, error::ErrorKind};
+
     let event_type = StateEventType::from(EVENT_TYPE);
+    let req = get_state_event_for_key::v3::Request::new(
+        room_id.to_owned(),
+        event_type.clone(),
+        String::new(),
+    );
+    match core.client.send(req).await {
+        Ok(resp) => {
+            let parsed = resp
+                .into_content()
+                .deserialize_as_unchecked::<RolesStateContent>()
+                .unwrap_or_default();
+            return Ok(parsed.roles);
+        }
+        Err(err) if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound)) => {
+            return Ok(Vec::new());
+        }
+        Err(err) => {
+            tracing::debug!("couldn't fetch {EVENT_TYPE} for {room_id} from server, falling back to cache: {err}");
+        }
+    }
+
+    let room = core.room(&room_id.to_owned())?;
     let Some(event) = room.get_state_event(event_type, "").await? else {
         return Ok(Vec::new());
     };

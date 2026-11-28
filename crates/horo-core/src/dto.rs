@@ -888,6 +888,7 @@ fn convert_content(content: &TimelineItemContent) -> (ContentDto, ContentExtras<
                 "m.room.power_levels" => "updated room permissions".to_owned(),
                 "im.horo.roles" => "updated roles".to_owned(),
                 "im.horo.space_profile" => "updated the space profile".to_owned(),
+                "im.horo.rtc_config" => "updated the voice & video settings".to_owned(),
                 _ => event_type.clone(),
             };
             ContentDto::State {

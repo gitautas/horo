@@ -32,13 +32,20 @@ enum Mode {
     Join,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CreateKind {
+    Text,
+    Voice,
+    Space,
+}
+
 pub struct CreateRoom {
     store: Entity<Store>,
     focus: FocusHandle,
     mode: Mode,
     busy: bool,
     error: Option<SharedString>,
-    voice: bool,
+    kind: CreateKind,
     name: Entity<InputState>,
     topic: Entity<InputState>,
     alias: Entity<InputState>,
@@ -54,15 +61,23 @@ impl EventEmitter<Closed> for CreateRoom {}
 
 impl CreateRoom {
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> CreateRoom {
+        Self::with_kind(store, CreateKind::Text, window, cx)
+    }
+
+    pub fn new_space(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> CreateRoom {
+        Self::with_kind(store, CreateKind::Space, window, cx)
+    }
+
+    fn with_kind(store: Entity<Store>, kind: CreateKind, window: &mut Window, cx: &mut Context<Self>) -> CreateRoom {
         let input = |placeholder: &str, window: &mut Window, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_owned();
             let state = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
             cx.subscribe(&state, |_, _, _: &InputEvent, cx| cx.notify()).detach();
             state
         };
-        let name = input("movie night", window, cx);
+        let name = input(if kind == CreateKind::Space { "our hangout" } else { "movie night" }, window, cx);
         let topic = input("optional~", window, cx);
-        let alias = input("movie-night", window, cx);
+        let alias = input(if kind == CreateKind::Space { "our-hangout" } else { "movie-night" }, window, cx);
         let address = input("#room:server.tld", window, cx);
         cx.subscribe_in(&address, window, |this, _, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -78,7 +93,7 @@ impl CreateRoom {
             mode: Mode::Create,
             busy: false,
             error: None,
-            voice: false,
+            kind,
             name,
             topic,
             alias,
@@ -99,16 +114,18 @@ impl CreateRoom {
             return;
         }
         let text_of = |input: &Entity<InputState>, cx: &Context<Self>| Some(input.read(cx).value().trim().to_owned()).filter(|s| !s.is_empty());
-        let parent_space = if self.add_to_space { self.store.read(cx).space.clone() } else { None };
+        let is_space = self.kind == CreateKind::Space;
+        let parent_space = if !is_space && self.add_to_space { self.store.read(cx).space.clone() } else { None };
         let new = NewRoom {
             name,
             topic: text_of(&self.topic, cx),
             is_public: self.is_public,
             alias: text_of(&self.alias, cx),
-            encrypted: self.encrypted,
+            encrypted: !is_space && self.encrypted,
             invite: Vec::new(),
             parent_space: parent_space.clone(),
-            voice: self.voice,
+            voice: self.kind == CreateKind::Voice,
+            is_space,
         };
         self.busy = true;
         self.error = None;
@@ -117,7 +134,7 @@ impl CreateRoom {
             let state = backend.state.clone();
             async move { rooms::create(&*state.core().await?, new).await }
         });
-        self.finish(task, parent_space.is_some(), |result| (result.room_id.clone(), result.space_warning.clone()), cx);
+        self.finish(task, is_space || parent_space.is_some(), is_space, |result| (result.room_id.clone(), result.space_warning.clone()), cx);
     }
 
     fn join(&mut self, cx: &mut Context<Self>) {
@@ -132,15 +149,16 @@ impl CreateRoom {
             let state = backend.state.clone();
             async move { rooms::join(&*state.core().await?, &address, &[]).await }
         });
-        self.finish(task, false, |room_id: &String| (room_id.clone(), None), cx);
+        self.finish(task, false, false, |room_id: &String| (room_id.clone(), None), cx);
     }
 
-    /// Wait for the room to reach the list (sync brings it; opening one it
-    /// doesn't know yet fails), then open it and close.
+    /// Wait for the room or space to reach the list (sync brings it; opening one
+    /// it doesn't know yet fails), then open it and close.
     fn finish<T: Send + 'static>(
         &mut self,
         task: impl std::future::Future<Output = Result<horo_core::Result<T>, impl std::fmt::Display>> + 'static,
         refresh_spaces: bool,
+        open_as_space: bool,
         room_of: impl FnOnce(&T) -> (String, Option<String>) + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -156,7 +174,15 @@ impl CreateRoom {
                     let _ = store.update(cx, |s, cx| s.refresh_spaces_now(cx));
                 }
                 for _ in 0..(5000 / 120) {
-                    let there = store.update(cx, |s, _| s.rooms.iter().any(|r| r.id == *room_id)).unwrap_or(true);
+                    let there = store
+                        .update(cx, |s, _| {
+                            if open_as_space {
+                                s.spaces.iter().any(|sp| sp.id == *room_id)
+                            } else {
+                                s.rooms.iter().any(|r| r.id == *room_id)
+                            }
+                        })
+                        .unwrap_or(true);
                     if there {
                         break;
                     }
@@ -167,7 +193,11 @@ impl CreateRoom {
                 this.busy = false;
                 match outcome {
                     Ok((room_id, warning)) => {
-                        this.store.update(cx, |s, cx| s.open_room(room_id, cx));
+                        if open_as_space {
+                            this.store.update(cx, |s, cx| s.open_space(Some(room_id), cx));
+                        } else {
+                            this.store.update(cx, |s, cx| s.open_room(room_id, cx));
+                        }
                         if let Some(warning) = warning {
                             this.store.update(cx, |s, cx| s.show_banner(crate::store::Tone::Error, warning, cx));
                         }
@@ -230,11 +260,14 @@ impl CreateRoom {
             let store = self.store.read(cx);
             store.space.as_ref().and_then(|id| store.spaces.iter().find(|s| s.id == *id)).map(|s| s.name.clone())
         };
-        let voice = self.voice;
+        let kind = self.kind;
+        let is_space = kind == CreateKind::Space;
         let can_make = !self.name.read(cx).value().trim().is_empty() && !self.busy;
         let public_hint = if self.is_public {
             "listed in your server's directory, and anyone can walk in".to_owned()
-        } else if let (Some(space), true) = (&space_name, self.add_to_space) {
+        } else if !is_space
+            && let (Some(space), true) = (&space_name, self.add_to_space)
+        {
             format!("anyone in {space} can join; nobody else without an invite")
         } else {
             "invite only".to_owned()
@@ -253,20 +286,24 @@ impl CreateRoom {
                     .child(
                         h_flex()
                             .gap(space(6.))
-                            .child(self.tab("kind-text", "text", !voice, palette).on_click(cx.listener(|this, _, _, cx| {
-                                this.voice = false;
+                            .child(self.tab("kind-text", "text", kind == CreateKind::Text, palette).on_click(cx.listener(|this, _, _, cx| {
+                                this.kind = CreateKind::Text;
                                 cx.notify();
                             })))
-                            .child(self.tab("kind-voice", "voice", voice, palette).on_click(cx.listener(|this, _, _, cx| {
-                                this.voice = true;
+                            .child(self.tab("kind-voice", "voice", kind == CreateKind::Voice, palette).on_click(cx.listener(|this, _, _, cx| {
+                                this.kind = CreateKind::Voice;
+                                cx.notify();
+                            })))
+                            .child(self.tab("kind-space", "space", is_space, palette).on_click(cx.listener(|this, _, _, cx| {
+                                this.kind = CreateKind::Space;
                                 cx.notify();
                             }))),
                     )
                     .child(Self::hint(
-                        if voice {
-                            "click it in the sidebar to hop in, and see who's there without opening it. chat still works inside."
-                        } else {
-                            "a room for talking in text. you can still start a call in it."
+                        match kind {
+                            CreateKind::Text => "a room for talking in text. you can still start a call in it.",
+                            CreateKind::Voice => "click it in the sidebar to hop in, and see who's there without opening it. chat still works inside.",
+                            CreateKind::Space => "a server-like home for grouping text rooms and voice channels together.",
                         },
                         palette,
                     ))
@@ -290,20 +327,22 @@ impl CreateRoom {
                     ))
                     .into_any_element(),
             ))
-            .child(self.switch_row("create-encrypted", ("encrypt it".into(), encrypt_hint.into()), self.encrypted, |this, on| this.encrypted = on, palette, cx))
-            .children(space_name.map(|space| {
-                self.switch_row(
-                    "create-in-space",
-                    (
-                        format!("put it in {space}"),
-                        "you need permission to manage that space — if you haven't got it, the room still gets made, just not filed there".into(),
-                    ),
-                    self.add_to_space,
-                    |this, on| this.add_to_space = on,
-                    palette,
-                    cx,
-                )
-            }))
+            .when(!is_space, |form| {
+                form.child(self.switch_row("create-encrypted", ("encrypt it".into(), encrypt_hint.into()), self.encrypted, |this, on| this.encrypted = on, palette, cx))
+                    .children(space_name.map(|space| {
+                        self.switch_row(
+                            "create-in-space",
+                            (
+                                format!("put it in {space}"),
+                                "you need permission to manage that space — if you haven't got it, the room still gets made, just not filed there".into(),
+                            ),
+                            self.add_to_space,
+                            |this, on| this.add_to_space = on,
+                            palette,
+                            cx,
+                        )
+                    }))
+            })
             .child(
                 h_flex().justify_end().mt(zpx(22.)).child(
                     accent_button("create-make", if self.busy { "making it…" } else { "make it" }, can_make, false, palette)
@@ -359,7 +398,11 @@ impl Render for CreateRoom {
         let this = cx.weak_entity();
         modal(
             "create-room",
-            if mode == Mode::Create { "make a room~".into() } else { "join a room".into() },
+            match (mode, self.kind) {
+                (Mode::Create, CreateKind::Space) => "make a space~".into(),
+                (Mode::Create, _) => "make a room~".into(),
+                (Mode::Join, _) => "join a room".into(),
+            },
             460.,
             &self.focus,
             &palette,

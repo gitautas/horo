@@ -12,7 +12,7 @@ use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 use gpui::{AppContext as _, Context};
 use horo_rtc::call::{
-    Call, CallEvent, CallOptions, Joined, Participant, TokenSource,
+    Call, CallEvent, CallOptions, Joined, MediaConfig, Participant, TokenSource,
     devices::{self, AudioDevices, RunningAudio},
 };
 use horo_rtc::audio::gate::GateReading;
@@ -316,6 +316,8 @@ pub struct Live {
     screen_feed: Arc<Mutex<horo_rtc::call::VideoFeed>>,
     /// Outgoing screen-share audio feed (48 kHz mono PCM).
     screen_audio_feed: Arc<Mutex<horo_rtc::call::ScreenAudioFeed>>,
+    /// Resolved RTC config (`.well-known` → Space → room `im.horo.rtc_config`).
+    rtc_config: horo_core::matrix::spaces::RtcConfigDto,
     /// We rang the room; play ringback until someone joins or we hang up.
     ringing: bool,
     ringback: Option<crate::sounds::Ringback>,
@@ -325,6 +327,46 @@ pub struct Live {
     /// Our camera, while it's on (and its picture, for our own tile).
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub camera: Option<crate::camera::Camera>,
+}
+
+/// Map a resolved `im.horo.rtc_config` onto `horo-rtc`'s encoder parameters.
+fn media_config_from_rtc(cfg: &horo_core::matrix::spaces::RtcConfigDto) -> MediaConfig {
+    let mut m = MediaConfig::default();
+    if let Some(kbps) = cfg.audio_bitrate_kbps {
+        m.audio_bitrate_bps = kbps.saturating_mul(1000).clamp(12_000, 128_000);
+    }
+    if let Some(kbps) = cfg.screen_audio_bitrate_kbps {
+        m.screen_audio_bitrate_bps = kbps.saturating_mul(1000).clamp(12_000, 128_000);
+    }
+    if let Some(kbps) = cfg.camera_bitrate_kbps {
+        m.camera_bitrate_kbps = kbps.clamp(150, 6000);
+    }
+    if let Some(fps) = cfg.camera_max_fps {
+        m.camera_max_fps = fps.clamp(5, 60);
+    }
+    if let Some(kbps) = cfg.screen_bitrate_kbps {
+        m.screen_bitrate_kbps = kbps.clamp(250, 8000);
+    }
+    if let Some(fps) = cfg.screen_max_fps {
+        m.screen_max_fps = fps.clamp(5, 60);
+    }
+    m
+}
+
+/// Clamp the user's preferred screen-share quality to the Space/homeserver caps.
+fn effective_screen_quality(
+    pref: crate::prefs::ScreenQuality,
+    cfg: &horo_core::matrix::spaces::RtcConfigDto,
+) -> crate::prefs::ScreenQuality {
+    use crate::prefs::ScreenQuality;
+    let mut q = pref;
+    if cfg.screen_max_resolution.as_deref() == Some("720p") {
+        q = ScreenQuality::Hd720p30;
+    }
+    if cfg.screen_max_fps.is_some_and(|fps| fps < 60) && q == ScreenQuality::Fhd1080p60 {
+        q = ScreenQuality::Fhd1080p30;
+    }
+    q
 }
 
 /// The Matrix user in a MatrixRTC identity: `@user:server:DEVICE` minus
@@ -380,24 +422,37 @@ impl Store {
 
         let gate_threshold = self.prefs.input_sensitivity;
         let devices = AudioDevices { input: self.prefs.audio_input.clone(), output: self.prefs.audio_output.clone(), cancel_echo: true };
+        let parent_space = self
+            .space_for_room(&room_id)
+            .and_then(|s| OwnedRoomId::try_from(s.as_str()).ok());
         let backend = Backend::global(cx);
         let task = backend.run({
             let (state, room) = (backend.state.clone(), room.clone());
             async move {
                 let core = state.core().await.map_err(|e| e.to_string())?;
-                let credentials = horo_rtc::join(&core, &room, false).await.map_err(|e| e.to_string())?;
+                let rtc_config = horo_core::matrix::spaces::resolve_rtc_config(&core, &room, parent_space.as_deref()).await;
+                let focus_override = rtc_config.livekit_service_url.clone();
+                let credentials = horo_rtc::join_with_focus(&core, &room, false, focus_override.clone())
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let ringing = credentials.ringing;
                 // A rejoin after the token expires gets a fresh one the way
                 // the first came; our membership is still there, so this
                 // rings nobody.
                 let refresh: TokenSource = {
-                    let (core, room) = (core.clone(), room.clone());
+                    let (core, room, focus_override) = (core.clone(), room.clone(), focus_override.clone());
                     Arc::new(move || {
-                        let (core, room) = (core.clone(), room.clone());
-                        Box::pin(async move { horo_rtc::join(&core, &room, false).await.map(|c| c.jwt).map_err(|e| e.to_string()) })
+                        let (core, room, focus_override) = (core.clone(), room.clone(), focus_override.clone());
+                        Box::pin(async move {
+                            horo_rtc::join_with_focus(&core, &room, false, focus_override)
+                                .await
+                                .map(|c| c.jwt)
+                                .map_err(|e| e.to_string())
+                        })
                     })
                 };
-                let options = CallOptions { refresh_token: Some(refresh), gate_threshold, muted: start_muted, ..Default::default() };
+                let media = media_config_from_rtc(&rtc_config);
+                let options = CallOptions { refresh_token: Some(refresh), gate_threshold, muted: start_muted, media, ..Default::default() };
                 let joined = match Call::connect(&credentials.livekit_url, &credentials.jwt, options).await {
                     Ok(joined) => joined,
                     Err(e) => {
@@ -414,7 +469,7 @@ impl Store {
                         return Err(format!("couldn't start your microphone or speaker: {e}"));
                     }
                 };
-                Ok((call, audio, events, screens, camera, screen, screen_audio, ringing))
+                Ok((call, audio, events, screens, camera, screen, screen_audio, ringing, rtc_config))
             }
         });
 
@@ -423,7 +478,7 @@ impl Store {
             let Ok(Some(mut events)) = this.update(cx, |store, cx| {
                 let still_wanted = store.call.as_ref().is_some_and(|c| c.room_id == room_id);
                 match outcome {
-                    Ok((call, audio, events, screens, feed, screen_feed, screen_audio_feed, ringing)) if still_wanted => {
+                    Ok((call, audio, events, screens, feed, screen_feed, screen_audio_feed, ringing, rtc_config)) if still_wanted => {
                         let backend = Backend::global(cx);
                         let refresher = backend.spawn({
                             let (state, room) = (backend.state.clone(), room.clone());
@@ -459,6 +514,7 @@ impl Store {
                             feed: Arc::new(Mutex::new(feed)),
                             screen_feed: Arc::new(Mutex::new(screen_feed)),
                             screen_audio_feed: Arc::new(Mutex::new(screen_audio_feed)),
+                            rtc_config,
                             ringing,
                             ringback: None,
                             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -470,7 +526,7 @@ impl Store {
                         Some(events)
                     }
                     // Left (or moved on) while it was connecting.
-                    Ok((call, audio, _, screens, feed, screen_feed, screen_audio_feed, _)) => {
+                    Ok((call, audio, _, screens, feed, screen_feed, screen_audio_feed, _, rtc_config)) => {
                         store.hang_up(
                             Live {
                                 room_id: room,
@@ -481,6 +537,7 @@ impl Store {
                                 feed: Arc::new(Mutex::new(feed)),
                                 screen_feed: Arc::new(Mutex::new(screen_feed)),
                                 screen_audio_feed: Arc::new(Mutex::new(screen_audio_feed)),
+                                rtc_config,
                                 ringing: false,
                                 ringback: None,
                                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -1186,7 +1243,7 @@ impl Store {
         }
         let feed = live.screen_feed.clone();
         let audio_feed = live.screen_audio_feed.clone();
-        let quality = self.prefs.screen_quality;
+        let quality = effective_screen_quality(self.prefs.screen_quality, &live.rtc_config);
         // The system's picker first: a window, an app or a display.
         let picked = crate::screen::pick();
         cx.spawn(async move |this, cx| {
@@ -1328,7 +1385,7 @@ impl Store {
             return;
         }
         let feed = live.screen_feed.clone();
-        let quality = self.prefs.screen_quality;
+        let quality = effective_screen_quality(self.prefs.screen_quality, &live.rtc_config);
         let task = cx.background_spawn(async move {
             let on_frame: crate::screen::OnFrame = Box::new(move |frame| {
                 if let Ok(mut feed) = feed.lock() {

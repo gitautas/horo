@@ -3983,6 +3983,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "url",
  "windows-capture 2.0.1",

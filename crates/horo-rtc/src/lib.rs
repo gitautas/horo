@@ -41,7 +41,7 @@ pub mod video;
 #[cfg(feature = "media")]
 pub mod voice;
 
-pub use matrixrtc::{CallCredentials, CallParticipants, active_calls, join, leave, participants, refresh};
+pub use matrixrtc::{CallCredentials, CallParticipants, active_calls, join, join_with_focus, leave, participants, refresh};
 
 #[cfg(feature = "media")]
 pub use peer::{IceConnectionState, Impairment, Peer, PeerConfig, PeerError, PeerEvent, TurnServer};

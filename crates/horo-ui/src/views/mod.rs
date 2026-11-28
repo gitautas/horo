@@ -25,5 +25,6 @@ pub mod selectable;
 pub mod settings;
 pub mod space_settings;
 pub mod timeline;
+pub mod title_bar;
 pub mod verification;
 pub mod voice;

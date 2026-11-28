@@ -45,7 +45,7 @@ use tokio::sync::mpsc;
 pub mod devices;
 pub mod video;
 
-pub use video::{Picture, Screens, Source, VideoFeed, screen_key};
+pub use video::{Picture, Screens, Source, VideoFeed, VideoProfile, screen_key};
 
 /// The client track id of our microphone, echoed back by the server.
 const MIC_CID: &str = "microphone";
@@ -93,6 +93,37 @@ pub fn default_network() -> Network {
 /// (MatrixRTC's last about an hour).
 pub type TokenSource = Arc<dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>> + Send + Sync>;
 
+/// Encoder bitrate and frame-rate parameters for a call, usually resolved from
+/// Space / homeserver `im.horo.rtc_config` settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MediaConfig {
+    /// Microphone Opus bitrate in bits/sec (12_000..=128_000).
+    pub audio_bitrate_bps: u32,
+    /// Screen-share audio Opus bitrate in bits/sec (12_000..=128_000).
+    pub screen_audio_bitrate_bps: u32,
+    /// Camera VP8 reference bitrate at 720p in kbit/s.
+    pub camera_bitrate_kbps: u32,
+    /// Camera max FPS (5..=60).
+    pub camera_max_fps: u32,
+    /// Screen-share VP8 reference bitrate at 1080p in kbit/s.
+    pub screen_bitrate_kbps: u32,
+    /// Screen-share max FPS (5..=60).
+    pub screen_max_fps: u32,
+}
+
+impl Default for MediaConfig {
+    fn default() -> Self {
+        Self {
+            audio_bitrate_bps: 32_000,
+            screen_audio_bitrate_bps: 32_000,
+            camera_bitrate_kbps: 1200,
+            camera_max_fps: 30,
+            screen_bitrate_kbps: 2500,
+            screen_max_fps: 30,
+        }
+    }
+}
+
 pub struct CallOptions {
     pub network: Network,
     /// The noise gate's threshold in dBFS; [`GATE_OFF_DB`] never cuts.
@@ -101,11 +132,19 @@ pub struct CallOptions {
     pub muted: bool,
     /// Where a rejoin gets a new token; without one it reuses the first.
     pub refresh_token: Option<TokenSource>,
+    /// Audio/video bitrate & FPS settings for outgoing encoders.
+    pub media: MediaConfig,
 }
 
 impl Default for CallOptions {
     fn default() -> Self {
-        CallOptions { network: default_network(), gate_threshold: GATE_OFF_DB, muted: false, refresh_token: None }
+        CallOptions {
+            network: default_network(),
+            gate_threshold: GATE_OFF_DB,
+            muted: false,
+            refresh_token: None,
+            media: MediaConfig::default(),
+        }
     }
 }
 
@@ -173,9 +212,9 @@ pub struct ScreenAudioFeed {
 }
 
 impl ScreenAudioFeed {
-    fn new(packets: mpsc::UnboundedSender<(u64, Vec<u8>)>, on: Arc<AtomicBool>) -> Result<Self> {
+    fn new(packets: mpsc::UnboundedSender<(u64, Vec<u8>)>, on: Arc<AtomicBool>, bitrate_bps: u32) -> Result<Self> {
         Ok(Self {
-            encoder: Encoder::new()?,
+            encoder: Encoder::with_bitrate(bitrate_bps as i32)?,
             rtp: 0,
             buf: Vec::with_capacity(FRAME * 2),
             packets,
@@ -325,10 +364,20 @@ impl Call {
         let (video_tx, video_packets) = mpsc::unbounded_channel::<video::VideoPacket>();
         let (screen_audio_tx, screen_audio_packets) = mpsc::unbounded_channel::<(u64, Vec<u8>)>();
         let screen_audio_on = Arc::new(AtomicBool::new(false));
-        let screen_audio = ScreenAudioFeed::new(screen_audio_tx, screen_audio_on.clone())?;
+        let screen_audio = ScreenAudioFeed::new(screen_audio_tx, screen_audio_on.clone(), options.media.screen_audio_bitrate_bps)?;
         let outgoing = [Outgoing::new(Source::Camera), Outgoing::new(Source::Screen)];
-        let camera = VideoFeed::new(Source::Camera, video_tx.clone(), outgoing[0].on.clone(), outgoing[0].keyframe.clone());
-        let screen = VideoFeed::new(Source::Screen, video_tx, outgoing[1].on.clone(), outgoing[1].keyframe.clone());
+        let cam_profile = VideoProfile {
+            target_bitrate_kbps: options.media.camera_bitrate_kbps,
+            max_bitrate_kbps: options.media.camera_bitrate_kbps.saturating_mul(2).max(1500),
+            max_fps: options.media.camera_max_fps,
+        };
+        let screen_profile = VideoProfile {
+            target_bitrate_kbps: options.media.screen_bitrate_kbps,
+            max_bitrate_kbps: options.media.screen_bitrate_kbps.saturating_mul(2).max(2500),
+            max_fps: options.media.screen_max_fps,
+        };
+        let camera = VideoFeed::new(Source::Camera, cam_profile, video_tx.clone(), outgoing[0].on.clone(), outgoing[0].keyframe.clone());
+        let screen = VideoFeed::new(Source::Screen, screen_profile, video_tx, outgoing[1].on.clone(), outgoing[1].keyframe.clone());
 
         let mut engine = Engine {
             url: livekit_url.to_owned(),
@@ -348,11 +397,14 @@ impl Call {
             own_sid: String::new(),
             ping: (0, 0),
             participants: HashMap::new(),
+            joined_at: HashMap::new(),
             speakers: HashMap::new(),
             local_speaking: Vec::new(),
             remotes: remotes.clone(),
             video: video::Receiver::new(screens.clone(), broken_tx),
             outgoing,
+            pending_republish: Vec::new(),
+            pending_republish_screen_audio: false,
             owners: HashMap::new(),
             sized: std::collections::HashSet::new(),
             events: events_tx.clone(),
@@ -373,7 +425,7 @@ impl Call {
             gate,
             threshold: threshold.clone(),
             applied: options.gate_threshold,
-            encoder: Encoder::new()?,
+            encoder: Encoder::with_bitrate(options.media.audio_bitrate_bps as i32)?,
             rtp: 0,
             packets: packets_tx,
             muted: muted.clone(),
@@ -628,6 +680,9 @@ struct Engine {
     /// The server's ping interval and timeout, for a resumed connection.
     ping: (i32, i32),
     participants: HashMap<String, Participant>,
+    /// LiveKit `joined_at` timestamp per participant sid, so stale ghost
+    /// updates from a dying session never evict a newer rejoined session.
+    joined_at: HashMap<String, i64>,
     /// Who's speaking now, by sid, with their level. The server only says
     /// whose state changed, so this keeps the rest.
     speakers: HashMap<String, f32>,
@@ -639,6 +694,10 @@ struct Engine {
     /// Our camera: whether it's on, its send line once added, and the
     /// server's id for it once published.
     outgoing: [Outgoing; 2],
+    /// Video tracks queued for sequential SDP renegotiation after a rejoin
+    /// (published one per publisher `Answer` to avoid overlapping offers).
+    pending_republish: Vec<Source>,
+    pending_republish_screen_audio: bool,
     /// Which participant each subscriber media line belongs to (by mid).
     owners: HashMap<String, (String, String)>,
     /// Camera tracks we've told the server what size we want.
@@ -695,6 +754,7 @@ impl Engine {
         self.own_sid = join.participant.as_ref().map(|p| p.sid.clone()).unwrap_or_default();
         self.ping = (join.ping_interval, join.ping_timeout);
         self.participants.clear();
+        self.joined_at.clear();
         for p in &join.other_participants {
             if p.sid == self.own_sid
                 || p.identity == self.identity
@@ -703,7 +763,24 @@ impl Engine {
                 continue;
             }
             let now = participant(p);
-            self.participants.retain(|_, existing| existing.identity != now.identity);
+            let newer_exists = self.participants.iter().any(|(sid, existing)| {
+                existing.identity == now.identity
+                    && self.joined_at.get(sid).copied().unwrap_or(0) > p.joined_at
+            });
+            if newer_exists {
+                continue;
+            }
+            let stale: Vec<String> = self
+                .participants
+                .iter()
+                .filter(|(_, existing)| existing.identity == now.identity)
+                .map(|(sid, _)| sid.clone())
+                .collect();
+            for sid in stale {
+                self.participants.remove(&sid);
+                self.joined_at.remove(&sid);
+            }
+            self.joined_at.insert(p.sid.clone(), p.joined_at);
             self.participants.insert(p.sid.clone(), now);
         }
         // A new session: whoever was speaking will be said again.
@@ -918,6 +995,7 @@ impl Engine {
         self.link.subscriber.close();
         self.link = link;
         self.turn = turn;
+        self.publishing = false;
         self.mic_sid = None;
         self.screen_audio_mid = None;
         self.screen_audio_sid = None;
@@ -928,21 +1006,19 @@ impl Engine {
         for out in &mut self.outgoing {
             out.mid = None;
             out.sid = None;
+            out.keyframe.store(true, Ordering::Relaxed);
         }
         self.joined(&join);
-        // A new session has no video tracks: publish again what's on.
+        // Queue active video / screen-audio tracks to republish one by one
+        // after the initial mic offer's Answer arrives, avoiding overlapping
+        // publisher SDP offers in `have-local-offer` state.
+        self.pending_republish.clear();
         for source in [Source::Camera, Source::Screen] {
-            if self.outgoing(source).on.load(Ordering::Relaxed)
-                && let Err(e) = self.publish(source).await
-            {
-                tracing::warn!("{}: republishing {source:?}: {e}", self.identity);
+            if self.outgoing(source).on.load(Ordering::Relaxed) {
+                self.pending_republish.push(source);
             }
         }
-        if self.screen_audio_on.load(Ordering::Relaxed)
-            && let Err(e) = self.publish_screen_audio().await
-        {
-            tracing::warn!("{}: republishing screen audio: {e}", self.identity);
-        }
+        self.pending_republish_screen_audio = self.screen_audio_on.load(Ordering::Relaxed);
         Ok(())
     }
 
@@ -1080,6 +1156,11 @@ impl Engine {
             }
             PeerEvent::Connected => {
                 self.publishing = true;
+                for out in &self.outgoing {
+                    if out.on.load(Ordering::Relaxed) {
+                        out.keyframe.store(true, Ordering::Relaxed);
+                    }
+                }
                 if !self.ever_connected {
                     self.ever_connected = true;
                     let _ = self.events.send(CallEvent::Connected);
@@ -1089,6 +1170,13 @@ impl Engine {
                 self.pub_ice = state;
                 // ICE back after a restart: DTLS never went, so writing resumes.
                 if ice_up(state) && self.ever_connected {
+                    if !self.publishing {
+                        for out in &self.outgoing {
+                            if out.on.load(Ordering::Relaxed) {
+                                out.keyframe.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
                     self.publishing = true;
                 }
                 self.on_ice();
@@ -1109,9 +1197,36 @@ impl Engine {
                 if let Err(e) = self.link.publisher.accept_answer(&answer.sdp).await {
                     return Err(Trouble::Rejoin(format!("publisher answer: {e}")));
                 }
+                // After a rejoin, republish one queued track per completed
+                // offer/answer round-trip so we never have two overlapping offers.
+                if let Some(source) = self.pending_republish.first().copied() {
+                    self.pending_republish.remove(0);
+                    if self.outgoing(source).on.load(Ordering::Relaxed)
+                        && self.outgoing(source).mid.is_none()
+                        && let Err(e) = self.publish(source).await
+                    {
+                        tracing::warn!("{}: republishing {source:?}: {e}", self.identity);
+                    }
+                } else if self.pending_republish_screen_audio {
+                    self.pending_republish_screen_audio = false;
+                    if self.screen_audio_on.load(Ordering::Relaxed)
+                        && self.screen_audio_mid.is_none()
+                        && let Err(e) = self.publish_screen_audio().await
+                    {
+                        tracing::warn!("{}: republishing screen audio: {e}", self.identity);
+                    }
+                }
             }
             SignalEvent::Offer(offer) => {
-                self.owners.extend(video::owners(&offer.sdp));
+                let incoming = video::owners(&offer.sdp);
+                for (mid, owner) in &incoming {
+                    if self.owners.get(mid).is_some_and(|prev| prev != owner) {
+                        // LiveKit reused a `mid` for a new track (e.g. after a
+                        // participant rejoined); reset its VP8 decoder cleanly.
+                        self.video.reset_mid(mid);
+                    }
+                }
+                self.owners.extend(incoming);
                 let answer = match self.link.subscriber.accept_offer(&offer.sdp).await {
                     Ok(answer) => answer,
                     Err(e) => return Err(Trouble::Rejoin(format!("subscriber offer: {e}"))),
@@ -1130,7 +1245,11 @@ impl Engine {
             }
             SignalEvent::TrackPublished { cid, track } if cid == CAMERA_CID || cid == SCREEN_CID => {
                 let source = if cid == CAMERA_CID { Source::Camera } else { Source::Screen };
-                self.outgoing(source).sid = track.map(|t| t.sid);
+                let out = self.outgoing(source);
+                out.sid = track.map(|t| t.sid);
+                if out.on.load(Ordering::Relaxed) {
+                    out.keyframe.store(true, Ordering::Relaxed);
+                }
             }
             SignalEvent::TrackPublished { cid, track } if cid == SCREEN_AUDIO_CID => {
                 self.screen_audio_sid = track.map(|t| t.sid);
@@ -1160,6 +1279,7 @@ impl Engine {
                     let left = p.state == proto::participant_info::State::Disconnected as i32;
                     if left {
                         let removed = self.participants.remove(&p.sid);
+                        self.joined_at.remove(&p.sid);
                         if self.speakers.remove(&p.sid).is_some() {
                             self.send_speaking();
                         }
@@ -1171,6 +1291,16 @@ impl Engine {
                             self.video.gone(&screen_key(&now.identity));
                         }
                     } else {
+                        // Ignore stale updates from an older dying session when a newer
+                        // rejoined session for the same identity is already active.
+                        let newer_exists = self.participants.iter().any(|(sid, other)| {
+                            sid != &p.sid
+                                && other.identity == now.identity
+                                && self.joined_at.get(sid).copied().unwrap_or(0) > p.joined_at
+                        });
+                        if newer_exists {
+                            continue;
+                        }
                         // Evict any older ghost session for the same identity so a peer
                         // restarting/updating never appears twice in the call.
                         let stale_sids: Vec<String> = self
@@ -1181,6 +1311,7 @@ impl Engine {
                             .collect();
                         for sid in stale_sids {
                             self.participants.remove(&sid);
+                            self.joined_at.remove(&sid);
                             self.speakers.remove(&sid);
                         }
                         if !now.camera {
@@ -1189,6 +1320,7 @@ impl Engine {
                         if !now.screen {
                             self.video.gone(&screen_key(&now.identity));
                         }
+                        self.joined_at.insert(p.sid.clone(), p.joined_at);
                         self.participants.insert(p.sid.clone(), now);
                     }
                 }

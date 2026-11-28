@@ -32,6 +32,7 @@ anyhow.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 serde.workspace = true
 serde_json.workspace = true
+toml = "0.8"
 # The speaker the notification sounds play through (and, later, calls).
 horo-rtc = { workspace = true, features = ["media"] }
 # Native banners: Notification Center, the Windows toast, the freedesktop

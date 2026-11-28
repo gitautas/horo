@@ -84,30 +84,57 @@ impl ProfileCard {
         })
         .detach();
 
-        let backend = Backend::global(cx);
-        let task = backend.run({
-            let (state, user) = (backend.state.clone(), target.user_id.clone());
-            async move {
-                let core = state.core().await?;
-                // Either can fail alone (a server that 404s profiles); the
-                // card shows what it got.
-                let profile = profile::get_profile(&core, Some(user.clone())).await.ok();
-                let context = profile::get_user_context(&core, user).await.ok();
-                Ok::<_, horo_core::Error>((profile, context))
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok((profile, context))) = task.await {
-                let _ = this.update(cx, |card, cx| {
-                    card.profile = profile;
-                    card.context = context;
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+        let (cached_profile, cached_context, is_fresh) = {
+            let s = store.read(cx);
+            let cached = s.cached_profile_card(&target.user_id);
+            (
+                cached.and_then(|c| c.profile.clone()),
+                cached.and_then(|c| c.context.clone()),
+                s.profile_card_is_fresh(&target.user_id),
+            )
+        };
 
-        ProfileCard { store, target, focus, note_input, profile: None, context: None, busy: false, error: None }
+        if !is_fresh {
+            let backend = Backend::global(cx);
+            let user_for_cache = target.user_id.clone();
+            let task = backend.run({
+                let (state, user) = (backend.state.clone(), target.user_id.clone());
+                async move {
+                    let core = state.core().await?;
+                    // Either can fail alone (a server that 404s profiles); the
+                    // card shows what it got. Run both in parallel.
+                    let (profile, context) = tokio::join!(
+                        profile::get_profile(&core, Some(user.clone())),
+                        profile::get_user_context(&core, user),
+                    );
+                    Ok::<_, horo_core::Error>((profile.ok(), context.ok()))
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok((profile, context))) = task.await {
+                    let _ = this.update(cx, |card, cx| {
+                        card.profile = profile.clone();
+                        card.context = context.clone();
+                        card.store.update(cx, |s, _| {
+                            s.cache_profile_card(user_for_cache, profile, context);
+                        });
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+
+        ProfileCard {
+            store,
+            target,
+            focus,
+            note_input,
+            profile: cached_profile,
+            context: cached_context,
+            busy: false,
+            error: None,
+        }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -255,16 +282,34 @@ impl Render for ProfileCard {
 
         let status = self.profile.as_ref().and_then(|p| p.status.clone());
         let bio = self.profile.as_ref().and_then(|p| p.bio.clone());
-        let shared = self.context.as_ref().map(|c| c.shared_rooms.clone()).unwrap_or_default();
+        let shared_spaces: Vec<(String, String, Option<String>)> = {
+            let shared_all = self.context.as_ref().map(|c| c.shared_rooms.as_slice()).unwrap_or(&[]);
+            let mut by_id: std::collections::HashMap<String, (String, Option<String>)> = std::collections::HashMap::new();
+            for r in shared_all.iter().filter(|r| r.is_space) {
+                by_id.insert(r.id.clone(), (r.name.clone(), r.avatar_url.clone()));
+            }
+            // Also include any joined space that contains a shared room (covers lazy-loaded space member lists).
+            let store_ref = self.store.read(cx);
+            for sp in &store_ref.spaces {
+                if !by_id.contains_key(&sp.id)
+                    && shared_all.iter().any(|r| !r.is_space && sp.children.iter().any(|c| c == &r.id))
+                {
+                    by_id.insert(sp.id.clone(), (sp.name.clone(), sp.avatar_url.clone()));
+                }
+            }
+            let mut list: Vec<(String, String, Option<String>)> = by_id.into_iter().map(|(id, (name, avatar))| (id, name, avatar)).collect();
+            list.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+            list
+        };
         let label = |text: &'static str| div().pt_2().font_family(palette.heading_font.clone()).text_size(zpx(14.)).text_color(palette.text_tertiary).child(text);
 
-        let mut rooms = Vec::new();
-        for room in shared.iter().take(8) {
-            let id = room.id.clone();
-            let face = avatar(&room.id, &room.name, room.avatar_url.as_deref(), zpx(20.), cx);
-            rooms.push(
+        let mut spaces = Vec::new();
+        for (id, space_name, space_avatar) in shared_spaces.iter().take(8) {
+            let sid = id.clone();
+            let face = avatar(id, space_name, space_avatar.as_deref(), zpx(20.), cx);
+            spaces.push(
                 h_flex()
-                    .id(SharedString::from(format!("shared-{}", room.id)))
+                    .id(SharedString::from(format!("shared-space-{id}")))
                     .gap_2()
                     .px_2()
                     .py_1()
@@ -272,8 +317,14 @@ impl Render for ProfileCard {
                     .cursor_pointer()
                     .hover(|d| d.bg(palette.raised))
                     .child(face)
-                    .child(div().truncate().text_sm().child(room.name.clone()))
-                    .on_click(cx.listener(move |this, _, _, cx| this.jump_to(id.clone(), cx)))
+                    .child(div().truncate().text_sm().child(space_name.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let sid = sid.clone();
+                        this.store.update(cx, |s, cx| {
+                            s.open_space(Some(sid), cx);
+                            s.close_profile(cx);
+                        });
+                    }))
                     .into_any_element(),
             );
         }
@@ -337,8 +388,8 @@ impl Render for ProfileCard {
                     .children(status.map(|s| div().pt_1().text_sm().text_color(palette.text_secondary).child(s)))
                     .when(loading, |c| c.child(div().py_3().text_sm().text_color(palette.text_tertiary).child("loading…")))
                     .when_some(bio, |c, bio| c.child(label("about")).child(div().text_sm().text_color(palette.text_secondary).child(bio)))
-                    .when(!rooms.is_empty(), |c| {
-                        c.child(label(if shared.len() == 1 { "1 shared room" } else { "shared rooms" })).children(rooms)
+                    .when(!spaces.is_empty(), |c| {
+                        c.child(label(if shared_spaces.len() == 1 { "1 shared space" } else { "shared spaces" })).children(spaces)
                     })
                     .when(!is_me, |c| {
                         c.child(label("note")).child(

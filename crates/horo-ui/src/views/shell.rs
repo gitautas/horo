@@ -437,7 +437,13 @@ impl Shell {
     /// server menu).
     /// Discord-style status picker popover above the bottom-left user bar.
     fn save_custom_status(&self, text: String, cx: &mut Context<Self>) {
-        self.store.update(cx, |s, cx| s.update_prefs(|p| p.custom_status = text.clone(), cx));
+        self.store.update(cx, |s, cx| {
+            s.update_prefs(|p| p.custom_status = text.clone(), cx);
+            if let Phase::SignedIn(info) = &s.phase {
+                let uid = info.user_id.clone();
+                s.invalidate_profile_card(&uid);
+            }
+        });
         let backend = Backend::global(cx);
         let state = backend.state.clone();
         drop(backend.run(async move {
@@ -1289,6 +1295,18 @@ impl Shell {
         }
     }
 
+    fn open_create_space(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let create = cx.new(|cx| CreateRoom::new_space(store, window, cx));
+        cx.subscribe(&create, |this, _, _: &Closed, cx| {
+            this.create = None;
+            cx.notify();
+        })
+        .detach();
+        self.create = Some(create);
+        cx.notify();
+    }
+
     /// The spaces rail, as Discord's server list: the horo logo (Direct
     /// Messages), the joined spaces (drag-to-reorder), and Explore.
     fn rail(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1319,18 +1337,15 @@ impl Shell {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .rounded(corner(14.))
+                        .bg(palette.raised)
                         .map(|d| {
                             if home_active {
-                                d.rounded(corner(14.))
-                                    .bg(palette.raised)
-                                    .border_2()
-                                    .border_color(palette.accent)
+                                d.border_2().border_color(palette.accent)
                             } else {
-                                d.rounded_full()
-                                    .bg(palette.raised)
-                                    .border_1()
+                                d.border_1()
                                     .border_color(palette.border_subtle)
-                                    .hover(|d| d.rounded(corner(14.)).border_color(palette.accent))
+                                    .hover(|d| d.border_color(palette.accent))
                             }
                         })
                         .child(img(logo()).w(zpx(34.)).h(zpx(34. * 295.9 / 830.3)).flex_none()),
@@ -1401,7 +1416,7 @@ impl Shell {
             .flex_none()
             .items_center()
             .gap(space(12.))
-            .pt(zpx(44.))
+            .pt(if cfg!(target_os = "macos") { zpx(44.) } else { space(14.) })
             .pb(zpx(16.))
             .bg(palette.card)
             .border_r_1()
@@ -1420,6 +1435,26 @@ impl Shell {
                     .gap(space(10.))
                     .overflow_y_scroll()
                     .children(tiles)
+                    .child(
+                        div()
+                            .id("rail-create-space")
+                            .size(zpx(46.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(palette.raised)
+                            .border_1()
+                            .border_color(palette.border_subtle)
+                            .text_size(text(20.))
+                            .text_color(palette.text_secondary)
+                            .hover(|d| d.rounded(corner(14.)).border_color(palette.accent).text_color(palette.accent))
+                            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("create a space").build(window, cx))
+                            .child("+")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_create_space(window, cx))),
+                    )
                     .child(
                         div()
                             .id("rail-explore")
@@ -1597,8 +1632,34 @@ impl Shell {
                 })
         });
 
+        let open_chat_btn = voice.then(|| {
+            let chat_id = id.clone();
+            div()
+                .id(SharedString::from(format!("room-chat-{}", room.id)))
+                .flex_none()
+                .size(zpx(26.))
+                .rounded(corner(8.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .invisible()
+                .group_hover("room-row", |s| s.visible())
+                .text_color(palette.text_tertiary)
+                .hover(|d| d.bg(palette.raised).text_color(palette.text))
+                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("Open Chat").build(window, cx))
+                .child(voice::icon("icons/messages-square.svg").size(zpx(15.)))
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let chat_id = chat_id.clone();
+                    this.store.update(cx, |s, cx| s.open_room(chat_id, cx));
+                }))
+        });
+
         h_flex()
             .id(SharedString::from(format!("room-{}", room.id)))
+            .group("room-row")
             .gap(space(10.))
             .px(space(10.))
             .py(space(9.))
@@ -1623,6 +1684,7 @@ impl Shell {
                     .child(name)
                     .child(div().mt(zpx(1.)).truncate().text_size(text(12.)).text_color(palette.text_tertiary).child(preview.replace('\n', " "))),
             )
+            .children(open_chat_btn)
             .child(
                 v_flex()
                     .flex_none()
@@ -2595,6 +2657,11 @@ fn banner(store: &Entity<Store>, palette: &Palette, cx: &mut Context<Shell>) -> 
 }
 
 fn drag_strip(height: gpui::Pixels) -> impl IntoElement {
+    if cfg!(target_os = "windows") {
+        // Windows renders its own top title bar (views::title_bar) which owns
+        // dragging and double-clicking via WindowControlArea::Drag.
+        return div();
+    }
     div()
         .absolute()
         .top_0()

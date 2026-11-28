@@ -120,9 +120,10 @@ pub struct Prefs {
     pub info_panel_width: f32,
     /// The whole window's zoom, as a factor (1 is the design's size).
     pub zoom: f32,
-    /// The look: theme, accent, shade and contrast; a font to read in
-    /// (empty for the theme's); the message text size in px.
+    /// The look: theme, optional custom TOML theme id (filename stem in `<data_dir>/themes/`),
+    /// accent, shade and contrast; a font to read in (empty for the theme's); message text size in px.
     pub theme: crate::theme::ThemeName,
+    pub custom_theme: Option<String>,
     pub accent: crate::theme::Accent,
     pub shade: crate::theme::Shade,
     pub contrast: crate::theme::Contrast,
@@ -183,6 +184,7 @@ impl Prefs {
     pub fn appearance(&self) -> crate::theme::Appearance {
         crate::theme::Appearance {
             theme: self.theme,
+            custom_theme: self.custom_theme.clone(),
             accent: self.accent,
             shade: self.shade,
             contrast: self.contrast,
@@ -208,6 +210,7 @@ impl Default for Prefs {
             dismissed_update: None,
             zoom: 1.,
             theme: Default::default(),
+            custom_theme: None,
             accent: Default::default(),
             shade: Default::default(),
             contrast: Default::default(),

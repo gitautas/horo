@@ -19,7 +19,7 @@ use horo_core::{
     matrix::{
         roles::{self, RoleDto},
         rooms,
-        spaces::{self, SpaceDetailsDto, SpaceProfileDto, SpaceTrait},
+        spaces::{self, RtcConfigDto, SpaceDetailsDto, SpaceProfileDto, SpaceTrait},
     },
 };
 use matrix_sdk::ruma::OwnedRoomId;
@@ -69,6 +69,7 @@ const ROLE_COLORS: [u32; 8] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum SpaceSection {
     Profile,
+    Voice,
     Members,
     Roles,
     Access,
@@ -106,6 +107,12 @@ pub struct SpaceSettings {
     saving_alias: bool,
     saving_link_base: bool,
     copied_link: bool,
+    /// Voice & Video (`im.horo.rtc_config`) tab state.
+    rtc_config: RtcConfigDto,
+    rtc_focus_input: Entity<InputState>,
+    rtc_dirty: bool,
+    saving_rtc: bool,
+    rtc_saved: bool,
     /// Feedback.
     error: Option<SharedString>,
 }
@@ -166,6 +173,15 @@ impl SpaceSettings {
         cx.subscribe(&new_role_name, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         cx.subscribe(&alias_input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         cx.subscribe(&link_base_input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+        let rtc_focus_input = cx.new(|cx| InputState::new(window, cx).placeholder("https://livekit.example.org (blank = homeserver default)"));
+        cx.subscribe(&rtc_focus_input, |this, _, e: &InputEvent, cx| {
+            if matches!(e, InputEvent::Change) {
+                this.rtc_dirty = true;
+                this.rtc_saved = false;
+            }
+            cx.notify();
+        })
+        .detach();
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
 
         store.update(cx, |s, cx| {
@@ -204,6 +220,11 @@ impl SpaceSettings {
             saving_alias: false,
             saving_link_base: false,
             copied_link: false,
+            rtc_config: RtcConfigDto::default(),
+            rtc_focus_input,
+            rtc_dirty: false,
+            saving_rtc: false,
+            rtc_saved: false,
             error: None,
         };
         view.load_all(window, cx);
@@ -249,6 +270,10 @@ impl SpaceSettings {
                         .to_owned();
                     this.alias_input.update(cx, |s, cx| s.set_value(alias_local, window, cx));
                     this.link_base_input.update(cx, |s, cx| s.set_value(details.profile.link_base.clone().unwrap_or_default(), window, cx));
+                    this.rtc_config = details.rtc_config.clone();
+                    this.rtc_focus_input.update(cx, |s, cx| s.set_value(details.rtc_config.livekit_service_url.clone().unwrap_or_default(), window, cx));
+                    this.rtc_dirty = false;
+                    this.rtc_saved = false;
                     this.space_name = details.name.clone();
                     this.profile_dirty = false;
                     this.details = Some(details);
@@ -1030,6 +1055,345 @@ impl SpaceSettings {
         h_flex().items_start().gap(space(20.)).child(form).child(preview_card).into_any_element()
     }
 
+    fn save_rtc_config(&mut self, cx: &mut Context<Self>) {
+        if self.saving_rtc {
+            return;
+        }
+        let can_edit = self.details.as_ref().is_some_and(|d| d.can_edit_rtc_config);
+        if !can_edit {
+            return;
+        }
+        let Ok(space) = OwnedRoomId::try_from(self.space_id.as_str()) else { return };
+        let focus = self.rtc_focus_input.read(cx).value().trim().to_owned();
+        let mut cfg = self.rtc_config.clone();
+        cfg.livekit_service_url = (!focus.is_empty()).then_some(focus);
+
+        self.saving_rtc = true;
+        self.rtc_saved = false;
+        self.error = None;
+        cx.notify();
+
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let state = backend.state.clone();
+            let cfg = cfg.clone();
+            async move { spaces::save_rtc_config(&*state.core().await?, &space, &cfg).await }
+        });
+        cx.spawn(async move |this, cx| {
+            let error = match task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.saving_rtc = false;
+                match error {
+                    None => {
+                        this.rtc_config = cfg.clone();
+                        this.rtc_dirty = false;
+                        this.rtc_saved = true;
+                        if let Some(d) = this.details.as_mut() {
+                            d.rtc_config = cfg;
+                        }
+                    }
+                    Some(e) => {
+                        this.error = Some(format!("couldn't save voice & video settings: {e}").into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn voice_pane(&mut self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let can_edit = self.details.as_ref().is_some_and(|d| d.can_edit_rtc_config);
+        let cfg = self.rtc_config.clone();
+
+        let chip = |id: &'static str, text_label: &'static str, active: bool, enabled: bool, palette: &Palette| {
+            div()
+                .id(SharedString::from(id))
+                .px(space(10.))
+                .py(space(5.))
+                .rounded(corner(8.))
+                .text_size(text(11.5))
+                .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
+                .border_1()
+                .bg(if active { palette.accent } else { palette.app })
+                .border_color(if active { palette.accent } else { palette.border_subtle })
+                .text_color(if active { palette.text_on_accent } else { palette.text_secondary })
+                .when(enabled, |d| {
+                    d.cursor_pointer().when(!active, |d| d.hover(|d| d.bg(palette.raised).text_color(palette.text)))
+                })
+                .when(!enabled, |d| d.opacity(0.6))
+                .child(text_label)
+        };
+
+        let audio_opts: &[(Option<u32>, &'static str, &'static str)] = &[
+            (None, "default (32k)", "rtc-aud-def"),
+            (Some(24), "24 kbps", "rtc-aud-24"),
+            (Some(32), "32 kbps", "rtc-aud-32"),
+            (Some(64), "64 kbps", "rtc-aud-64"),
+            (Some(96), "96 kbps", "rtc-aud-96"),
+            (Some(128), "128 kbps", "rtc-aud-128"),
+        ];
+        let screen_audio_opts: &[(Option<u32>, &'static str, &'static str)] = &[
+            (None, "default (32k)", "rtc-saud-def"),
+            (Some(32), "32 kbps", "rtc-saud-32"),
+            (Some(64), "64 kbps", "rtc-saud-64"),
+            (Some(96), "96 kbps", "rtc-saud-96"),
+            (Some(128), "128 kbps", "rtc-saud-128"),
+        ];
+        let cam_bitrate_opts: &[(Option<u32>, &'static str, &'static str)] = &[
+            (None, "default (1.2M)", "rtc-camb-def"),
+            (Some(600), "600 kbps", "rtc-camb-600"),
+            (Some(1200), "1.2 Mbps", "rtc-camb-1200"),
+            (Some(2000), "2 Mbps", "rtc-camb-2000"),
+            (Some(3000), "3 Mbps", "rtc-camb-3000"),
+        ];
+        let cam_fps_opts: &[(Option<u32>, &'static str, &'static str)] = &[
+            (None, "default (30)", "rtc-camf-def"),
+            (Some(15), "15 fps", "rtc-camf-15"),
+            (Some(24), "24 fps", "rtc-camf-24"),
+            (Some(30), "30 fps", "rtc-camf-30"),
+        ];
+        let scr_res_opts: &[(Option<&'static str>, &'static str, &'static str)] = &[
+            (None, "default (1080p)", "rtc-sres-def"),
+            (Some("720p"), "max 720p", "rtc-sres-720"),
+            (Some("1080p"), "max 1080p", "rtc-sres-1080"),
+        ];
+        let scr_fps_opts: &[(Option<u32>, &'static str, &'static str)] = &[
+            (None, "default (30)", "rtc-sfps-def"),
+            (Some(15), "15 fps", "rtc-sfps-15"),
+            (Some(30), "30 fps", "rtc-sfps-30"),
+            (Some(60), "60 fps", "rtc-sfps-60"),
+        ];
+        let scr_bitrate_opts: &[(Option<u32>, &'static str, &'static str)] = &[
+            (None, "default (2.5M)", "rtc-sbr-def"),
+            (Some(1200), "1.2 Mbps", "rtc-sbr-1200"),
+            (Some(2500), "2.5 Mbps", "rtc-sbr-2500"),
+            (Some(4000), "4 Mbps", "rtc-sbr-4000"),
+            (Some(6000), "6 Mbps", "rtc-sbr-6000"),
+        ];
+
+        v_flex()
+            .gap(space(16.))
+            .child(
+                v_flex()
+                    .gap(zpx(4.))
+                    .child(div().font_family(palette.heading_font.clone()).font_weight(FontWeight::EXTRA_BOLD).text_size(heading(17.)).child("voice & video"))
+                    .child(div().text_size(text(12.)).text_color(palette.text_tertiary).child(
+                        "tune LiveKit call bitrates, resolution caps, and SFU focus for all voice rooms in this space. leave any option on default to inherit homeserver settings.",
+                    )),
+            )
+            .when(can_edit, |col| {
+                col.child(
+                    v_flex()
+                        .gap(zpx(6.))
+                        .child(section_label("quick presets", palette))
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .gap(space(6.))
+                                .child(
+                                    chip("rtc-preset-low", "low bandwidth", false, true, palette).on_click(cx.listener(|this, _, _, cx| {
+                                        this.rtc_config.audio_bitrate_kbps = Some(24);
+                                        this.rtc_config.screen_audio_bitrate_kbps = Some(32);
+                                        this.rtc_config.camera_bitrate_kbps = Some(600);
+                                        this.rtc_config.camera_max_fps = Some(15);
+                                        this.rtc_config.screen_bitrate_kbps = Some(1200);
+                                        this.rtc_config.screen_max_resolution = Some("720p".into());
+                                        this.rtc_config.screen_max_fps = Some(15);
+                                        this.rtc_dirty = true;
+                                        this.rtc_saved = false;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    chip("rtc-preset-bal", "balanced", false, true, palette).on_click(cx.listener(|this, _, _, cx| {
+                                        this.rtc_config.audio_bitrate_kbps = Some(32);
+                                        this.rtc_config.screen_audio_bitrate_kbps = Some(64);
+                                        this.rtc_config.camera_bitrate_kbps = Some(1200);
+                                        this.rtc_config.camera_max_fps = Some(30);
+                                        this.rtc_config.screen_bitrate_kbps = Some(2500);
+                                        this.rtc_config.screen_max_resolution = Some("1080p".into());
+                                        this.rtc_config.screen_max_fps = Some(30);
+                                        this.rtc_dirty = true;
+                                        this.rtc_saved = false;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    chip("rtc-preset-hi", "high quality", false, true, palette).on_click(cx.listener(|this, _, _, cx| {
+                                        this.rtc_config.audio_bitrate_kbps = Some(96);
+                                        this.rtc_config.screen_audio_bitrate_kbps = Some(128);
+                                        this.rtc_config.camera_bitrate_kbps = Some(2000);
+                                        this.rtc_config.camera_max_fps = Some(30);
+                                        this.rtc_config.screen_bitrate_kbps = Some(4000);
+                                        this.rtc_config.screen_max_resolution = Some("1080p".into());
+                                        this.rtc_config.screen_max_fps = Some(60);
+                                        this.rtc_dirty = true;
+                                        this.rtc_saved = false;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    chip("rtc-preset-reset", "inherit defaults", false, true, palette).on_click(cx.listener(|this, _, window, cx| {
+                                        this.rtc_config = RtcConfigDto::default();
+                                        this.rtc_focus_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.rtc_dirty = true;
+                                        this.rtc_saved = false;
+                                        cx.notify();
+                                    })),
+                                ),
+                        ),
+                )
+            })
+            .child(
+                v_flex()
+                    .gap(zpx(6.))
+                    .child(section_label("voice bitrate (opus)", palette))
+                    .child(h_flex().flex_wrap().gap(space(6.)).children(audio_opts.iter().map(|&(val, lbl, id)| {
+                        let c = chip(id, lbl, cfg.audio_bitrate_kbps == val, can_edit, palette);
+                        if can_edit {
+                            c.on_click(cx.listener(move |this, _, _, cx| {
+                                this.rtc_config.audio_bitrate_kbps = val;
+                                this.rtc_dirty = true;
+                                this.rtc_saved = false;
+                                cx.notify();
+                            }))
+                        } else {
+                            c
+                        }
+                    }))),
+            )
+            .child(
+                v_flex()
+                    .gap(zpx(6.))
+                    .child(section_label("screen-share audio bitrate (opus)", palette))
+                    .child(h_flex().flex_wrap().gap(space(6.)).children(screen_audio_opts.iter().map(|&(val, lbl, id)| {
+                        let c = chip(id, lbl, cfg.screen_audio_bitrate_kbps == val, can_edit, palette);
+                        if can_edit {
+                            c.on_click(cx.listener(move |this, _, _, cx| {
+                                this.rtc_config.screen_audio_bitrate_kbps = val;
+                                this.rtc_dirty = true;
+                                this.rtc_saved = false;
+                                cx.notify();
+                            }))
+                        } else {
+                            c
+                        }
+                    }))),
+            )
+            .child(
+                v_flex()
+                    .gap(zpx(8.))
+                    .child(section_label("camera target bitrate (720p) & max fps", palette))
+                    .child(h_flex().flex_wrap().gap(space(6.)).children(cam_bitrate_opts.iter().map(|&(val, lbl, id)| {
+                        let c = chip(id, lbl, cfg.camera_bitrate_kbps == val, can_edit, palette);
+                        if can_edit {
+                            c.on_click(cx.listener(move |this, _, _, cx| {
+                                this.rtc_config.camera_bitrate_kbps = val;
+                                this.rtc_dirty = true;
+                                this.rtc_saved = false;
+                                cx.notify();
+                            }))
+                        } else {
+                            c
+                        }
+                    })))
+                    .child(h_flex().flex_wrap().gap(space(6.)).children(cam_fps_opts.iter().map(|&(val, lbl, id)| {
+                        let c = chip(id, lbl, cfg.camera_max_fps == val, can_edit, palette);
+                        if can_edit {
+                            c.on_click(cx.listener(move |this, _, _, cx| {
+                                this.rtc_config.camera_max_fps = val;
+                                this.rtc_dirty = true;
+                                this.rtc_saved = false;
+                                cx.notify();
+                            }))
+                        } else {
+                            c
+                        }
+                    }))),
+            )
+            .child(
+                v_flex()
+                    .gap(zpx(8.))
+                    .child(section_label("screen share limits (resolution, fps, 1080p bitrate)", palette))
+                    .child(h_flex().flex_wrap().gap(space(6.)).children(scr_res_opts.iter().map(|&(val, lbl, id)| {
+                        let active = cfg.screen_max_resolution.as_deref() == val;
+                        let c = chip(id, lbl, active, can_edit, palette);
+                        if can_edit {
+                            c.on_click(cx.listener(move |this, _, _, cx| {
+                                this.rtc_config.screen_max_resolution = val.map(str::to_owned);
+                                this.rtc_dirty = true;
+                                this.rtc_saved = false;
+                                cx.notify();
+                            }))
+                        } else {
+                            c
+                        }
+                    })))
+                    .child(h_flex().flex_wrap().gap(space(6.)).children(scr_fps_opts.iter().map(|&(val, lbl, id)| {
+                        let c = chip(id, lbl, cfg.screen_max_fps == val, can_edit, palette);
+                        if can_edit {
+                            c.on_click(cx.listener(move |this, _, _, cx| {
+                                this.rtc_config.screen_max_fps = val;
+                                this.rtc_dirty = true;
+                                this.rtc_saved = false;
+                                cx.notify();
+                            }))
+                        } else {
+                            c
+                        }
+                    })))
+                    .child(h_flex().flex_wrap().gap(space(6.)).children(scr_bitrate_opts.iter().map(|&(val, lbl, id)| {
+                        let c = chip(id, lbl, cfg.screen_bitrate_kbps == val, can_edit, palette);
+                        if can_edit {
+                            c.on_click(cx.listener(move |this, _, _, cx| {
+                                this.rtc_config.screen_bitrate_kbps = val;
+                                this.rtc_dirty = true;
+                                this.rtc_saved = false;
+                                cx.notify();
+                            }))
+                        } else {
+                            c
+                        }
+                    }))),
+            )
+            .child(
+                v_flex()
+                    .gap(zpx(6.))
+                    .child(section_label("custom livekit sfu focus url (optional)", palette))
+                    .child(well(palette).child(div().flex_1().child(Input::new(&self.rtc_focus_input).appearance(false).disabled(!can_edit))))
+                    .child(div().text_size(text(11.)).text_color(palette.text_tertiary).child(
+                        "overrides your homeserver's .well-known LiveKit JWT service when starting new calls in this space.",
+                    )),
+            )
+            .when(self.rtc_dirty && can_edit, |col| {
+                col.child(
+                    h_flex()
+                        .px(space(12.))
+                        .py(space(8.))
+                        .rounded(corner(14.))
+                        .bg(palette.app)
+                        .border_1()
+                        .border_color(palette.accent)
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_size(text(12.)).text_color(palette.text).child("unsaved voice & video changes"))
+                        .child(
+                            accent_button("space-rtc-save", if self.saving_rtc { "saving…" } else { "save changes" }, !self.saving_rtc, true, palette)
+                                .on_click(cx.listener(|this, _, _, cx| this.save_rtc_config(cx))),
+                        ),
+                )
+            })
+            .when(self.rtc_saved && !self.rtc_dirty, |col| {
+                col.child(div().text_size(text(12.)).text_color(palette.online).child("saved — new calls in this space will use these settings."))
+            })
+            .into_any_element()
+    }
+
     fn members_pane(&mut self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let details = self.details.clone();
         let can_kick = details.as_ref().is_some_and(|d| d.can_kick);
@@ -1578,6 +1942,7 @@ impl Render for SpaceSettings {
             .border_color(palette.border_subtle)
             .child(div().px(space(10.)).pb(space(8.)).truncate().font_family(palette.heading_font.clone()).font_weight(FontWeight::EXTRA_BOLD).text_size(heading(14.)).text_color(palette.text).child(self.space_name.clone()))
             .child(nav_item(SpaceSection::Profile, "space profile", cx))
+            .child(nav_item(SpaceSection::Voice, "voice & video", cx))
             .child(div().px(space(10.)).pt(space(12.)).pb(zpx(4.)).child(section_label("people", &palette)))
             .child(nav_item(SpaceSection::Members, "members", cx))
             .child(nav_item(SpaceSection::Roles, "roles", cx))
@@ -1587,6 +1952,7 @@ impl Render for SpaceSettings {
 
         let content = match self.section {
             SpaceSection::Profile => self.profile_pane(&palette, cx),
+            SpaceSection::Voice => self.voice_pane(&palette, cx),
             SpaceSection::Members => self.members_pane(&palette, cx),
             SpaceSection::Roles => self.roles_pane(&palette, cx),
             SpaceSection::Access => self.access_pane(&palette, cx),

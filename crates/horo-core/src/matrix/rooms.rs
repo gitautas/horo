@@ -598,6 +598,9 @@ pub struct NewRoom {
     /// A voice room: a call you join by opening it, with chat alongside.
     #[serde(default)]
     pub voice: bool,
+    /// A Matrix space (`m.space`) for grouping rooms and voice channels.
+    #[serde(default)]
+    pub is_space: bool,
 }
 
 /// The room type a new voice room gets. Of the spellings in
@@ -677,8 +680,9 @@ pub async fn create(core: &MatrixCore, new: NewRoom) -> Result<NewRoomResult> {
     }
 
     // Encryption can only ever be turned on here. There is no supported way to
-    // encrypt a room after the fact, and no way at all to undo it.
-    if new.encrypted {
+    // encrypt a room after the fact, and no way at all to undo it. Spaces don't
+    // hold encrypted messages.
+    if new.encrypted && !new.is_space {
         request.initial_state.push(
             InitialStateEvent::with_empty_state_key(
                 RoomEncryptionEventContent::with_recommended_defaults(),
@@ -691,7 +695,7 @@ pub async fn create(core: &MatrixCore, new: NewRoom) -> Result<NewRoomResult> {
     // channel belongs to its server: anyone in the space can walk in, and
     // nobody else can. Invite-only would leave everyone the space lets in
     // looking at a list of rooms they can't open.
-    if !new.is_public {
+    if !new.is_public && !new.is_space {
         if let Some(space_id) = &new.parent_space {
             request.initial_state.push(
                 InitialStateEvent::with_empty_state_key(space_members_only(RoomId::parse(
@@ -703,13 +707,21 @@ pub async fn create(core: &MatrixCore, new: NewRoom) -> Result<NewRoomResult> {
     }
 
     // Every room, not just voice rooms: a text room has a call button too.
-    request.power_level_content_override = Some(
-        Raw::new(&power_levels_for_calls())
-            .map(Raw::cast_unchecked)
-            .map_err(|e| Error::Other(e.to_string()))?,
-    );
+    if !new.is_space {
+        request.power_level_content_override = Some(
+            Raw::new(&power_levels_for_calls())
+                .map(Raw::cast_unchecked)
+                .map_err(|e| Error::Other(e.to_string()))?,
+        );
+    }
 
-    if new.voice {
+    if new.is_space {
+        request.creation_content = Some(
+            Raw::new(&serde_json::json!({ "type": "m.space" }))
+                .map(Raw::cast_unchecked)
+                .map_err(|e| Error::Other(e.to_string()))?,
+        );
+    } else if new.voice {
         request.creation_content = Some(
             Raw::new(&serde_json::json!({ "type": VOICE_ROOM_TYPE }))
                 .map(Raw::cast_unchecked)

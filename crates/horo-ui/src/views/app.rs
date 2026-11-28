@@ -1,12 +1,13 @@
 //! The window's root: login or the shell, by where sign-in stands.
 
 use gpui::{AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div};
+use gpui_component::v_flex;
 
 use crate::theme::zpx;
 use crate::{
     store::{Phase, Store},
     theme::Palette,
-    views::{login::Login, shell::Shell},
+    views::{login::Login, shell::Shell, title_bar},
 };
 
 pub struct AppView {
@@ -74,7 +75,7 @@ impl Render for AppView {
         // gpui-component sizes its widgets in rems: they zoom with the rest.
         window.set_rem_size(crate::theme::rem());
         // Any touch of the window counts as being here, for presence.
-        let root = div()
+        let root = v_flex()
             .size_full()
             .bg(palette.app)
             .text_color(palette.text)
@@ -92,14 +93,17 @@ impl Render for AppView {
             .on_action(|_: &crate::ToggleFullScreen, window, _| window.toggle_fullscreen())
             .on_action(cx.listener(|this, _: &crate::About, _, cx| {
                 this.store.update(cx, |s, cx| s.show_settings(Some(crate::store::SettingsSection::About), cx))
-            }));
+            }))
+            .children(title_bar::render("horo", &palette, window));
         if let Some(shell) = &self.shell {
-            root.child(shell.clone())
+            root.child(div().flex_1().min_h_0().w_full().child(shell.clone()))
         } else if let Some(login) = &self.login {
-            root.child(login.clone())
+            root.child(div().flex_1().min_h_0().w_full().child(login.clone()))
         } else {
-            root.flex().items_center().justify_center().child(
-                div().font_family(palette.heading_font.clone()).text_size(zpx(40.)).text_color(palette.text_tertiary).child("horo"),
+            root.child(
+                div().flex_1().min_h_0().w_full().flex().items_center().justify_center().child(
+                    div().font_family(palette.heading_font.clone()).text_size(zpx(40.)).text_color(palette.text_tertiary).child("horo"),
+                ),
             )
         }
     }

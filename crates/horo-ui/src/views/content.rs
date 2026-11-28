@@ -196,8 +196,69 @@ enum ClickTarget {
     Spoiler,
 }
 
+/// Decorate inline mention spans with a Discord-style `@` prefix (when absent)
+/// and thin-space horizontal padding so the highlight pill has breathing room,
+/// remapping span and link byte ranges cleanly.
+fn decorate_mentions(inline: &Inline) -> Inline {
+    if !inline.spans.iter().any(|(_, m)| m.mention) {
+        return inline.clone();
+    }
+    let mut text = String::with_capacity(inline.text.len() + 16);
+    let mut spans = Vec::with_capacity(inline.spans.len());
+    // Byte-offset mapping from old byte indices to new byte indices.
+    let mut map: Vec<(usize, usize)> = vec![(0, 0)];
+    let mut at = 0usize;
+    for (range, marks) in &inline.spans {
+        if range.start > at {
+            text.push_str(&inline.text[at..range.start]);
+            map.push((range.start, text.len()));
+        }
+        let new_start = text.len();
+        let slice = &inline.text[range.clone()];
+        if marks.mention {
+            text.push('\u{2009}');
+            if !slice.starts_with('@') {
+                text.push('@');
+            }
+            text.push_str(slice);
+            text.push('\u{2009}');
+        } else {
+            text.push_str(slice);
+        }
+        let new_end = text.len();
+        spans.push((new_start..new_end, *marks));
+        map.push((range.end, new_end));
+        at = range.end;
+    }
+    if at < inline.text.len() {
+        text.push_str(&inline.text[at..]);
+        map.push((inline.text.len(), text.len()));
+    }
+    let remap = |old: usize, is_start: bool| -> usize {
+        if is_start {
+            map.iter().find(|&&(o, _)| o == old).map(|&(_, n)| n).unwrap_or_else(|| {
+                let &(o0, n0) = map.iter().rev().find(|&&(o, _)| o <= old).unwrap_or(&(0, 0));
+                (n0 + old.saturating_sub(o0)).min(text.len())
+            })
+        } else {
+            map.iter().rev().find(|&&(o, _)| o == old).map(|&(_, n)| n).unwrap_or_else(|| {
+                let &(o0, n0) = map.iter().rev().find(|&&(o, _)| o <= old).unwrap_or(&(0, 0));
+                (n0 + old.saturating_sub(o0)).min(text.len())
+            })
+        }
+    };
+    let links = inline
+        .links
+        .iter()
+        .map(|(r, href)| (remap(r.start, true)..remap(r.end, false), href.clone()))
+        .collect();
+    Inline { text, spans, links, images: inline.images.clone() }
+}
+
 /// Styled runs, selectable, with links, mentions and spoilers clickable.
 fn words(id: &str, inline: &Inline, colour: Hsla, rich_ctx: &RichContext, palette: &Palette) -> AnyElement {
+    let decorated = decorate_mentions(inline);
+    let inline = &decorated;
     let runs = runs(inline, colour, rich_ctx.spoilers_revealed, palette);
     let styled = StyledText::new(inline.text.clone()).with_runs(runs);
     let layout = styled.layout().clone();
@@ -270,7 +331,7 @@ fn runs(inline: &Inline, colour: Hsla, spoilers_revealed: bool, palette: &Palett
             f.style = FontStyle::Italic;
         }
         let ink = if marks.mention {
-            palette.accent_secondary
+            palette.text
         } else if marks.link {
             palette.accent
         } else {
@@ -286,7 +347,7 @@ fn runs(inline: &Inline, colour: Hsla, spoilers_revealed: bool, palette: &Palett
             } else if marks.code {
                 Some(palette.inset)
             } else if marks.mention {
-                Some(Hsla { a: 0.16, ..palette.accent_secondary })
+                Some(Hsla { a: 0.24, ..palette.accent })
             } else {
                 None
             },

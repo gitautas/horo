@@ -140,8 +140,22 @@ pub struct Store {
     /// Custom Space profiles (`im.horo.space_profile`), keyed by space ID.
     pub space_profiles: HashMap<String, horo_core::matrix::spaces::SpaceProfileDto>,
     space_profiles_asked: HashSet<String>,
+    /// Cached full profile + user context for profile cards, keyed by user ID.
+    profile_card_cache: HashMap<String, CachedProfileCard>,
     /// Unsent composer drafts, keyed by room ID (or `room_id/thread_root`).
     pub drafts: HashMap<String, String>,
+}
+
+/// How long a cached profile card stays fresh before re-fetching from the homeserver.
+const PROFILE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// Cached profile + user context for a user's profile card, avoiding repeated
+/// homeserver round-trips when clicking the same user multiple times.
+#[derive(Clone)]
+pub struct CachedProfileCard {
+    pub profile: Option<horo_core::matrix::profile::ProfileDto>,
+    pub context: Option<horo_core::matrix::profile::UserContextDto>,
+    pub fetched_at: Instant,
 }
 
 /// Looking for a newer horo.
@@ -395,11 +409,13 @@ impl Store {
             roles_asked: HashSet::new(),
             space_profiles: HashMap::new(),
             space_profiles_asked: HashSet::new(),
+            profile_card_cache: HashMap::new(),
             drafts: HashMap::new(),
         };
         // The saved look and zoom, before anything is drawn.
         crate::theme::set_zoom(store.prefs.zoom);
-        crate::theme::apply(&store.prefs.appearance(), cx);
+        let data_dir = Backend::global(cx).data_dir.clone();
+        crate::theme::apply(&store.prefs.appearance(), Some(&data_dir), cx);
         store.pump_events(cx);
         store.watch_idle(cx);
         // Quitting mid-call leaves it properly: otherwise our membership
@@ -672,6 +688,7 @@ impl Store {
         self.presence_on_screen.clear();
         self.presence_in_panel.clear();
         self.profile_card = None;
+        self.profile_card_cache.clear();
         self.incoming = None;
         self.leave_call(cx);
         self.set_phase(Phase::SignedOut, cx);
@@ -788,8 +805,8 @@ impl Store {
 
     pub fn open_space(&mut self, space: Option<String>, cx: &mut Context<Self>) {
         if let Some(sid) = space.as_deref() {
-            self.load_roles(sid, false, cx);
-            self.load_space_profile(sid, false, cx);
+            self.load_roles(sid, true, cx);
+            self.load_space_profile(sid, true, cx);
         }
         self.space = space;
         cx.notify();
@@ -1185,6 +1202,32 @@ impl Store {
         }
     }
 
+    pub fn cached_profile_card(&self, user_id: &str) -> Option<&CachedProfileCard> {
+        self.profile_card_cache.get(user_id)
+    }
+
+    pub fn profile_card_is_fresh(&self, user_id: &str) -> bool {
+        self.profile_card_cache
+            .get(user_id)
+            .is_some_and(|entry| entry.fetched_at.elapsed() < PROFILE_CACHE_TTL)
+    }
+
+    pub fn cache_profile_card(
+        &mut self,
+        user_id: String,
+        profile: Option<horo_core::matrix::profile::ProfileDto>,
+        context: Option<horo_core::matrix::profile::UserContextDto>,
+    ) {
+        self.profile_card_cache.insert(
+            user_id,
+            CachedProfileCard { profile, context, fetched_at: Instant::now() },
+        );
+    }
+
+    pub fn invalidate_profile_card(&mut self, user_id: &str) {
+        self.profile_card_cache.remove(user_id);
+    }
+
     /// We've told the server we're away (idle).
     pub fn is_away(&self) -> bool {
         self.away
@@ -1215,7 +1258,8 @@ impl Store {
     /// redrawn (sizes may have changed with it, so views measure again).
     pub fn set_appearance(&mut self, change: impl FnOnce(&mut Prefs), cx: &mut Context<Self>) {
         self.update_prefs(change, cx);
-        crate::theme::apply(&self.prefs.appearance(), cx);
+        let data_dir = Backend::global(cx).data_dir.clone();
+        crate::theme::apply(&self.prefs.appearance(), Some(&data_dir), cx);
         crate::theme::set_zoom(self.prefs.zoom);
         self.zoom_epoch += 1;
         cx.refresh_windows();

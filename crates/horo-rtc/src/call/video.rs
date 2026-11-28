@@ -21,8 +21,32 @@ use crate::{
     video::{Frame, Vp8Decoder, Vp8Encoder},
 };
 
-/// The fastest we send: 30 pictures a second.
-const MIN_INTERVAL: Duration = Duration::from_millis(30);
+/// Encoding limits for an outgoing video feed (camera or screen share).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoProfile {
+    /// Reference bitrate in kbit/s (at 720p for camera, 1080p for screen).
+    pub target_bitrate_kbps: u32,
+    /// Upper clamp in kbit/s.
+    pub max_bitrate_kbps: u32,
+    /// Maximum frames per second to encode (5..=60).
+    pub max_fps: u32,
+}
+
+impl VideoProfile {
+    pub fn default_for(source: Source) -> Self {
+        match source {
+            Source::Camera => Self { target_bitrate_kbps: 1200, max_bitrate_kbps: 4000, max_fps: 30 },
+            Source::Screen => Self { target_bitrate_kbps: 2500, max_bitrate_kbps: 6000, max_fps: 30 },
+        }
+    }
+
+    fn min_interval(self) -> Duration {
+        let fps = self.max_fps.clamp(5, 60) as u64;
+        // Slightly under 1000/fps so a steady capture cadence at `fps` isn't
+        // dropped by 1 ms timer jitter.
+        Duration::from_millis((1000 / fps).saturating_sub(2).max(12))
+    }
+}
 
 /// Which of our video tracks: the camera, or the shared screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,6 +72,7 @@ pub fn screen_key(identity: &str) -> String {
 /// readable. Lives wherever the pictures arrive (the capture's thread).
 pub struct VideoFeed {
     source: Source,
+    profile: VideoProfile,
     /// One encoder a layer, smallest first.
     encoders: Vec<Option<Vp8Encoder>>,
     started: Instant,
@@ -61,32 +86,40 @@ pub struct VideoFeed {
 }
 
 impl VideoFeed {
-    pub(super) fn new(source: Source, packets: mpsc::UnboundedSender<VideoPacket>, on: Arc<AtomicBool>, keyframe: Arc<AtomicBool>) -> VideoFeed {
+    pub(super) fn new(
+        source: Source,
+        profile: VideoProfile,
+        packets: mpsc::UnboundedSender<VideoPacket>,
+        on: Arc<AtomicBool>,
+        keyframe: Arc<AtomicBool>,
+    ) -> VideoFeed {
         let layers = match source {
             Source::Camera => super::CAMERA_LAYERS.len(),
             Source::Screen => 1,
         };
-        VideoFeed { source, encoders: (0..layers).map(|_| None).collect(), started: Instant::now(), last: None, packets, on, keyframe }
+        VideoFeed { source, profile, encoders: (0..layers).map(|_| None).collect(), started: Instant::now(), last: None, packets, on, keyframe }
     }
 
     /// The bitrate for a picture size, in proportion to a reference (with
     /// a floor, as tiny pictures still cost): a camera about 1.2 Mbit/s at
-    /// 720p, a screen 2.5 at 1080p.
+    /// 720p by default, a screen 2.5 at 1080p, scaled by `self.profile`.
     fn bitrate(&self, width: u32, height: u32) -> u32 {
-        let (kbps, reference) = match self.source {
-            Source::Camera => (1200, 1280 * 720),
-            Source::Screen => (2500, 1920 * 1080),
+        let reference: u64 = match self.source {
+            Source::Camera => 1280 * 720,
+            Source::Screen => 1920 * 1080,
         };
-        ((u64::from(width) * u64::from(height) * kbps / reference) as u32).clamp(100, 4000)
+        let kbps = u64::from(self.profile.target_bitrate_kbps.clamp(150, 8000));
+        let cap = self.profile.max_bitrate_kbps.clamp(150, 8000);
+        ((u64::from(width) * u64::from(height) * kbps / reference) as u32).clamp(100, cap)
     }
 
-    /// Encode and send one picture (at most 30 a second; more are dropped).
+    /// Encode and send one picture (capped to `profile.max_fps`; extras are dropped).
     pub fn push(&mut self, frame: &Frame) {
         if !self.on.load(Ordering::Relaxed) {
             return;
         }
         let now = Instant::now();
-        if self.last.is_some_and(|at| now.duration_since(at) < MIN_INTERVAL) {
+        if self.last.is_some_and(|at| now.duration_since(at) < self.profile.min_interval()) {
             return;
         }
         self.last = Some(now);
@@ -221,6 +254,9 @@ impl Receiver {
         let now = Instant::now();
         let broken = self.broken.clone();
         let screens = self.screens.clone();
+        if self.tracks.get(&mid).is_some_and(|t| t.identity != identity) {
+            self.tracks.remove(&mid);
+        }
         let track = self.tracks.entry(mid).or_insert_with(|| Track {
             identity: identity.to_owned(),
             frames: spawn_decoder(mid, identity.to_owned(), screens, broken),
@@ -237,6 +273,12 @@ impl Receiver {
         }
         let _ = track.frames.send(data);
         false
+    }
+
+    /// Drop any existing decoder on `mid_str` (called when a subscriber SDP
+    /// offer reuses a `mid` for a new participant/track, e.g. after rejoin).
+    pub fn reset_mid(&mut self, mid_str: &str) {
+        self.tracks.retain(|m, _| m.to_string() != mid_str);
     }
 
     /// A decode failed: wait for, and ask for, a keyframe.
