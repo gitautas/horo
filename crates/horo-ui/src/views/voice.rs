@@ -317,7 +317,8 @@ pub fn roster(room: &RoomSummary, store: &Entity<Store>, palette: &Palette, cx: 
 enum Shows {
     /// Someone's shared screen.
     Screen { identity: String },
-    /// Ours, while we share it (not echoed back at us: a hall of mirrors).
+    /// Ours, while we share it: straight from the capture, not round the
+    /// server. Never focused on its own (a hall of mirrors), only on a click.
     Sharing,
     /// Our camera, straight from it rather than round the server.
     OwnCamera,
@@ -418,22 +419,28 @@ const FILM: (f32, f32) = (176., 99.);
 /// One tile, drawn at `size`. Clicking it focuses it; clicking the focused
 /// one goes back to everyone alike.
 fn draw(tile: &Tile, size: Size, focused: bool, store: &Entity<Store>, palette: &Palette, cx: &mut App) -> AnyElement {
-    let (screens, own_identity) = {
+    let (screens, own_screen, own_identity) = {
         let s = store.read(cx);
-        (s.call_live.as_ref().map(|l| l.screens.clone()), s.call.as_ref().and_then(|c| c.identity.clone()))
+        let live = s.call_live.as_ref();
+        (live.map(|l| l.screens.clone()), live.map(|l| l.own_screen.clone()), s.call.as_ref().and_then(|c| c.identity.clone()))
     };
-    // A face can be cropped to fill a small tile; a screen, or anything
-    // shown big, is shown whole.
-    let fit = if matches!(size, Size::Fill) || matches!(tile.shows, Shows::Screen { .. }) { gpui::ObjectFit::Contain } else { gpui::ObjectFit::Cover };
+    // Every picture is shown whole, letterboxed in its tile: a camera's
+    // shape needn't be the tile's, and cropping cut people off.
+    let fit = gpui::ObjectFit::Contain;
     let picture = match &tile.shows {
         Shows::Screen { identity } => screens.as_ref().and_then(|s| camera_picture(s, &screen_key(identity), fit, cx)),
         Shows::Camera { identity } => screens.as_ref().and_then(|s| camera_picture(s, identity, fit, cx)),
         Shows::OwnCamera => own_camera(store, fit, cx),
-        Shows::Sharing | Shows::Face => None,
+        Shows::Sharing => own_screen.as_ref().and_then(|s| camera_picture(s, crate::call::OWN_SCREEN, fit, cx)),
+        Shows::Face => None,
     };
     let person = &tile.person;
-    let screen = matches!(tile.shows, Shows::Screen { .. });
-    let label = if screen { format!("{}'s screen", person.real_name) } else { person.name.clone() };
+    let screen = matches!(tile.shows, Shows::Screen { .. } | Shows::Sharing);
+    let label = match tile.shows {
+        Shows::Sharing => "your screen".to_owned(),
+        Shows::Screen { .. } => format!("{}'s screen", person.real_name),
+        _ => person.name.clone(),
+    };
     let key = tile.key.clone();
     let click = store.clone();
     let remote_menu = person
@@ -450,7 +457,10 @@ fn draw(tile: &Tile, size: Size, focused: bool, store: &Entity<Store>, palette: 
         .cursor_pointer()
         .map(|d| match size {
             Size::Fixed(w, h) => d.w(zpx(w)).h(zpx(h)),
-            Size::Fill => d.size_full(),
+            // Over the whole stage, out of the flow: a percentage height
+            // there didn't always resolve, and the tile grew to its
+            // picture's own height, the stage cutting off the bottom.
+            Size::Fill => d.absolute().inset_0(),
         })
         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(if focused { "back to everyone" } else { "show bigger" }).build(window, cx))
         .on_click(move |_, _, cx| {
@@ -477,7 +487,9 @@ fn draw(tile: &Tile, size: Size, focused: bool, store: &Entity<Store>, palette: 
         return base
             .bg(if screen { Hsla::black() } else { palette.inset })
             .when(!screen, |d| d.border_2().border_color(if person.speaking { palette.online } else { gpui::transparent_black() }))
-            .child(picture)
+            // Laid over the tile rather than in it, so the picture's own size
+            // never sizes the tile: it's fitted to exactly the tile's box.
+            .child(div().absolute().inset_0().child(picture))
             .child(
                 h_flex()
                     .absolute()
@@ -611,7 +623,7 @@ fn stage(call: &CallView, store: &Entity<Store>, palette: &Palette, full: bool, 
         .min_h_0()
         .w_full()
         .gap_2()
-        .child(div().w_full().flex_1().min_h_0().child(big))
+        .child(div().relative().w_full().flex_1().min_h_0().child(big))
         .when(!others.is_empty(), |d| d.child(h_flex().flex_none().flex_wrap().gap_2().justify_center().children(others)))
         .into_any_element()
 }

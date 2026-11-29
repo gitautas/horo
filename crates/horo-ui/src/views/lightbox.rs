@@ -2,10 +2,12 @@
 //! original when it arrives. Clicking the backdrop closes it; clicking the
 //! picture zooms in around the cursor (Signal-style), dragging pans while
 //! zoomed, clicking again (without dragging) zooms back out, and scrolling
-//! smoothly adjusts zoom.
+//! smoothly adjusts zoom. "copy" (or ⌘C) puts the picture on the clipboard.
+
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, CursorStyle, Entity, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    AnyElement, App, AppContext, ClipboardItem, Image, ImageFormat, CursorStyle, Entity, Hsla, InteractiveElement, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ParentElement, ScrollDelta, ScrollEvent, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, prelude::FluentBuilder, px,
 };
 use gpui_component::{h_flex, v_flex};
@@ -63,15 +65,61 @@ fn zoom_pan(pan: (f32, f32), old_zoom: f32, new_zoom: f32, cursor: (f32, f32), c
     clamp_pan(next, (fitted.0 * new_zoom, fitted.1 * new_zoom), viewport)
 }
 
+/// The picture the lightbox is showing: the original once it has arrived,
+/// the thumbnail until then.
+pub fn shown_image(store: &Entity<Store>, cx: &mut App) -> Option<Arc<Image>> {
+    let shown = store.read(cx).lightbox.as_ref()?.current()?.clone();
+    shown
+        .mxc
+        .as_deref()
+        .and_then(|mxc| Media::image(mxc, None, cx))
+        .or_else(|| shown.thumbnail.as_deref().and_then(|mxc| Media::image(mxc, Some((800, 800)), cx)))
+}
+
+/// `bytes` re-encoded as PNG: the one picture type every app pastes
+/// (on macOS most ignore JPEG or WebP on the pasteboard). A GIF gives its
+/// first frame. `None` when it is PNG already or won't decode.
+pub fn clipboard_png(format: ImageFormat, bytes: &[u8]) -> Option<Vec<u8>> {
+    let format = match format {
+        ImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        ImageFormat::Webp => image::ImageFormat::WebP,
+        ImageFormat::Gif => image::ImageFormat::Gif,
+        _ => return None,
+    };
+    let decoded = image::load_from_memory_with_format(bytes, format).ok()?;
+    let mut png = Vec::new();
+    decoded.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).ok()?;
+    Some(png)
+}
+
+/// Puts the lightbox's picture on the clipboard, re-encoding off the main
+/// thread (a big photo takes a moment), and says so.
+pub fn copy_image(store: &Entity<Store>, cx: &mut App) {
+    let Some(image) = shown_image(store, cx) else { return };
+    let store = store.clone();
+    let png = cx.background_spawn({
+        let image = image.clone();
+        async move { clipboard_png(image.format, image.bytes()) }
+    });
+    cx.spawn(async move |cx| {
+        let copied = match png.await {
+            Some(png) => Image::from_bytes(ImageFormat::Png, png),
+            None => (*image).clone(),
+        };
+        cx.update(|cx| {
+            cx.write_to_clipboard(ClipboardItem { entries: vec![gpui::ClipboardEntry::Image(copied)] });
+            store.update(cx, |s, cx| s.show_banner(crate::store::Tone::Info, "picture copied", cx));
+        });
+    })
+    .detach();
+}
+
 pub fn lightbox(store: &Entity<Store>, palette: &Palette, window: &Window, cx: &mut App) -> Option<AnyElement> {
     let gallery = store.read(cx).lightbox.clone()?;
     let shown = gallery.current()?.clone();
     let has_gallery = gallery.items.len() > 1;
-    let image = shown
-        .mxc
-        .as_deref()
-        .and_then(|mxc| Media::image(mxc, None, cx))
-        .or_else(|| shown.thumbnail.as_deref().and_then(|mxc| Media::image(mxc, Some((800, 800)), cx)));
+    let image = shown_image(store, cx);
+    let can_copy = image.is_some();
     let viewport = window.viewport_size();
     let vp = (f32::from(viewport.width), f32::from(viewport.height));
     let margin_x = if has_gallery { GALLERY_MARGIN_X } else { MARGIN };
@@ -211,6 +259,30 @@ pub fn lightbox(store: &Entity<Store>, palette: &Palette, window: &Window, cx: &
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
                 content::save_media(mxc.clone(), name.clone(), Some(store.clone()), cx);
+            })
+    });
+    let copy_button = can_copy.then(|| {
+        let store = store.clone();
+        div()
+            .id("lightbox-copy")
+            .h(px(34.))
+            .px(px(14.))
+            .rounded_full()
+            .bg(palette.raised)
+            .border_1()
+            .border_color(palette.border)
+            .hover(|d| d.bg(palette.card))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_xs()
+            .text_color(palette.text_secondary)
+            .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("copy this picture (⌘C)").build(window, cx))
+            .child("copy")
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                copy_image(&store, cx);
             })
     });
     let close_button = div()
@@ -428,6 +500,7 @@ pub fn lightbox(store: &Entity<Store>, palette: &Palette, window: &Window, cx: &
                     .right(px(18.))
                     .gap(px(8.))
                     .children(zoom_badge)
+                    .children(copy_button)
                     .children(save_button)
                     .child(close_button),
             )
@@ -469,6 +542,20 @@ mod tests {
         assert!(lb.step(1));
         assert_eq!(lb.index, 2);
         assert!(!lb.can_next() && !lb.step(1));
+    }
+
+    #[test]
+    fn clipboard_gets_png() {
+        let mut png = Vec::new();
+        image::RgbImage::new(3, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        // PNG goes as it is.
+        assert!(clipboard_png(ImageFormat::Png, &png).is_none());
+        let mut jpeg = Vec::new();
+        image::RgbImage::new(3, 2).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        let out = clipboard_png(ImageFormat::Jpeg, &jpeg).unwrap();
+        let back = image::load_from_memory_with_format(&out, image::ImageFormat::Png).unwrap();
+        assert_eq!((back.width(), back.height()), (3, 2));
+        assert!(clipboard_png(ImageFormat::Jpeg, b"not a picture").is_none());
     }
 
     #[test]

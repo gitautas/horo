@@ -27,6 +27,9 @@ const MEMBERSHIP_REFRESH: Duration = Duration::from_secs(60 * 60);
 #[cfg(not(target_os = "macos"))]
 pub const OWN_CAMERA: &str = "own-camera";
 
+/// What our own shared screen's picture is kept under, in [`Live::own_screen`].
+pub const OWN_SCREEN: &str = "own-screen";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallStatus {
     Connecting,
@@ -315,6 +318,8 @@ pub struct Live {
     refresher: Option<tokio::task::AbortHandle>,
     /// Everyone's camera, newest picture each.
     pub screens: horo_rtc::call::Screens,
+    /// The newest picture of the screen we share, for our own tile.
+    pub own_screen: horo_rtc::call::Screens,
     /// Where our camera's and screen's pictures go.
     feed: Arc<Mutex<horo_rtc::call::VideoFeed>>,
     screen_feed: Arc<Mutex<horo_rtc::call::VideoFeed>>,
@@ -517,6 +522,7 @@ impl Store {
                             audio,
                             refresher: Some(refresher),
                             screens,
+                            own_screen: Default::default(),
                             feed: Arc::new(Mutex::new(feed)),
                             screen_feed: Arc::new(Mutex::new(screen_feed)),
                             screen_audio_feed: Arc::new(Mutex::new(screen_audio_feed)),
@@ -542,6 +548,7 @@ impl Store {
                                 audio,
                                 refresher: None,
                                 screens,
+                                own_screen: Default::default(),
                                 feed: Arc::new(Mutex::new(feed)),
                                 screen_feed: Arc::new(Mutex::new(screen_feed)),
                                 screen_audio_feed: Arc::new(Mutex::new(screen_audio_feed)),
@@ -1378,12 +1385,14 @@ impl Store {
         live.call.set_screen_audio(on && share_audio);
         if !on {
             live.screen = None;
+            live.own_screen.remove(OWN_SCREEN);
             crate::screen::done_picking();
             cx.notify();
             return;
         }
         let feed = live.screen_feed.clone();
         let audio_feed = live.screen_audio_feed.clone();
+        let own_screen = live.own_screen.clone();
         let quality = effective_screen_quality(self.prefs.screen_quality, &live.rtc_config);
         // The system's picker first: a window, an app or a display.
         let picked = crate::screen::pick();
@@ -1407,10 +1416,11 @@ impl Store {
             };
             let task = cx.background_spawn(async move {
                 let on_frame: crate::screen::OnFrame = Box::new(move |buffer| {
-                    if let Some(frame) = crate::camera::to_i420(buffer)
-                        && let Ok(mut feed) = feed.lock()
-                    {
-                        feed.push(&frame);
+                    if let Some(frame) = crate::camera::to_i420(buffer) {
+                        if let Ok(mut feed) = feed.lock() {
+                            feed.push(&frame);
+                        }
+                        own_screen.set(OWN_SCREEN, frame);
                     }
                 });
                 let on_audio: Option<crate::screen::OnAudio> = share_audio.then(|| {
@@ -1522,16 +1532,19 @@ impl Store {
         live.call.set_screen(on);
         if !on {
             live.screen = None;
+            live.own_screen.remove(OWN_SCREEN);
             cx.notify();
             return;
         }
         let feed = live.screen_feed.clone();
+        let own_screen = live.own_screen.clone();
         let quality = effective_screen_quality(self.prefs.screen_quality, &live.rtc_config);
         let task = cx.background_spawn(async move {
             let on_frame: crate::screen::OnFrame = Box::new(move |frame| {
                 if let Ok(mut feed) = feed.lock() {
                     feed.push(&frame);
                 }
+                own_screen.set(OWN_SCREEN, frame);
             });
             crate::screen::ScreenShare::start(quality, on_frame).await
         });

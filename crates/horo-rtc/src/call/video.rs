@@ -195,7 +195,7 @@ impl Screens {
         self.0.lock().ok()?.get(identity).cloned()
     }
 
-    fn set(&self, identity: &str, frame: Frame) {
+    pub fn set(&self, identity: &str, frame: Frame) {
         static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         if let Ok(mut map) = self.0.lock() {
             let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -203,7 +203,7 @@ impl Screens {
         }
     }
 
-    pub(super) fn remove(&self, identity: &str) {
+    pub fn remove(&self, identity: &str) {
         if let Ok(mut map) = self.0.lock() {
             map.remove(identity);
         }

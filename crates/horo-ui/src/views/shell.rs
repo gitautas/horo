@@ -2449,6 +2449,11 @@ impl Render for Shell {
                             cx.stop_propagation();
                             return;
                         }
+                        "c" if gpui::Modifiers::secondary(&event.keystroke.modifiers, cx) => {
+                            lightbox::copy_image(&this.store, cx);
+                            cx.stop_propagation();
+                            return;
+                        }
                         _ => {}
                     }
                 }
