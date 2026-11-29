@@ -9,11 +9,17 @@ horo ships as the gpui desktop app (`apps/desktop`), packaged by
    commit.
 2. Tag it `v<version>` and push the tag.
 
-`.github/workflows/release.yml` then runs the CI test suite, builds every
-platform, attaches the bundles to a draft release, writes `latest.json` from
-what actually got attached, and publishes. A manual run (`workflow_dispatch`)
-runs the same tests and build matrix but only uploads the bundles as run
-artifacts.
+The tag push runs CI (`.github/workflows/ci.yml`). When that run finishes,
+`.github/workflows/release.yml` starts (`workflow_run`) and goes on only if
+CI passed for a `v*` tag pushed to this repository, still on the commit CI
+tested. Then it builds every platform, attaches the bundles to a draft
+release, writes `latest.json` from what actually got attached, and publishes.
+A failed CI run means no release: fix it, then move the tag (or bump and tag
+again). A manual run (`workflow_dispatch`) runs the build matrix only and
+uploads the bundles as run artifacts.
+
+A `workflow_run` always uses `release.yml` as it is on the default branch,
+so a change to it takes effect for the next tag only once it is on `main`.
 
 | Platform | What users download | What the updater installs |
 |---|---|---|

@@ -6,34 +6,65 @@ name: Release
 # updaters' platform names, so those installs update straight into this one.
 
 on:
-  push:
-    tags: ['v*']
+  # Pushing a `v*` tag runs CI (ci.yml); when that run finishes, this one
+  # starts. It releases only if CI passed on a tag push from this repository
+  # (see `check`), so the tests run once, not again here. A workflow_run
+  # always runs this file as it is on the default branch, with `github.ref`
+  # pointing at that branch: the tag and commit come from the event instead.
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
   # Manual runs build the full matrix and attach bundles as run artifacts.
   # No release is created or touched.
   workflow_dispatch:
 
+env:
+  # The release tag (`head_branch` is the tag name for a tag push) and the
+  # commit CI tested. Empty / the dispatched ref on manual runs.
+  TAG: ${{ github.event.workflow_run.head_branch }}
+  SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event.workflow_run.head_branch || github.ref }}
   cancel-in-progress: false   # never kill a release run mid-upload
 
 jobs:
   check:
-    # Tag pushes only; workflow_dispatch runs are build-only.
-    if: github.event_name == 'push'
+    # Only a CI run that passed, for a `v*` tag pushed to this repository.
+    # Anything else (a failed or cancelled run, a push to main, a pull
+    # request) skips the whole release. workflow_dispatch runs are build-only.
+    if: >-
+      github.event_name == 'workflow_run'
+      && github.event.workflow_run.conclusion == 'success'
+      && github.event.workflow_run.event == 'push'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && startsWith(github.event.workflow_run.head_branch, 'v')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
+
+      # `head_branch` is only a name: make sure it is a tag, and still on the
+      # commit CI tested (not moved, or a branch that happens to start with v).
+      - name: Check the tag is on the tested commit
+        run: |
+          tagged="$(git ls-remote origin "refs/tags/${TAG}^{}" "refs/tags/${TAG}" | sort -k2 | tail -n1 | cut -f1)"
+          if [ "${tagged}" != "${SHA}" ]; then
+            echo "::error::Tag ${TAG} (${tagged:-missing}) is not on the commit CI tested (${SHA})."
+            exit 1
+          fi
 
       # The root Cargo.toml's [workspace.package] is the single source of truth
       # for the app version; cargo-packager reads it from there.
       - name: Check tag matches app version
         run: |
           VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n1)"
-          if [ "${GITHUB_REF_NAME}" != "v${VERSION}" ]; then
-            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${VERSION} (expected v${VERSION}). Bump the version in Cargo.toml, or fix the tag."
+          if [ "${TAG}" != "v${VERSION}" ]; then
+            echo "::error::Tag ${TAG} does not match Cargo.toml version ${VERSION} (expected v${VERSION}). Bump the version in Cargo.toml, or fix the tag."
             exit 1
           fi
 
@@ -48,19 +79,10 @@ jobs:
             exit 1
           fi
 
-  # Run every job in ci.yml (Linux workspace clippy + tests, macOS/Windows voice
-  # clippy + tests). If any job fails, abort before creating a release or building.
-  test:
-    needs: check
-    if: ${{ !cancelled() && (needs.check.result == 'success' || github.event_name == 'workflow_dispatch') }}
-    uses: ./.github/workflows/ci.yml
-    permissions:
-      contents: read
-
   create-release:
-    needs: [check, test]
-    # Tag pushes only, and only after all CI jobs pass.
-    if: ${{ !cancelled() && github.event_name == 'push' && needs.check.result == 'success' && needs.test.result == 'success' }}
+    needs: check
+    # Tag releases only, once `check` has seen CI pass for the tag.
+    if: ${{ !cancelled() && github.event_name == 'workflow_run' && needs.check.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -69,6 +91,8 @@ jobs:
       release_id: ${{ steps.create.outputs.release_id }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.SHA }}
 
       # Idempotent: re-running a failed release run reuses the draft it already
       # made instead of failing on the duplicate tag. Draft releases are
@@ -79,14 +103,14 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           release_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate \
-            --jq ".[] | select(.tag_name == \"${GITHUB_REF_NAME}\") | .id" | head -n1)"
+            --jq ".[] | select(.tag_name == \"${TAG}\") | .id" | head -n1)"
 
           if [ -n "${release_id}" ]; then
-            echo "Reusing existing release ${release_id} for ${GITHUB_REF_NAME}"
+            echo "Reusing existing release ${release_id} for ${TAG}"
           else
             release_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases" \
-              -f tag_name="${GITHUB_REF_NAME}" \
-              -f name="horo ${GITHUB_REF_NAME}" \
+              -f tag_name="${TAG}" \
+              -f name="horo ${TAG}" \
               -F draft=true \
               -F body=@.github/release-notes.md \
               --jq '.id')"
@@ -95,10 +119,11 @@ jobs:
           echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: [create-release, test]
-    # Run when all CI jobs passed AND either create-release succeeded (tag push)
-    # or it was skipped because this is a manual build-only run. Never after a failure.
-    if: ${{ !cancelled() && needs.test.result == 'success' && (needs.create-release.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    needs: create-release
+    # Run when create-release succeeded (a tag whose CI passed) or on a manual
+    # build-only run. Never after a failure, and never for a CI run that
+    # didn't pass (create-release is skipped then).
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || github.event_name == 'workflow_dispatch') }}
     permissions:
       contents: write
     strategy:
@@ -142,6 +167,7 @@ jobs:
       - uses: actions/checkout@v7
         # horo-rtc builds libvpx from third_party/libvpx.
         with:
+          ref: ${{ env.SHA }}
           submodules: true
 
       # What gpui (a display server's keyboard maps, Vulkan, fonts), calls
@@ -182,9 +208,9 @@ jobs:
       - uses: swatinem/rust-cache@v2
         with:
           key: ${{ matrix.name }}   # per-row caches; rows must never share entries
-          # Tag-ref caches can't be restored by future tags, but main-branch
-          # caches can be restored by every ref. Save only on branch runs.
-          save-if: ${{ github.ref_type == 'branch' }}
+          # A workflow_run runs on the default branch's ref, so what a release
+          # saves is restorable by the next release (a tag-ref cache wasn't).
+          save-if: true
 
       - uses: taiki-e/install-action@v2
         with:
@@ -242,10 +268,10 @@ jobs:
           [ -n "$(ls dist-release)" ] || { echo "::error::this row packaged nothing"; exit 1; }
 
       - name: Attach to the release
-        if: github.event_name == 'push'
+        if: github.event_name == 'workflow_run'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "${GITHUB_REF_NAME}" dist-release/* --clobber
+        run: gh release upload "${TAG}" dist-release/* --clobber
 
       - name: Upload bundles as run artifacts
         uses: actions/upload-artifact@v6
@@ -256,10 +282,9 @@ jobs:
           path: dist-release/*
 
   publish:
-    needs: [create-release, test, build]
-    if: ${{ !cancelled() && github.event_name == 'push'
+    needs: [create-release, build]
+    if: ${{ !cancelled() && github.event_name == 'workflow_run'
             && needs.create-release.result == 'success'
-            && needs.test.result == 'success'
             && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -311,8 +336,8 @@ jobs:
         run: |
           set -euo pipefail
 
-          version="${GITHUB_REF_NAME#v}"
-          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}"
+          version="${TAG#v}"
+          base="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}"
 
           # id and name together: a .sig has to be fetched through the API by
           # id, because a draft release's assets aren't downloadable yet.
@@ -391,7 +416,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release upload "${GITHUB_REF_NAME}" latest.json \
+          gh release upload "${TAG}" latest.json \
             --repo "${GITHUB_REPOSITORY}" --clobber
 
       - name: Publish release
@@ -423,7 +448,7 @@ jobs:
             echo "MATRIX_* secrets not configured; skipping Matrix announcement."
             exit 0
           fi
-          version="${GITHUB_REF_NAME#v}"
+          version="${TAG#v}"
           room_enc=$(jq -rn --arg r "$room" '$r | @uri')
           # Accept a pending invite (or join a public room) if not already a member.
           join_resp=$(curl -sS -X POST \
