@@ -22,7 +22,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -45,7 +45,7 @@ use tokio::sync::mpsc;
 pub mod devices;
 pub mod video;
 
-pub use video::{Picture, Screens, Source, VideoFeed, VideoProfile, screen_key};
+pub use video::{DecoderStats, EncoderLayerStats, Picture, Screens, Source, VideoFeed, VideoFeedStats, VideoProfile, screen_key};
 
 /// The client track id of our microphone, echoed back by the server.
 const MIC_CID: &str = "microphone";
@@ -376,8 +376,8 @@ impl Call {
             max_bitrate_kbps: options.media.screen_bitrate_kbps.saturating_mul(2).max(2500),
             max_fps: options.media.screen_max_fps,
         };
-        let camera = VideoFeed::new(Source::Camera, cam_profile, video_tx.clone(), outgoing[0].on.clone(), outgoing[0].keyframe.clone());
-        let screen = VideoFeed::new(Source::Screen, screen_profile, video_tx, outgoing[1].on.clone(), outgoing[1].keyframe.clone());
+        let camera = VideoFeed::new(Source::Camera, cam_profile, video_tx.clone(), outgoing[0].on.clone(), outgoing[0].keyframe.clone(), outgoing[0].codec.clone());
+        let screen = VideoFeed::new(Source::Screen, screen_profile, video_tx, outgoing[1].on.clone(), outgoing[1].keyframe.clone(), outgoing[1].codec.clone());
 
         let mut engine = Engine {
             url: livekit_url.to_owned(),
@@ -598,13 +598,21 @@ struct Outgoing {
     source: Source,
     on: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
+    codec: Arc<AtomicU8>,
     mid: Option<Mid>,
     sid: Option<String>,
 }
 
 impl Outgoing {
     fn new(source: Source) -> Outgoing {
-        Outgoing { source, on: Arc::new(AtomicBool::new(false)), keyframe: Arc::new(AtomicBool::new(true)), mid: None, sid: None }
+        Outgoing {
+            source,
+            on: Arc::new(AtomicBool::new(false)),
+            keyframe: Arc::new(AtomicBool::new(true)),
+            codec: Arc::new(AtomicU8::new(video::encode_codec_tag(crate::video::preferred_outgoing_codec()))),
+            mid: None,
+            sid: None,
+        }
     }
 
     fn cid(&self) -> &'static str {
@@ -843,11 +851,11 @@ impl Engine {
                     Some(event) => self.on_subscriber(event),
                     None => Err(Trouble::Rejoin("subscriber gone".into())),
                 },
-                Some((source, rid, rtp, packet)) = video_packets.recv() => {
+                Some((source, codec, rid, rtp, packet)) = video_packets.recv() => {
                     if self.publishing
                         && let Some(mid) = self.outgoing.iter().find(|o| o.source == source).and_then(|o| o.mid)
                     {
-                        let _ = self.link.publisher.write_video(mid, rid, rtp, packet);
+                        let _ = self.link.publisher.write_video(mid, codec, rid, rtp, packet);
                     }
                     Ok(())
                 }
@@ -1232,6 +1240,15 @@ impl Engine {
                     out.keyframe.store(true, Ordering::Relaxed);
                 }
             }
+            PeerEvent::VideoCodec { mid, codec } => {
+                if let Some(out) = self.outgoing.iter().find(|o| o.mid == Some(mid)) {
+                    let tag = video::encode_codec_tag(codec);
+                    if out.codec.swap(tag, Ordering::Relaxed) != tag {
+                        tracing::info!("{}: {:?} negotiated {codec}", self.identity, out.source);
+                        out.keyframe.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
             PeerEvent::Connected => {
                 self.publishing = true;
                 for out in &self.outgoing {
@@ -1501,14 +1518,14 @@ impl Engine {
                 remote.last_packet = now;
                 remote.buffer.push(rtp_time, data.to_vec(), now);
             }
-            PeerEvent::Video { mid, data, keyframe, contiguous, .. } => {
+            PeerEvent::Video { mid, codec, data, keyframe, contiguous, .. } => {
                 // A person's screen is kept apart from their camera.
                 let key = self.owners.get(&mid.to_string()).and_then(|(sid, track)| {
                     let p = self.participants.get(sid)?;
                     Some(if p.screen_sid.as_deref() == Some(track.as_str()) { screen_key(&p.identity) } else { p.identity.clone() })
                 });
                 if let Some(key) = key
-                    && self.video.frame(mid, &key, data, keyframe, contiguous)
+                    && self.video.frame(mid, codec, &key, data, keyframe, contiguous)
                 {
                     let _ = self.link.subscriber.request_keyframe(mid);
                 }

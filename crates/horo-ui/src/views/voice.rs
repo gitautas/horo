@@ -225,7 +225,18 @@ pub fn roster(room: &RoomSummary, store: &Entity<Store>, palette: &Palette, cx: 
     let live = state.call.as_ref().filter(|c| c.room_id == room.id && c.status == CallStatus::Connected);
     let people: Vec<Person> = match live {
         Some(call) => people(call, &state.profiles),
-        None => room.call_participants.iter().map(|user| person(user, &state.profiles, false, false)).collect(),
+        None => room
+            .call_participants
+            .iter()
+            .map(|user| {
+                let mut p = person(user, &state.profiles, false, false);
+                if let Some(media) = room.call_media.get(user) {
+                    p.camera = media.camera;
+                    p.screen = media.screen;
+                }
+                p
+            })
+            .collect(),
     };
     let own_identity = live.and_then(|c| c.identity.clone());
     let volumes = live.map(|c| c.participant_volumes.clone()).unwrap_or_default();
@@ -305,6 +316,8 @@ pub fn roster(room: &RoomSummary, store: &Entity<Store>, palette: &Palette, cx: 
             })
             .child(speaking_ring(face, zpx(20.), person.speaking && !local_muted, palette))
             .child(div().flex_1().min_w_0().truncate().text_xs().text_color(if person.speaking && !local_muted { palette.text } else { palette.text_secondary }).child(person.name))
+            .when(person.camera, |row| row.child(icon("icons/video.svg").size(zpx(12.)).text_color(palette.accent)))
+            .when(person.screen, |row| row.child(icon("icons/screen-share.svg").size(zpx(12.)).text_color(palette.accent)))
             .when(person.muted, |row| row.child(icon("icons/mic-off.svg").size(zpx(12.)).text_color(palette.text_tertiary)))
             .children(badge);
         rows.push(row);
@@ -416,22 +429,55 @@ fn fit(count: usize, width: f32, height: f32) -> (f32, f32) {
 /// The size of the tiles beside a focused one.
 const FILM: (f32, f32) = (176., 99.);
 
+/// Masks the four square corners of a child element (macOS's `gpui::surface`
+/// ignores `corner_radii`, and `overflow_hidden` clips to a rectangle) by
+/// painting a solid `mask_bg` border frame outside the tile whose inner
+/// rounded cutout matches `radius` with GPUI's own quad SDF antialiasing.
+#[cfg(target_os = "macos")]
+fn rounded_corner_mask(radius: gpui::Pixels, mask_bg: Hsla) -> AnyElement {
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let r = radius.min(bounds.size.width * 0.5).min(bounds.size.height * 0.5);
+            if r <= gpui::px(0.) {
+                return;
+            }
+            let expanded = gpui::Bounds {
+                origin: gpui::point(bounds.origin.x - r, bounds.origin.y - r),
+                size: gpui::size(bounds.size.width + r * 2., bounds.size.height + r * 2.),
+            };
+            window.paint_quad(gpui::quad(
+                expanded,
+                gpui::Corners::all(r * 2.),
+                Hsla { a: 0., ..mask_bg },
+                gpui::Edges::all(r),
+                mask_bg,
+                gpui::BorderStyle::Solid,
+            ));
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
 /// One tile, drawn at `size`. Clicking it focuses it; clicking the focused
 /// one goes back to everyone alike.
-fn draw(tile: &Tile, size: Size, focused: bool, store: &Entity<Store>, palette: &Palette, cx: &mut App) -> AnyElement {
+fn draw(tile: &Tile, size: Size, focused: bool, mask_bg: Hsla, store: &Entity<Store>, palette: &Palette, cx: &mut App) -> AnyElement {
     let (screens, own_screen, own_identity) = {
         let s = store.read(cx);
         let live = s.call_live.as_ref();
         (live.map(|l| l.screens.clone()), live.map(|l| l.own_screen.clone()), s.call.as_ref().and_then(|c| c.identity.clone()))
     };
+    let radius = zpx(16.);
     // Every picture is shown whole, letterboxed in its tile: a camera's
     // shape needn't be the tile's, and cropping cut people off.
     let fit = gpui::ObjectFit::Contain;
     let picture = match &tile.shows {
-        Shows::Screen { identity } => screens.as_ref().and_then(|s| camera_picture(s, &screen_key(identity), fit, cx)),
-        Shows::Camera { identity } => screens.as_ref().and_then(|s| camera_picture(s, identity, fit, cx)),
-        Shows::OwnCamera => own_camera(store, fit, cx),
-        Shows::Sharing => own_screen.as_ref().and_then(|s| camera_picture(s, crate::call::OWN_SCREEN, fit, cx)),
+        Shows::Screen { identity } => screens.as_ref().and_then(|s| camera_picture(s, &screen_key(identity), fit, radius, cx)),
+        Shows::Camera { identity } => screens.as_ref().and_then(|s| camera_picture(s, identity, fit, radius, cx)),
+        Shows::OwnCamera => own_camera(store, fit, radius, cx),
+        Shows::Sharing => own_screen.as_ref().and_then(|s| camera_picture(s, crate::call::OWN_SCREEN, fit, radius, cx)),
         Shows::Face => None,
     };
     let person = &tile.person;
@@ -453,7 +499,7 @@ fn draw(tile: &Tile, size: Size, focused: bool, store: &Entity<Store>, palette: 
         .relative()
         .flex_none()
         .overflow_hidden()
-        .rounded(zpx(16.))
+        .rounded(radius)
         .cursor_pointer()
         .map(|d| match size {
             Size::Fixed(w, h) => d.w(zpx(w)).h(zpx(h)),
@@ -484,18 +530,29 @@ fn draw(tile: &Tile, size: Size, focused: bool, store: &Entity<Store>, palette: 
     let small = matches!(size, Size::Fixed(_, h) if h < 120.);
 
     if let Some(picture) = picture {
-        return base
+        let tile = base
             .bg(if screen { Hsla::black() } else { palette.inset })
-            .when(!screen, |d| d.border_2().border_color(if person.speaking { palette.online } else { gpui::transparent_black() }))
-            // Laid over the tile rather than in it, so the picture's own size
-            // never sizes the tile: it's fitted to exactly the tile's box.
-            .child(div().absolute().inset_0().child(picture))
+            // Laid over the full tile box (never inset by a border, which
+            // would skew the 16:9 box and leave letterbox gaps inside the
+            // speaking indicator).
+            .child(div().absolute().inset_0().child(picture));
+        #[cfg(target_os = "macos")]
+        let tile = tile.child(rounded_corner_mask(radius, mask_bg));
+        #[cfg(not(target_os = "macos"))]
+        let _ = mask_bg;
+        return tile
+            // Speaking indicator painted over the outer edge of the tile so
+            // it lines up flush with the video frame and shares its exact
+            // rounded corner radius.
+            .when(!screen && person.speaking, |d| {
+                d.child(div().absolute().inset_0().rounded(radius).border_2().border_color(palette.online))
+            })
             .child(
                 h_flex()
                     .absolute()
-                    .left(zpx(6.))
-                    .bottom(zpx(6.))
-                    .right(zpx(6.))
+                    .left(zpx(8.))
+                    .bottom(zpx(8.))
+                    .right(zpx(8.))
                     .child(
                         h_flex()
                             .gap_1()
@@ -575,6 +632,7 @@ fn stage(call: &CallView, store: &Entity<Store>, palette: &Palette, full: bool, 
         FocusMode::Pinned(key) => tiles.iter().position(|t| &t.key == key).or_else(first_screen),
         FocusMode::Grid => None,
     };
+    let mask_bg = if full { palette.app } else { palette.card };
     let Some(focused) = focused else {
         let (fitted, columns) = if full {
             fit_grid(tiles.len(), area.0, area.1, None)
@@ -593,7 +651,7 @@ fn stage(call: &CallView, store: &Entity<Store>, palette: &Palette, full: bool, 
             .map(|row| {
                 let drawn: Vec<AnyElement> = row
                     .iter()
-                    .map(|t| draw(t, Size::Fixed(fitted.0, fitted.1), false, store, palette, cx))
+                    .map(|t| draw(t, Size::Fixed(fitted.0, fitted.1), false, mask_bg, store, palette, cx))
                     .collect();
                 h_flex().gap_2().justify_center().items_center().children(drawn).into_any_element()
             })
@@ -608,14 +666,14 @@ fn stage(call: &CallView, store: &Entity<Store>, palette: &Palette, full: bool, 
             .children(rows)
             .into_any_element();
     };
-    let big = draw(&tiles[focused], Size::Fill, true, store, palette, cx);
+    let big = draw(&tiles[focused], Size::Fill, true, mask_bg, store, palette, cx);
     let others: Vec<AnyElement> = tiles
         .iter()
         .enumerate()
         .filter(|(i, _)| *i != focused)
         .map(|(_, t)| {
             let sz = if full { FILM } else { (98., 56.) };
-            draw(t, Size::Fixed(sz.0, sz.1), false, store, palette, cx)
+            draw(t, Size::Fixed(sz.0, sz.1), false, mask_bg, store, palette, cx)
         })
         .collect();
     v_flex()
@@ -1672,7 +1730,7 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
 /// tile: on macOS a surface over the newest picture (converted once per
 /// picture, not once per redraw).
 #[cfg(target_os = "macos")]
-fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::ObjectFit, _cx: &mut App) -> Option<AnyElement> {
+fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::ObjectFit, _radius: gpui::Pixels, _cx: &mut App) -> Option<AnyElement> {
     use std::{cell::RefCell, collections::HashMap};
     type Converted = (u64, objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>);
     thread_local! {
@@ -1699,7 +1757,7 @@ fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::
 
 /// What our camera sees now.
 #[cfg(target_os = "macos")]
-fn own_camera(store: &Entity<Store>, fit: gpui::ObjectFit, cx: &mut App) -> Option<AnyElement> {
+fn own_camera(store: &Entity<Store>, fit: gpui::ObjectFit, _radius: gpui::Pixels, cx: &mut App) -> Option<AnyElement> {
     let buffer = store.update(cx, |s, _| s.call_live.as_mut()?.camera.as_mut()?.mirrored_frame())?;
     Some(gpui::surface(buffer).size_full().object_fit(fit).into_any_element())
 }
@@ -1707,23 +1765,23 @@ fn own_camera(store: &Entity<Store>, fit: gpui::ObjectFit, cx: &mut App) -> Opti
 /// Someone's camera (or screen, under its key) on Linux & Windows: a gpui
 /// image of the newest picture, made once per picture.
 #[cfg(not(target_os = "macos"))]
-fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::ObjectFit, cx: &mut App) -> Option<AnyElement> {
+fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::ObjectFit, radius: gpui::Pixels, cx: &mut App) -> Option<AnyElement> {
     use gpui::StyledImage as _;
     let Some(picture) = screens.get(identity) else {
         crate::picture::forget(identity, cx);
         return None;
     };
     let image = crate::picture::image(identity, picture.seq, &picture.frame, false, cx)?;
-    Some(gpui::img(image).size_full().object_fit(fit).into_any_element())
+    Some(gpui::img(image).size_full().object_fit(fit).rounded(radius).into_any_element())
 }
 
 /// What our camera sees now, on Linux & Windows.
 #[cfg(not(target_os = "macos"))]
-fn own_camera(store: &Entity<Store>, fit: gpui::ObjectFit, cx: &mut App) -> Option<AnyElement> {
+fn own_camera(store: &Entity<Store>, fit: gpui::ObjectFit, radius: gpui::Pixels, cx: &mut App) -> Option<AnyElement> {
     use gpui::StyledImage as _;
     let (seq, frame) = store.read(cx).call_live.as_ref()?.camera.as_ref()?.latest()?;
     let image = crate::picture::image(crate::call::OWN_CAMERA, seq, &frame, true, cx)?;
-    Some(gpui::img(image).size_full().object_fit(fit).into_any_element())
+    Some(gpui::img(image).size_full().object_fit(fit).rounded(radius).into_any_element())
 }
 
 /// Whether the call has anything to look at: a camera or a shared screen,

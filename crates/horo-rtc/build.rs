@@ -29,6 +29,13 @@ fn main() {
     if env::var_os("CARGO_FEATURE_MEDIA").is_none() {
         return;
     }
+    let target = env::var("TARGET").unwrap();
+    if target.contains("apple-darwin") || target.contains("apple-ios") {
+        println!("cargo:rustc-link-lib=framework=VideoToolbox");
+        println!("cargo:rustc-link-lib=framework=CoreMedia");
+        println!("cargo:rustc-link-lib=framework=CoreVideo");
+        println!("cargo:rustc-link-lib=framework=CoreFoundation");
+    }
     if env::var_os("HORO_SYSTEM_VPX").is_some_and(|v| v != "0") {
         if let Err(e) = pkg_config::Config::new().atleast_version("1.13").probe("vpx") {
             panic!("HORO_SYSTEM_VPX is set but libvpx wasn't found ({e})");
@@ -43,7 +50,6 @@ fn main() {
     // Rebuild when the submodule moves to another version.
     println!("cargo:rerun-if-changed={}", source.join("CHANGELOG").display());
 
-    let target = env::var("TARGET").unwrap();
     let out = PathBuf::from(env::var("OUT_DIR").unwrap()).join("libvpx");
     if target.ends_with("-windows-msvc") {
         let lib_dir = out.join(if target.starts_with("aarch64") { "ARM64" } else { "x64" }).join("Release");

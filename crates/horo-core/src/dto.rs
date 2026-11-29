@@ -183,8 +183,21 @@ pub struct RoomSummary {
     /// Who is in that session, one entry per person however many devices
     /// they joined from — the roster under a voice room in the sidebar.
     pub call_participants: Vec<String>,
+    /// Per-user camera/screen streaming flags advertised in
+    /// `org.matrix.msc3401.call.member` state events (`im.horo.camera` /
+    /// `im.horo.screen`), so users outside the call see stream icons.
+    #[serde(default)]
+    pub call_media: std::collections::HashMap<String, CallMediaState>,
     /// An MSC3417 video room — a call you join, not a text room.
     pub is_video_room: bool,
+}
+
+/// Camera and screen-share state advertised for a participant in a room call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CallMediaState {
+    pub camera: bool,
+    pub screen: bool,
 }
 
 /// Where the account stands with a room.

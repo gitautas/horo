@@ -109,6 +109,8 @@ gpui::actions!(
         Minimize,
         ZoomWindow,
         ToggleFullScreen,
+        /// Open/close the hidden RTC media debug overlay (⌘⇧⌥D / Ctrl+Shift+Alt+D).
+        ToggleRtcDebug,
     ]
 );
 
@@ -184,12 +186,17 @@ fn shortcuts() -> Vec<gpui::KeyBinding> {
     let zoom = ["cmd-=", "cmd-+", "cmd--", "cmd-0"];
     #[cfg(not(target_os = "macos"))]
     let zoom = ["ctrl-=", "ctrl-+", "ctrl--", "ctrl-0"];
+    #[cfg(target_os = "macos")]
+    let rtc_debug = "alt-cmd-shift-d";
+    #[cfg(not(target_os = "macos"))]
+    let rtc_debug = "ctrl-alt-shift-d";
     #[allow(unused_mut)]
     let mut keys = vec![
         KeyBinding::new(zoom[0], ZoomIn, None),
         KeyBinding::new(zoom[1], ZoomIn, None),
         KeyBinding::new(zoom[2], ZoomOut, None),
         KeyBinding::new(zoom[3], ZoomReset, None),
+        KeyBinding::new(rtc_debug, ToggleRtcDebug, None),
         KeyBinding::new("alt-up", PrevRoom, None),
         KeyBinding::new("alt-down", NextRoom, None),
         KeyBinding::new("alt-shift-up", PrevUnreadRoom, None),
@@ -248,6 +255,8 @@ fn menus() -> Vec<gpui::Menu> {
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),
                 MenuItem::action("Actual Size", ZoomReset),
+                MenuItem::separator(),
+                MenuItem::action("RTC Debug…", ToggleRtcDebug),
                 // macOS adds Enter Full Screen to a menu named View itself.
             ],
         ),

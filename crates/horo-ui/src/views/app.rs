@@ -1,24 +1,30 @@
 //! The window's root: login or the shell, by where sign-in stands.
 
-use gpui::{AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, div};
+use std::time::Duration;
+
+use gpui::{AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render, Styled, Task, Window, div};
 use gpui_component::v_flex;
 
 use crate::theme::zpx;
 use crate::{
     store::{Phase, Store},
     theme::Palette,
-    views::{login::Login, shell::Shell, title_bar},
+    views::{login::Login, rtc_debug, shell::Shell, title_bar},
 };
 
 pub struct AppView {
     store: Entity<Store>,
     login: Option<Entity<Login>>,
     shell: Option<Entity<Shell>>,
+    rtc_debug_open: bool,
+    rtc_debug_focus: FocusHandle,
+    rtc_debug_refresh: Option<Task<()>>,
 }
 
 impl AppView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> AppView {
         let store = cx.new(Store::new);
+        let rtc_debug_focus = cx.focus_handle();
         cx.observe_in(&store, window, |this, _, window, cx| this.sync_views(window, cx)).detach();
         // "Don't notify for the room I'm reading" needs to know whether
         // anyone is reading.
@@ -46,7 +52,31 @@ impl AppView {
             }
         })
         .detach();
-        AppView { store, login: None, shell: None }
+        AppView { store, login: None, shell: None, rtc_debug_open: false, rtc_debug_focus, rtc_debug_refresh: None }
+    }
+
+    fn set_rtc_debug(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.rtc_debug_open = open;
+        if open {
+            window.focus(&self.rtc_debug_focus, cx);
+            self.rtc_debug_refresh = Some(cx.spawn_in(window, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(Duration::from_millis(500)).await;
+                    let ok = this.update(cx, |this, cx| {
+                        if this.rtc_debug_open {
+                            cx.notify();
+                        }
+                        this.rtc_debug_open
+                    });
+                    if !matches!(ok, Ok(true)) {
+                        break;
+                    }
+                }
+            }));
+        } else {
+            self.rtc_debug_refresh = None;
+        }
+        cx.notify();
     }
 
     /// Build the view the phase needs, drop the one it doesn't.
@@ -94,8 +124,12 @@ impl Render for AppView {
             .on_action(cx.listener(|this, _: &crate::About, _, cx| {
                 this.store.update(cx, |s, cx| s.show_settings(Some(crate::store::SettingsSection::About), cx))
             }))
+            .on_action(cx.listener(|this, _: &crate::ToggleRtcDebug, window, cx| {
+                let next = !this.rtc_debug_open;
+                this.set_rtc_debug(next, window, cx);
+            }))
             .children(title_bar::render("horo", &palette, window));
-        if let Some(shell) = &self.shell {
+        let root = if let Some(shell) = &self.shell {
             root.child(div().flex_1().min_h_0().w_full().child(shell.clone()))
         } else if let Some(login) = &self.login {
             root.child(div().flex_1().min_h_0().w_full().child(login.clone()))
@@ -105,6 +139,15 @@ impl Render for AppView {
                     div().font_family(palette.heading_font.clone()).text_size(zpx(40.)).text_color(palette.text_tertiary).child("horo"),
                 ),
             )
+        };
+        if self.rtc_debug_open {
+            let snapshot = self.store.read(cx).rtc_debug_snapshot();
+            let view = cx.entity().downgrade();
+            root.child(rtc_debug::render(&snapshot, &self.rtc_debug_focus, &palette, move |window, cx| {
+                let _ = view.update(cx, |this, cx| this.set_rtc_debug(false, window, cx));
+            }))
+        } else {
+            root
         }
     }
 }

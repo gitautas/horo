@@ -50,6 +50,15 @@ const MEMBERSHIP_TTL: Duration = Duration::from_secs(4 * 60 * 60);
 /// so a horo on the other end and an Element one give up at the same moment.
 const RING_LIFETIME: Duration = Duration::from_secs(45);
 
+/// The Matrix state event type for MatrixRTC call memberships (MSC3401/MSC4143).
+const CALL_MEMBER_EVENT_TYPE: &str = "org.matrix.msc3401.call.member";
+
+/// Custom namespaced fields on `org.matrix.msc3401.call.member` advertising
+/// whether this participant is currently streaming camera and/or screen so
+/// users outside the call can see stream icons in the sidebar roster.
+pub const MEDIA_CAMERA_KEY: &str = "im.horo.camera";
+pub const MEDIA_SCREEN_KEY: &str = "im.horo.screen";
+
 /// The name Element Call sends and every client listens for. Ruma sends the
 /// stable `m.rtc.notification`, which matrix-js-sdk (Element Web and Desktop)
 /// doesn't know yet.
@@ -162,6 +171,17 @@ pub async fn join_with_focus(
     video: bool,
     focus_override: Option<String>,
 ) -> Result<CallCredentials> {
+    join_with_media(core, room_id, video, false, focus_override).await
+}
+
+/// [`join_with_focus`], with our camera and screen-share flags as they stand.
+async fn join_with_media(
+    core: &MatrixCore,
+    room_id: &RoomId,
+    video: bool,
+    screen: bool,
+    focus_override: Option<String>,
+) -> Result<CallCredentials> {
     let room = core.room(&room_id.to_owned())?;
     // Read before our own membership goes in: nobody here yet means we are the
     // one starting the call, and the one who has to ring everyone else.
@@ -196,8 +216,14 @@ pub async fn join_with_focus(
         None,
         Some(MEMBERSHIP_TTL),
     );
+    let mut body = serde_json::to_value(&content)?;
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(MEDIA_CAMERA_KEY.into(), serde_json::Value::Bool(video));
+        obj.insert(MEDIA_SCREEN_KEY.into(), serde_json::Value::Bool(screen));
+    }
 
-    let membership = room.send_state_event_for_key(&state_key(core)?, content).await?;
+    let key = state_key(core)?;
+    let membership = room.send_state_event_raw(CALL_MEMBER_EVENT_TYPE, key.as_ref(), body).await?;
 
     // Get the SFU token only after the membership is published: if the token
     // request fails we still want other clients to see us trying to join, and
@@ -325,6 +351,48 @@ pub async fn leave(core: &MatrixCore, room_id: &RoomId) -> Result<()> {
     Ok(())
 }
 
+/// Update our `im.horo.camera` / `im.horo.screen` flags on our active
+/// `org.matrix.msc3401.call.member` state event so users outside the call see
+/// live webcam / screen-share icons in the voice room roster.
+pub async fn update_media(core: &MatrixCore, room_id: &RoomId, camera: bool, screen: bool) -> Result<()> {
+    let room = core.room(&room_id.to_owned())?;
+    let key = state_key(core)?;
+    let Some(mut content) = own_member_content(&room, key.as_ref()).await else {
+        return Ok(());
+    };
+    let Some(obj) = content.as_object_mut() else {
+        return Ok(());
+    };
+    // Only update while our membership is actually active (not empty `{}`).
+    if obj.get("application").is_none() && obj.get("memberships").is_none() {
+        return Ok(());
+    }
+    let cur_cam = obj.get(MEDIA_CAMERA_KEY).and_then(|v| v.as_bool()).unwrap_or(false);
+    let cur_scr = obj.get(MEDIA_SCREEN_KEY).and_then(|v| v.as_bool()).unwrap_or(false);
+    if cur_cam == camera && cur_scr == screen {
+        return Ok(());
+    }
+    obj.insert(MEDIA_CAMERA_KEY.into(), serde_json::Value::Bool(camera));
+    obj.insert(MEDIA_SCREEN_KEY.into(), serde_json::Value::Bool(screen));
+    room.send_state_event_raw(CALL_MEMBER_EVENT_TYPE, key.as_ref(), content).await?;
+    Ok(())
+}
+
+async fn own_member_content(room: &matrix_sdk::Room, state_key: &str) -> Option<serde_json::Value> {
+    let ev_type = matrix_sdk::ruma::events::StateEventType::from(CALL_MEMBER_EVENT_TYPE);
+    let raw = room.get_state_event(ev_type, state_key).await.ok()??;
+    let json = match &raw {
+        matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Sync(r) => {
+            r.deserialize_as_unchecked::<serde_json::Value>()
+        }
+        matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Stripped(r) => {
+            r.deserialize_as_unchecked::<serde_json::Value>()
+        }
+    }
+    .ok()?;
+    json.get("content").cloned()
+}
+
 /// Re-publish our membership so it doesn't expire mid-call.
 pub async fn refresh(core: &MatrixCore, room_id: &RoomId) -> Result<()> {
     // Checked up front so a call that emptied out while we were in it ends here,
@@ -332,8 +400,19 @@ pub async fn refresh(core: &MatrixCore, room_id: &RoomId) -> Result<()> {
     focus_from_existing_members(core, room_id)
         .await
         .ok_or_else(|| Error::Other("call is no longer active".into()))?;
+    let (camera, screen) = if let Ok(room) = core.room(&room_id.to_owned())
+        && let Ok(key) = state_key(core)
+        && let Some(content) = own_member_content(&room, key.as_ref()).await
+    {
+        (
+            content.get(MEDIA_CAMERA_KEY).and_then(|v| v.as_bool()).unwrap_or(false),
+            content.get(MEDIA_SCREEN_KEY).and_then(|v| v.as_bool()).unwrap_or(false),
+        )
+    } else {
+        (false, false)
+    };
     // Never rings: our own membership is still there, so this isn't a new call.
-    join(core, room_id, false).await.map(|_| ())
+    join_with_media(core, room_id, camera, screen, None).await.map(|_| ())
 }
 
 /// Who is currently in the call, for the participant tiles and the room list dot.

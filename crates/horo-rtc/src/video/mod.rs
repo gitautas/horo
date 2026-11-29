@@ -1,0 +1,446 @@
+//! Video codecs: hardware-accelerated H.264 where the OS provides it
+//! (VideoToolbox on macOS/iOS, Media Foundation on Windows, VA-API on Linux),
+//! with software VP8 (libvpx) as universal fallback.
+//!
+//! - [`Frame`]: a picture as 8-bit I420 (a full-size Y plane, then U and V
+//!   at half size), the common interchange format across capture, codecs,
+//!   and UI rendering.
+//! - [`VideoEncoder`] / [`VideoDecoder`]: codec-agnostic traits implemented
+//!   by every backend.
+//! - [`create_encoder`] / [`create_decoder`]: select the best available
+//!   implementation for a negotiated [`VideoCodec`].
+
+pub mod h264;
+mod vp8;
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+mod videotoolbox;
+
+#[cfg(target_os = "windows")]
+mod media_foundation;
+
+#[cfg(target_os = "linux")]
+mod vaapi;
+
+use std::sync::OnceLock;
+
+pub use vp8::{Vp8Decoder, Vp8Encoder};
+
+/// Wire video codec negotiated over WebRTC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VideoCodec {
+    H264,
+    Vp8,
+}
+
+impl VideoCodec {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Vp8 => "VP8",
+        }
+    }
+}
+
+impl std::fmt::Display for VideoCodec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{codec} {action}: {message}")]
+pub struct VideoError {
+    codec: &'static str,
+    action: &'static str,
+    message: String,
+}
+
+impl VideoError {
+    pub(crate) fn new(codec: &'static str, action: &'static str, message: impl Into<String>) -> Self {
+        Self { codec, action, message: message.into() }
+    }
+}
+
+pub type Result<T, E = VideoError> = std::result::Result<T, E>;
+
+/// A picture in 8-bit I420, planes packed tight.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    /// Y (`width × height`), then U and V (each `⌈w/2⌉ × ⌈h/2⌉`).
+    pub data: Vec<u8>,
+}
+
+impl Frame {
+    pub fn chroma_size(width: u32, height: u32) -> (u32, u32) {
+        (width.div_ceil(2), height.div_ceil(2))
+    }
+
+    /// A black picture of this size.
+    pub fn black(width: u32, height: u32) -> Frame {
+        let (cw, ch) = Frame::chroma_size(width, height);
+        let luma = (width * height) as usize;
+        let chroma = (cw * ch) as usize;
+        let mut data = vec![16u8; luma + 2 * chroma];
+        data[luma..].fill(128);
+        Frame { width, height, data }
+    }
+
+    /// Half the size each way, each pixel the average of four (an odd
+    /// edge keeps its last row or column).
+    pub fn half(&self) -> Frame {
+        let (w, h) = (self.width.div_ceil(2).max(1), self.height.div_ceil(2).max(1));
+        let mut out = Frame::black(w, h);
+        let shrink = |src: &[u8], sw: u32, sh: u32, dst: &mut [u8], dw: u32, dh: u32| {
+            let (sw, sh, dw) = (sw as usize, sh as usize, dw as usize);
+            for y in 0..dh as usize {
+                let (y0, y1) = ((2 * y).min(sh - 1), (2 * y + 1).min(sh - 1));
+                for x in 0..dw {
+                    let (x0, x1) = ((2 * x).min(sw - 1), (2 * x + 1).min(sw - 1));
+                    let sum = u32::from(src[y0 * sw + x0]) + u32::from(src[y0 * sw + x1]) + u32::from(src[y1 * sw + x0]) + u32::from(src[y1 * sw + x1]);
+                    dst[y * dw + x] = ((sum + 2) / 4) as u8;
+                }
+            }
+        };
+        let (scw, sch) = Frame::chroma_size(self.width, self.height);
+        let (dcw, dch) = Frame::chroma_size(w, h);
+        let luma = (w * h) as usize;
+        let chroma = (dcw * dch) as usize;
+        let (y, rest) = out.data.split_at_mut(luma);
+        let (u, v) = rest.split_at_mut(chroma);
+        shrink(self.y(), self.width, self.height, y, w, h);
+        shrink(self.u(), scw, sch, u, dcw, dch);
+        shrink(self.v(), scw, sch, v, dcw, dch);
+        out
+    }
+
+    pub fn y(&self) -> &[u8] {
+        &self.data[..(self.width * self.height) as usize]
+    }
+
+    pub fn u(&self) -> &[u8] {
+        let luma = (self.width * self.height) as usize;
+        let (cw, ch) = Frame::chroma_size(self.width, self.height);
+        &self.data[luma..luma + (cw * ch) as usize]
+    }
+
+    pub fn v(&self) -> &[u8] {
+        let luma = (self.width * self.height) as usize;
+        let (cw, ch) = Frame::chroma_size(self.width, self.height);
+        &self.data[luma + (cw * ch) as usize..]
+    }
+
+    /// Copy this I420 frame into strided NV12 planes (`dst_y` with row stride
+    /// `y_stride`, `dst_uv` with interleaved U/V bytes and row stride `uv_stride`).
+    pub fn copy_to_nv12(&self, dst_y: &mut [u8], y_stride: usize, dst_uv: &mut [u8], uv_stride: usize) {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        let (cw, ch) = Frame::chroma_size(self.width, self.height);
+        let (cw, ch) = (cw as usize, ch as usize);
+        let y_plane = self.y();
+        for row in 0..h {
+            let src = &y_plane[row * w..(row + 1) * w];
+            let dst = &mut dst_y[row * y_stride..row * y_stride + w];
+            dst.copy_from_slice(src);
+        }
+        let u_plane = self.u();
+        let v_plane = self.v();
+        for row in 0..ch {
+            let u_row = &u_plane[row * cw..(row + 1) * cw];
+            let v_row = &v_plane[row * cw..(row + 1) * cw];
+            let dst = &mut dst_uv[row * uv_stride..row * uv_stride + cw * 2];
+            for col in 0..cw {
+                dst[col * 2] = u_row[col];
+                dst[col * 2 + 1] = v_row[col];
+            }
+        }
+    }
+
+    /// Build a tightly packed I420 [`Frame`] from strided NV12 planes.
+    pub fn from_nv12(width: u32, height: u32, src_y: &[u8], y_stride: usize, src_uv: &[u8], uv_stride: usize) -> Frame {
+        let w = width as usize;
+        let h = height as usize;
+        let (cw, ch) = Frame::chroma_size(width, height);
+        let (cw, ch) = (cw as usize, ch as usize);
+        let luma = w * h;
+        let chroma = cw * ch;
+        let mut data = vec![0u8; luma + 2 * chroma];
+        let (y_dst, rest) = data.split_at_mut(luma);
+        let (u_dst, v_dst) = rest.split_at_mut(chroma);
+        for row in 0..h {
+            y_dst[row * w..(row + 1) * w].copy_from_slice(&src_y[row * y_stride..row * y_stride + w]);
+        }
+        for row in 0..ch {
+            let uv_row = &src_uv[row * uv_stride..row * uv_stride + cw * 2];
+            let u_row = &mut u_dst[row * cw..(row + 1) * cw];
+            let v_row = &mut v_dst[row * cw..(row + 1) * cw];
+            for col in 0..cw {
+                u_row[col] = uv_row[col * 2];
+                v_row[col] = uv_row[col * 2 + 1];
+            }
+        }
+        Frame { width, height, data }
+    }
+}
+
+/// An encoded frame, ready for the packetizer.
+#[derive(Debug, Clone)]
+pub struct Encoded {
+    pub data: Vec<u8>,
+    pub keyframe: bool,
+}
+
+/// Codec-agnostic outgoing video encoder.
+pub trait VideoEncoder: Send {
+    fn codec(&self) -> VideoCodec;
+    fn backend_name(&self) -> &'static str;
+    fn size(&self) -> (u32, u32);
+    fn encode(&mut self, frame: &Frame, at_ms: i64, keyframe: bool) -> Result<Vec<Encoded>>;
+    fn is_hardware(&self) -> bool;
+}
+
+/// Codec-agnostic incoming video decoder.
+pub trait VideoDecoder: Send {
+    fn codec(&self) -> VideoCodec;
+    fn backend_name(&self) -> &'static str;
+    fn decode(&mut self, frame: &[u8]) -> Result<Option<Frame>>;
+    fn is_hardware(&self) -> bool;
+}
+
+/// Name of the native hardware video backend for this OS.
+pub fn platform_hardware_backend() -> &'static str {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        "VideoToolbox"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Media Foundation"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "VA-API"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux")))]
+    {
+        "None"
+    }
+}
+
+/// Whether `HORO_FORCE_VP8` is forcing software VP8.
+pub fn vp8_forced_by_env() -> bool {
+    std::env::var_os("HORO_FORCE_VP8").is_some_and(|v| v != "0")
+}
+
+/// Whether hardware H.264 encoding & decoding is available on this machine.
+///
+/// Respects `HORO_FORCE_VP8=1` (disables H.264 so VP8 software path can be
+/// tested or forced on problematic drivers).
+pub fn hardware_h264_available() -> bool {
+    if vp8_forced_by_env() {
+        return false;
+    }
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(probe_hardware_h264)
+}
+
+fn probe_hardware_h264() -> bool {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        videotoolbox::is_available()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        media_foundation::is_available()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        vaapi::is_available()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux")))]
+    {
+        false
+    }
+}
+
+/// Whether `HORO_VIDEO_ENCODER=h264` asks for H.264 on our outgoing tracks.
+pub fn h264_sending_requested() -> bool {
+    std::env::var("HORO_VIDEO_ENCODER").is_ok_and(|v| v.eq_ignore_ascii_case("h264"))
+}
+
+/// Whether we send H.264 (where the SFU takes it) rather than VP8.
+///
+/// Opt-in for now (`HORO_VIDEO_ENCODER=h264`): LiveKit forwards a track in
+/// the codec it was sent in, and horo on Linux (no VA-API encoder or decoder
+/// yet) and every release before this one can only decode VP8, so an H.264
+/// sender would be a black tile to them. Receiving H.264 is always on where
+/// the hardware decodes it.
+pub fn h264_sending_enabled() -> bool {
+    h264_sending_requested() && hardware_h264_available()
+}
+
+/// Which codec to prefer when advertising outgoing video tracks.
+pub fn preferred_outgoing_codec() -> VideoCodec {
+    if h264_sending_enabled() { VideoCodec::H264 } else { VideoCodec::Vp8 }
+}
+
+/// Create an encoder for `codec` (hardware-accelerated for H.264, software
+/// libvpx for VP8).
+pub fn create_encoder(codec: VideoCodec, width: u32, height: u32, bitrate_kbps: u32) -> Result<Box<dyn VideoEncoder>> {
+    match codec {
+        VideoCodec::Vp8 => Ok(Box::new(Vp8Encoder::new(width, height, bitrate_kbps)?)),
+        VideoCodec::H264 => create_h264_encoder(width, height, bitrate_kbps),
+    }
+}
+
+/// Create a decoder for `codec` (hardware-accelerated for H.264, software
+/// libvpx for VP8).
+pub fn create_decoder(codec: VideoCodec) -> Result<Box<dyn VideoDecoder>> {
+    match codec {
+        VideoCodec::Vp8 => Ok(Box::new(Vp8Decoder::new()?)),
+        VideoCodec::H264 => create_h264_decoder(),
+    }
+}
+
+fn create_h264_encoder(width: u32, height: u32, bitrate_kbps: u32) -> Result<Box<dyn VideoEncoder>> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        Ok(Box::new(videotoolbox::VtH264Encoder::new(width, height, bitrate_kbps)?))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(media_foundation::MfH264Encoder::new(width, height, bitrate_kbps)?))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(vaapi::VaapiH264Encoder::new(width, height, bitrate_kbps)?))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (width, height, bitrate_kbps);
+        Err(VideoError::new("H.264", "encoder", "no hardware H.264 encoder on this platform"))
+    }
+}
+
+fn create_h264_decoder() -> Result<Box<dyn VideoDecoder>> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        Ok(Box::new(videotoolbox::VtH264Decoder::new()?))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(media_foundation::MfH264Decoder::new()?))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(vaapi::VaapiH264Decoder::new()?))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows", target_os = "linux")))]
+    {
+        Err(VideoError::new("H.264", "decoder", "no hardware H.264 decoder on this platform"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A test card: horizontal ramps in Y, flat chroma.
+    fn card(width: u32, height: u32, shift: u32) -> Frame {
+        let mut frame = Frame::black(width, height);
+        for row in 0..height {
+            for col in 0..width {
+                frame.data[(row * width + col) as usize] = ((col + shift) * 255 / width.max(1)) as u8;
+            }
+        }
+        frame
+    }
+
+    #[test]
+    fn pictures_survive_vp8() {
+        let (w, h) = (320, 180);
+        let mut encoder = Vp8Encoder::new(w, h, 800).unwrap();
+        let mut decoder = Vp8Decoder::new().unwrap();
+        let mut decoded = Vec::new();
+        for i in 0..10 {
+            for packet in encoder.encode(&card(w, h, i * 4), i64::from(i) * 33, i == 0).unwrap() {
+                assert_eq!(packet.keyframe, i == 0, "frame {i}");
+                decoded.extend(decoder.decode(&packet.data).unwrap());
+            }
+        }
+        assert!(decoded.len() >= 8, "only {} frames came back", decoded.len());
+        let last = decoded.last().unwrap();
+        assert_eq!((last.width, last.height), (w, h));
+        assert_eq!(last.data.len(), (w * h + 2 * 160 * 90) as usize);
+        // Close to the card, as lossy coding goes.
+        let original = card(w, h, 9 * 4);
+        let error: f64 = last.y().iter().zip(original.y()).map(|(a, b)| (f64::from(*a) - f64::from(*b)).abs()).sum::<f64>() / f64::from(w * h);
+        assert!(error < 6., "mean luma error {error}");
+    }
+
+    #[test]
+    fn pictures_survive_hardware_h264_if_available() {
+        if !hardware_h264_available() {
+            return;
+        }
+        let (w, h) = (320, 180);
+        let mut encoder = create_encoder(VideoCodec::H264, w, h, 800).unwrap();
+        let mut decoder = create_decoder(VideoCodec::H264).unwrap();
+        assert_eq!(encoder.codec(), VideoCodec::H264);
+        assert_eq!(decoder.codec(), VideoCodec::H264);
+
+        let mut decoded = Vec::new();
+        let mut saw_keyframe = false;
+        for i in 0..15 {
+            for packet in encoder.encode(&card(w, h, i * 4), i64::from(i) * 33, i == 0).unwrap() {
+                if packet.keyframe {
+                    saw_keyframe = true;
+                }
+                assert!(
+                    !h264::split_annex_b(&packet.data).is_empty(),
+                    "encoded H.264 packet must be Annex-B framed"
+                );
+                decoded.extend(decoder.decode(&packet.data).unwrap());
+            }
+        }
+        assert!(saw_keyframe, "expected at least one H.264 IDR keyframe");
+        assert!(decoded.len() >= 10, "only {} H.264 frames came back", decoded.len());
+        let last = decoded.last().unwrap();
+        assert_eq!((last.width, last.height), (w, h));
+        let original = card(w, h, 14 * 4);
+        let error: f64 = last.y().iter().zip(original.y()).map(|(a, b)| (f64::from(*a) - f64::from(*b)).abs()).sum::<f64>() / f64::from(w * h);
+        assert!(error < 12., "mean H.264 luma error {error}");
+    }
+
+    #[test]
+    fn nv12_roundtrip_preserves_i420() {
+        let original = card(5, 3, 2);
+        let y_stride = 8;
+        let uv_stride = 8;
+        let mut y_buf = vec![0u8; y_stride * 3];
+        let mut uv_buf = vec![0u8; uv_stride * 2];
+        original.copy_to_nv12(&mut y_buf, y_stride, &mut uv_buf, uv_stride);
+        let restored = Frame::from_nv12(5, 3, &y_buf, y_stride, &uv_buf, uv_stride);
+        assert_eq!(restored, original);
+    }
+
+    #[test]
+    fn halving_averages_and_rounds_sizes_up() {
+        let mut frame = Frame::black(4, 2);
+        frame.data[..8].copy_from_slice(&[0, 100, 200, 200, 100, 0, 200, 200]);
+        let half = frame.half();
+        assert_eq!((half.width, half.height), (2, 1));
+        assert_eq!(half.y(), &[50, 200]);
+        assert_eq!(Frame::black(5, 3).half().width, 3);
+        let quarter = Frame::black(1280, 720).half().half();
+        assert_eq!((quarter.width, quarter.height), (320, 180));
+    }
+
+    #[test]
+    fn odd_sizes_have_rounded_up_chroma() {
+        let frame = Frame::black(5, 3);
+        assert_eq!((frame.y().len(), frame.u().len(), frame.v().len()), (15, 6, 6));
+    }
+}

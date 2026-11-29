@@ -48,7 +48,10 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 
-use crate::turn::{Turn, TurnError, TurnEvent, frame_len};
+use crate::{
+    turn::{Turn, TurnError, TurnEvent, frame_len},
+    video::VideoCodec,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum PeerError {
@@ -178,10 +181,12 @@ pub enum PeerEvent {
     MediaAdded { mid: Mid, kind: MediaKind },
     /// One encoded audio frame (Opus), with its RTP time at 48 kHz.
     Audio { mid: Mid, rtp_time: u64, data: Arc<[u8]> },
-    /// One whole encoded video frame (VP8), with its RTP time at 90 kHz.
-    /// `contiguous` is false when packets before it went missing: the
-    /// picture can't be trusted until the next keyframe.
-    Video { mid: Mid, rtp_time: u64, data: Arc<[u8]>, keyframe: bool, contiguous: bool },
+    /// One whole encoded video frame (H.264 or VP8), with its RTP time at
+    /// 90 kHz. `contiguous` is false when packets before it went missing:
+    /// the picture can't be trusted until the next keyframe.
+    Video { mid: Mid, codec: VideoCodec, rtp_time: u64, data: Arc<[u8]>, keyframe: bool, contiguous: bool },
+    /// Negotiated outgoing video codec for a send line after SDP answer.
+    VideoCodec { mid: Mid, codec: VideoCodec },
     /// The remote wants a full picture on a track we send (PLI or FIR).
     KeyframeRequest { mid: Mid },
     /// A TURN relay failed after the call started; ICE may still have others.
@@ -202,7 +207,7 @@ enum Command {
     RemoteCandidate(String),
     WriteAudio { mid: Mid, rtp_time: u64, data: Vec<u8>, audio_level: Option<(i8, bool)> },
     RequestKeyframe { mid: Mid },
-    WriteVideo { mid: Mid, rid: Option<&'static str>, rtp_time: u64, data: Vec<u8> },
+    WriteVideo { mid: Mid, codec: VideoCodec, rid: Option<&'static str>, rtp_time: u64, data: Vec<u8> },
     Restart { config: Box<PeerConfig>, offer: bool, reply: oneshot::Sender<Result<Option<String>>> },
     Sever,
     Close,
@@ -222,7 +227,18 @@ impl Peer {
         // 15 packets (or a second) waiting for a lost one, then releases a
         // burst, which the jitter buffer can only take for a stall followed
         // by too much delay. The jitter buffer orders by RTP time itself.
-        let mut rtc = Rtc::builder().set_reordering_size_audio(0).build(Instant::now());
+        // H.264 is listed only where the hardware can take it, and first only
+        // when we mean to send it: the SFU takes the publisher's first video
+        // codec as the track's.
+        let mut builder = Rtc::builder().set_reordering_size_audio(0).clear_codecs().enable_opus(true, false);
+        builder = if !crate::video::hardware_h264_available() {
+            builder.enable_vp8(true)
+        } else if crate::video::h264_sending_enabled() {
+            builder.enable_h264(true).enable_vp8(true)
+        } else {
+            builder.enable_vp8(true).enable_h264(true)
+        };
+        let mut rtc = builder.build(Instant::now());
         let (transports, candidates) = gather(&config, &inbound_tx, 0).await?;
         for candidate in &candidates {
             rtc.add_local_candidate(candidate.clone());
@@ -239,6 +255,7 @@ impl Peer {
             outbox: Vec::new(),
             events,
             pending_offer: None,
+            send_video_mids: Vec::new(),
             timeout: Instant::now(),
             last_received: None,
             path_alive: true,
@@ -305,10 +322,10 @@ impl Peer {
             .map_err(|_| PeerError::Closed)
     }
 
-    /// One encoded VP8 frame on a send line (on simulcast layer `rid`),
+    /// One encoded video frame on a send line (on simulcast layer `rid`),
     /// at its RTP time (90 kHz).
-    pub fn write_video(&self, mid: Mid, rid: Option<&'static str>, rtp_time: u64, data: Vec<u8>) -> Result<()> {
-        self.commands.send(Command::WriteVideo { mid, rid, rtp_time, data }).map_err(|_| PeerError::Closed)
+    pub fn write_video(&self, mid: Mid, codec: VideoCodec, rid: Option<&'static str>, rtp_time: u64, data: Vec<u8>) -> Result<()> {
+        self.commands.send(Command::WriteVideo { mid, codec, rid, rtp_time, data }).map_err(|_| PeerError::Closed)
     }
 
     /// Ask the sender of a received video track for a full picture (PLI).
@@ -644,6 +661,7 @@ struct Driver {
     outbox: Vec<(Protocol, SocketAddr, SocketAddr, Vec<u8>)>,
     events: mpsc::UnboundedSender<PeerEvent>,
     pending_offer: Option<SdpPendingOffer>,
+    send_video_mids: Vec<Mid>,
     timeout: Instant,
     /// When anything last came in, once something has.
     last_received: Option<Instant>,
@@ -725,10 +743,14 @@ impl Driver {
                 PeerEvent::Audio { mid: data.mid, rtp_time, data: data.data }
             }
             Event::KeyframeRequest(request) => PeerEvent::KeyframeRequest { mid: request.mid },
-            Event::MediaData(data) if data.params.spec().codec == Codec::Vp8 => {
+            Event::MediaData(data) if matches!(data.params.spec().codec, Codec::H264 | Codec::Vp8) => {
+                let codec = match data.params.spec().codec {
+                    Codec::H264 => VideoCodec::H264,
+                    _ => VideoCodec::Vp8,
+                };
                 let rtp_time = data.time.rebase(str0m::media::Frequency::NINETY_KHZ).numer();
                 let keyframe = data.is_keyframe();
-                PeerEvent::Video { mid: data.mid, rtp_time, keyframe, contiguous: data.contiguous, data: data.data }
+                PeerEvent::Video { mid: data.mid, codec, rtp_time, keyframe, contiguous: data.contiguous, data: data.data }
             }
             _ => return,
         };
@@ -750,6 +772,9 @@ impl Driver {
                     let mid = change.add_media(kind, Direction::SendOnly, Some(stream_id), Some(track_id), simulcast);
                     let (offer, pending) = change.apply().ok_or_else(|| PeerError::Sdp("nothing to offer".into()))?;
                     self.pending_offer = Some(pending);
+                    if kind == MediaKind::Video && !self.send_video_mids.contains(&mid) {
+                        self.send_video_mids.push(mid);
+                    }
                     self.drain()?;
                     Ok((offer.to_sdp_string(), mid))
                 })();
@@ -760,6 +785,14 @@ impl Driver {
                     let pending = self.pending_offer.take().ok_or(PeerError::NoPendingOffer)?;
                     let answer = SdpAnswer::from_sdp_string(&sdp).map_err(|e| PeerError::Sdp(e.to_string()))?;
                     self.rtc.sdp_api().accept_answer(pending, answer)?;
+                    let send_h264 = crate::video::h264_sending_enabled();
+                    for &mid in &self.send_video_mids {
+                        if let Some(writer) = self.rtc.writer(mid) {
+                            let has_h264 = send_h264 && writer.payload_params().any(|p| p.spec().codec == Codec::H264);
+                            let codec = if has_h264 { VideoCodec::H264 } else { VideoCodec::Vp8 };
+                            let _ = self.events.send(PeerEvent::VideoCodec { mid, codec });
+                        }
+                    }
                     self.drain()?;
                     self.nudge()
                 })();
@@ -812,9 +845,23 @@ impl Driver {
                 writer.write(pt, Instant::now(), MediaTime::new(rtp_time, str0m::media::Frequency::FORTY_EIGHT_KHZ), data)?;
                 self.drain()?;
             }
-            Command::WriteVideo { mid, rid, rtp_time, data } => {
+            Command::WriteVideo { mid, codec, rid, rtp_time, data } => {
                 let Some(writer) = self.rtc.writer(mid) else { return Ok(()) };
-                let Some(pt) = writer.payload_params().find(|p| p.spec().codec == Codec::Vp8).map(|p| p.pt()) else {
+                let target = match codec {
+                    VideoCodec::H264 => Codec::H264,
+                    VideoCodec::Vp8 => Codec::Vp8,
+                };
+                // For H.264, the payload type that matches what the encoders
+                // make: constrained baseline, packetization mode 1 (FU-A).
+                let rank = |p: &str0m::format::PayloadParams| {
+                    let format = &p.spec().format;
+                    match (format.packetization_mode, format.profile_level_id) {
+                        (Some(1), Some(0x42e01f)) => 0,
+                        (Some(1), _) => 1,
+                        _ => 2,
+                    }
+                };
+                let Some(pt) = writer.payload_params().filter(|p| p.spec().codec == target).min_by_key(|p| rank(p)).map(|p| p.pt()) else {
                     return Ok(()); // not negotiated (yet)
                 };
                 let writer = match rid {

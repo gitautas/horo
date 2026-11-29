@@ -181,6 +181,7 @@ mod tests {
             id: id.into(),
             source: PackSource::User,
             room_id: None,
+            room_name: None,
             state_key: None,
             display_name: id.into(),
             avatar_url: None,

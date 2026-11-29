@@ -185,6 +185,7 @@ pub async fn summarise(room: &Room) -> Result<RoomSummary> {
     let parent_spaces = collect_parent_spaces(room).await;
     let room_type = room_type_str(room);
     let room_type = room_type.as_deref();
+    let participants = call_participants(room);
 
     Ok(RoomSummary {
         id: room.room_id().to_string(),
@@ -209,7 +210,8 @@ pub async fn summarise(room: &Room) -> Result<RoomSummary> {
         recency: room.recency_stamp().map(|s| s.into()).unwrap_or(0),
         parent_spaces,
         has_active_call: room.has_active_room_call(),
-        call_participants: call_participants(room),
+        call_media: call_media(room, &participants).await,
+        call_participants: participants,
         is_video_room: room.is_call() || is_call_room_type(room_type),
     })
 }
@@ -222,6 +224,52 @@ fn call_participants(room: &Room) -> Vec<String> {
         let user = user.to_string();
         if !out.contains(&user) {
             out.push(user);
+        }
+    }
+    out
+}
+
+/// Read `im.horo.camera` and `im.horo.screen` from active
+/// `org.matrix.msc3401.call.member` state events in this room.
+async fn call_media(room: &Room, active_users: &[String]) -> std::collections::HashMap<String, crate::dto::CallMediaState> {
+    let mut out = std::collections::HashMap::new();
+    if active_users.is_empty() {
+        return out;
+    }
+    let ev_type = matrix_sdk::ruma::events::StateEventType::from("org.matrix.msc3401.call.member");
+    let Ok(events) = room.get_state_events(ev_type).await else {
+        return out;
+    };
+    for raw in events {
+        let json = match &raw {
+            matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Sync(r) => {
+                r.deserialize_as_unchecked::<serde_json::Value>()
+            }
+            matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState::Stripped(r) => {
+                r.deserialize_as_unchecked::<serde_json::Value>()
+            }
+        };
+        let Ok(json) = json else {
+            continue;
+        };
+        let Some(sender) = json.get("sender").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !active_users.iter().any(|u| u == sender) {
+            continue;
+        }
+        let Some(content) = json.get("content").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        if content.get("application").is_none() && content.get("memberships").is_none() {
+            continue;
+        }
+        let camera = content.get("im.horo.camera").and_then(|v| v.as_bool()).unwrap_or(false);
+        let screen = content.get("im.horo.screen").and_then(|v| v.as_bool()).unwrap_or(false);
+        if camera || screen {
+            let entry = out.entry(sender.to_owned()).or_insert_with(crate::dto::CallMediaState::default);
+            entry.camera |= camera;
+            entry.screen |= screen;
         }
     }
     out
@@ -383,6 +431,7 @@ async fn summarise_or_placeholder(room: &Room) -> RoomSummary {
                 parent_spaces: Vec::new(),
                 has_active_call: false,
                 call_participants: Vec::new(),
+                call_media: std::collections::HashMap::new(),
                 is_video_room: false,
             }
         }

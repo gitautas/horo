@@ -19,6 +19,7 @@ pub mod profile;
 pub mod quick_switcher;
 pub mod room_info;
 pub mod room_settings;
+pub mod rtc_debug;
 pub mod shell;
 pub mod security;
 pub mod selectable;

@@ -111,6 +111,35 @@ pub struct CallStatsSnapshot {
     pub video_streams: usize,
 }
 
+/// Detailed live media diagnostics for the hidden RTC debug overlay.
+#[derive(Debug, Clone)]
+pub struct RtcDebugSnapshot {
+    pub platform_backend: &'static str,
+    pub hw_h264_available: bool,
+    pub vp8_forced: bool,
+    pub preferred_codec: horo_rtc::video::VideoCodec,
+    pub active_call: Option<ActiveCallDebug>,
+}
+
+/// Per-call live media telemetry inside [`RtcDebugSnapshot`].
+#[derive(Debug, Clone)]
+pub struct ActiveCallDebug {
+    pub room_name: String,
+    pub status: CallStatus,
+    pub identity: String,
+    pub participants: usize,
+    pub audio_bitrate_kbps: u32,
+    pub audio_tracks: usize,
+    pub jitter_ms: u32,
+    pub packets_received: u64,
+    pub packets_lost: u64,
+    pub echo_cancelling: bool,
+    pub echo_delay_ms: Option<i32>,
+    pub camera_feed: Option<horo_rtc::call::VideoFeedStats>,
+    pub screen_feed: Option<horo_rtc::call::VideoFeedStats>,
+    pub decoders: Vec<horo_rtc::call::DecoderStats>,
+}
+
 /// Which edge or corner of the floating mini call window is being dragged to resize it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipResizeEdge {
@@ -1202,6 +1231,66 @@ impl Store {
         })
     }
 
+    /// Snapshot detailed hardware codec, encoder, decoder, and audio/network
+    /// diagnostics for the hidden RTC debug overlay.
+    pub fn rtc_debug_snapshot(&self) -> RtcDebugSnapshot {
+        let active_call = self.call.as_ref().filter(|c| c.is_live()).map(|view| {
+            let (audio_tracks, jitter_ms, packets_received, packets_lost, echo_cancelling, echo_delay_ms, identity, audio_bitrate_kbps, camera_feed, screen_feed, decoders) =
+                match &self.call_live {
+                    Some(live) => {
+                        let stats = live.audio.speaker_stats();
+                        let tracks = stats.len();
+                        let jitter_ms = stats.iter().map(|(d, _)| d.as_millis() as u32).max().unwrap_or(0);
+                        let packets_received: u64 = stats.iter().map(|(_, s)| s.received).sum();
+                        let packets_lost: u64 = stats.iter().map(|(_, s)| s.concealed + s.late).sum();
+                        let echo = live.audio.echo_stats();
+                        let media_cfg = media_config_from_rtc(&live.rtc_config);
+                        let cam = live.feed.lock().ok().map(|f| f.stats());
+                        let scr = live.screen_feed.lock().ok().map(|f| f.stats());
+                        let decs = live.screens.decoder_stats();
+                        (
+                            tracks,
+                            jitter_ms,
+                            packets_received,
+                            packets_lost,
+                            live.audio.cancels_echo(),
+                            echo.and_then(|e| e.delay).map(|d| d.as_millis() as i32),
+                            live.call.identity.clone(),
+                            media_cfg.audio_bitrate_bps / 1000,
+                            cam,
+                            scr,
+                            decs,
+                        )
+                    }
+                    None => (0, 0, 0, 0, true, None, String::new(), 32, None, None, Vec::new()),
+                };
+            ActiveCallDebug {
+                room_name: view.room_id.to_string(),
+                status: view.status.clone(),
+                identity,
+                participants: view.participants.len(),
+                audio_bitrate_kbps,
+                audio_tracks,
+                jitter_ms,
+                packets_received,
+                packets_lost,
+                echo_cancelling,
+                echo_delay_ms,
+                camera_feed,
+                screen_feed,
+                decoders,
+            }
+        });
+
+        RtcDebugSnapshot {
+            platform_backend: horo_rtc::video::platform_hardware_backend(),
+            hw_h264_available: horo_rtc::video::hardware_h264_available(),
+            vp8_forced: horo_rtc::video::vp8_forced_by_env(),
+            preferred_codec: horo_rtc::video::preferred_outgoing_codec(),
+            active_call,
+        }
+    }
+
     /// Push-to-Talk key press / release handler (only active when `prefs.push_to_talk` is on).
     pub fn set_ptt_active(&mut self, active: bool, cx: &mut Context<Self>) {
         if !self.prefs.push_to_talk || self.call.as_ref().is_none_or(|c| !c.is_live() || c.deafened) {
@@ -1305,6 +1394,25 @@ impl Store {
         let _ = cx;
     }
 
+    /// Advertise our current camera & screen-share state on our MatrixRTC
+    /// membership state event so users outside the call see stream icons.
+    fn publish_call_media_state(&self, cx: &Context<Self>) {
+        let Some(live) = &self.call_live else { return };
+        let (camera, screen) = self.call.as_ref().map_or((false, false), |v| (v.camera, v.sharing));
+        let room_id = live.room_id.clone();
+        let backend = cx.global::<Backend>();
+        backend.spawn({
+            let state = backend.state.clone();
+            async move {
+                if let Ok(core) = state.core().await
+                    && let Err(e) = horo_rtc::update_media(&core, &room_id, camera, screen).await
+                {
+                    tracing::debug!("updating call media state: {e}");
+                }
+            }
+        });
+    }
+
     /// Turn our camera on or off in the call. It opens off the UI thread
     /// (that takes a moment); each picture goes to the encoder from the
     /// camera's own queue.
@@ -1318,6 +1426,7 @@ impl Store {
         live.call.set_camera(on);
         if !on {
             live.camera = None;
+            self.publish_call_media_state(cx);
             cx.notify();
             return;
         }
@@ -1351,6 +1460,7 @@ impl Store {
                         if let Some(live) = &mut store.call_live {
                             live.camera = Some(camera);
                         }
+                        store.publish_call_media_state(cx);
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -1387,6 +1497,7 @@ impl Store {
             live.screen = None;
             live.own_screen.remove(OWN_SCREEN);
             crate::screen::done_picking();
+            self.publish_call_media_state(cx);
             cx.notify();
             return;
         }
@@ -1440,6 +1551,7 @@ impl Store {
                         if let Some(live) = &mut store.call_live {
                             live.screen = Some(share);
                         }
+                        store.publish_call_media_state(cx);
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -1473,6 +1585,7 @@ impl Store {
         if !on {
             live.camera = None;
             crate::picture::forget(OWN_CAMERA, cx);
+            self.publish_call_media_state(cx);
             cx.notify();
             return;
         }
@@ -1500,6 +1613,7 @@ impl Store {
                         if let Some(live) = &mut store.call_live {
                             live.camera = Some(camera);
                         }
+                        store.publish_call_media_state(cx);
                     }
                     Ok(_) => {}
                     Err(e) => {
@@ -1533,6 +1647,7 @@ impl Store {
         if !on {
             live.screen = None;
             live.own_screen.remove(OWN_SCREEN);
+            self.publish_call_media_state(cx);
             cx.notify();
             return;
         }
@@ -1557,6 +1672,7 @@ impl Store {
                         if let Some(live) = &mut store.call_live {
                             live.screen = Some(share);
                         }
+                        store.publish_call_media_state(cx);
                     }
                     // Stopped meanwhile: dropping it ends the share.
                     Ok(Some(_)) => {}

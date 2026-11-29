@@ -156,28 +156,35 @@ pub struct ImagePackDto {
     pub id: String,
     pub source: PackSource,
     pub room_id: Option<String>,
+    /// Display name of the space or room this pack lives in, if shared.
+    pub room_name: Option<String>,
     pub state_key: Option<String>,
     pub display_name: String,
     pub avatar_url: Option<String>,
     pub attribution: Option<String>,
     pub images: Vec<PackImageDto>,
-    /// Whether this pack is carried outside the room it belongs to — the
-    /// `m.image_pack.rooms` list. Always true for the MSC's personal pack,
-    /// which is account data and so has no room to be outside of.
+    /// Whether this pack is carried outside the room/space it belongs to — the
+    /// `m.image_pack.rooms` list. Always true for personal packs.
     ///
     /// Not a filter: everything returned here is usable where it was asked for,
-    /// including a room's own packs in that room. This says whether it follows
+    /// including a room's or space's own packs. This says whether it follows
     /// you elsewhere, which is what the settings toggle writes.
     pub everywhere: bool,
     /// Whether this account may write the pack back.
     pub can_edit: bool,
 }
 
-/// Where a pack lives: account data, or a room's state.
+/// Where a pack lives: legacy account data, a personal pack room, a space, or a regular room.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PackSource {
+    /// Legacy `im.ponies.user_emotes` account data pack.
     User,
+    /// Personal pack in a private `PACK_ROOM_TYPE` room.
+    Personal,
+    /// Shared pack stored on a Space (`m.space`), inherited by all rooms in that space.
+    Space,
+    /// Shared pack stored on a regular room.
     Room,
 }
 
@@ -334,12 +341,20 @@ pub async fn room_packs(
             let Some(content) = value.get("content") else { continue };
 
             match serde_json::from_value::<ImagePackContent>(content.clone()) {
-                // An empty pack is how a pack gets removed — state events can't
-                // be deleted — so it isn't offered as one.
-                Ok(pack) if !pack.images.is_empty() => {
-                    merged.entry(state_key.to_owned()).or_insert(pack);
+                // An empty `{}` state event is how a pack gets removed — state
+                // events can't be deleted — so it isn't offered. A newly
+                // created pack with a display name but no images yet *is* kept
+                // so the settings UI can show its empty card to drop images in.
+                Ok(pack) => {
+                    let has_name = pack
+                        .pack
+                        .as_ref()
+                        .and_then(|p| p.display_name.as_deref())
+                        .is_some_and(|n| !n.trim().is_empty());
+                    if !pack.images.is_empty() || has_name {
+                        merged.entry(state_key.to_owned()).or_insert(pack);
+                    }
                 }
-                Ok(_) => {}
                 Err(e) => {
                     tracing::warn!("ignoring an unreadable {event_type} in {room_id}: {e}")
                 }
@@ -350,67 +365,185 @@ pub async fn room_packs(
     Ok(merged.into_iter().collect())
 }
 
+/// Classify a room for pack display: personal storage room, space, or regular room.
+fn room_source(room: &matrix_sdk::Room) -> PackSource {
+    if room.room_type().is_some_and(|t| t.as_str() == PACK_ROOM_TYPE) {
+        PackSource::Personal
+    } else if room.is_space() {
+        PackSource::Space
+    } else {
+        PackSource::Room
+    }
+}
+
+fn room_display_name(room: &matrix_sdk::Room) -> String {
+    room.cached_display_name()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| room.room_id().to_string())
+}
+
+/// Every joined space that contains `room_id`, walking upward through nested spaces.
+async fn ancestor_spaces(core: &MatrixCore, room_id: &RoomId) -> Vec<String> {
+    let spaces = crate::matrix::rooms::spaces(core).await.unwrap_or_default();
+    let mut visited = std::collections::HashSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    let mut out = Vec::new();
+
+    let target = room_id.to_string();
+    visited.insert(target.clone());
+    queue.push_back(target);
+
+    while let Some(child_id) = queue.pop_front() {
+        for space in &spaces {
+            if space.children.iter().any(|c| c == &child_id) && visited.insert(space.id.clone()) {
+                out.push(space.id.clone());
+                queue.push_back(space.id.clone());
+            }
+        }
+    }
+
+    out
+}
+
 /// Every pack available for use right now.
 ///
-/// That's the personal pack, the packs belonging to the room being looked at,
-/// and the packs from rooms the user has enabled globally. A room's own packs
-/// count there whether or not they've been enabled everywhere — that's the
-/// point of them.
-///
-/// Scanning every joined room instead would mean reading the state of hundreds
-/// of rooms to open a picker; the `emote_rooms` list exists precisely so we
-/// don't have to.
+/// Order (first pack wins on shortcode collision):
+/// 1. Personal packs (legacy `im.ponies.user_emotes` + personal pack rooms).
+/// 2. The active room's own packs (if any).
+/// 3. The active room's parent space(s)' packs — automatically available in
+///    every room inside a space.
+/// 4. Any other packs the user has enabled everywhere (`m.image_pack.rooms`).
 pub async fn available(core: &MatrixCore, room_id: Option<&RoomId>) -> Result<Vec<ImagePackDto>> {
     let enabled = emote_rooms(core).await?;
     let mut out = Vec::new();
 
-    if let Some(pack) = user_pack(core).await? {
-        out.push(to_dto(pack, None, None, true, true));
+    if let Some(pack) = user_pack(core).await?
+        && !pack.images.is_empty()
+    {
+        out.push(to_dto(pack, PackSource::User, None, None, None, true, true));
     }
 
-    // The room in front of the user first, then everything they carry around.
-    let mut rooms: Vec<String> = room_id.map(|id| id.to_string()).into_iter().collect();
+    // Build an ordered, deduplicated list of (room_id, include_all_packs_in_room).
+    let mut ordered: Vec<(String, bool)> = Vec::new();
+    let mut push_room = |id: String, include_all: bool| {
+        if let Some(existing) = ordered.iter_mut().find(|(r, _)| r == &id) {
+            existing.1 |= include_all;
+        } else {
+            ordered.push((id, include_all));
+        }
+    };
+
+    // 1. Personal pack rooms first so your own shortcodes win.
     for id in enabled.rooms.keys() {
-        if !rooms.contains(id) {
-            rooms.push(id.clone());
+        if let Ok(parsed) = RoomId::parse(id)
+            && let Ok(room) = core.room(&parsed)
+            && room_source(&room) == PackSource::Personal
+        {
+            push_room(id.clone(), false);
         }
     }
 
-    for room in rooms {
-        let Ok(parsed) = RoomId::parse(&room) else { continue };
+    // 2. Active room, then its parent spaces (all packs in them apply automatically).
+    if let Some(active) = room_id {
+        push_room(active.to_string(), true);
+        for space_id in ancestor_spaces(core, active).await {
+            push_room(space_id, true);
+        }
+    }
+
+    // 3. Any other rooms/spaces the user carries everywhere.
+    for id in enabled.rooms.keys() {
+        push_room(id.clone(), false);
+    }
+
+    for (room_id_str, include_all) in ordered {
+        let Ok(parsed) = RoomId::parse(&room_id_str) else { continue };
+        let Ok(room) = core.room(&parsed) else { continue };
+        let source = room_source(&room);
+        let room_name = (source != PackSource::Personal).then(|| room_display_name(&room));
         let can_edit = can_edit_packs(core, &parsed).await;
 
         for (state_key, pack) in room_packs(core, &parsed).await? {
+            if pack.images.is_empty() {
+                continue;
+            }
             let everywhere = enabled
                 .rooms
-                .get(&room)
+                .get(&room_id_str)
                 .is_some_and(|keys| keys.contains_key(&state_key));
 
-            out.push(to_dto(pack, Some(room.clone()), Some(state_key), everywhere, can_edit));
+            if !include_all && !everywhere {
+                continue;
+            }
+
+            out.push(to_dto(
+                pack,
+                source,
+                Some(room_id_str.clone()),
+                room_name.clone(),
+                Some(state_key),
+                everywhere,
+                can_edit,
+            ));
         }
     }
 
     Ok(out)
 }
 
-/// Every pack the settings screen should list.
+/// Every pack in a single room or space, plus whether this account may edit packs there.
+pub async fn for_room(core: &MatrixCore, room_id: &RoomId) -> Result<(Vec<ImagePackDto>, bool)> {
+    let enabled = emote_rooms(core).await?;
+    let can_edit = can_edit_packs(core, room_id).await;
+    let Ok(room) = core.room(&room_id.to_owned()) else {
+        return Ok((Vec::new(), false));
+    };
+
+    let source = room_source(&room);
+    let room_name = (source != PackSource::Personal).then(|| room_display_name(&room));
+    let room_id_str = room_id.to_string();
+    let mut out = Vec::new();
+
+    for (state_key, pack) in room_packs(core, room_id).await? {
+        let everywhere = enabled
+            .rooms
+            .get(&room_id_str)
+            .is_some_and(|keys| keys.contains_key(&state_key));
+
+        out.push(to_dto(
+            pack,
+            source,
+            Some(room_id_str.clone()),
+            room_name.clone(),
+            Some(state_key),
+            everywhere,
+            can_edit,
+        ));
+    }
+
+    out.sort_by(|a, b| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()));
+    Ok((out, can_edit))
+}
+
+/// Every pack the normal settings screen should list.
 ///
-/// Unlike [`available`], this walks every joined room, because the point of the
-/// screen is to show packs you *haven't* turned on yet. It's user-initiated and
-/// reads from the local store, so the cost lands where someone asked for it.
+/// Walks joined rooms to surface personal packs, packs from all joined spaces
+/// (so anyone in a space can toggle them on everywhere), and any existing room
+/// packs created by other clients.
 pub async fn all(core: &MatrixCore) -> Result<Vec<ImagePackDto>> {
     let enabled = emote_rooms(core).await?;
     let mut out = Vec::new();
 
-    out.push(match user_pack(core).await? {
-        Some(pack) => to_dto(pack, None, None, true, true),
-        // The personal pack is offered even when it doesn't exist yet — an
-        // empty card to drop images into is the way you make one.
-        None => to_dto(ImagePackContent::default(), None, None, true, true),
-    });
+    if let Some(pack) = user_pack(core).await?
+        && !pack.images.is_empty()
+    {
+        out.push(to_dto(pack, PackSource::User, None, None, None, true, true));
+    }
 
     for room in core.client.joined_rooms() {
         let room_id = room.room_id().to_string();
+        let source = room_source(&room);
+        let room_name = (source != PackSource::Personal).then(|| room_display_name(&room));
         let can_edit = can_edit_packs(core, room.room_id()).await;
 
         for (state_key, pack) in room_packs(core, room.room_id()).await? {
@@ -419,44 +552,39 @@ pub async fn all(core: &MatrixCore) -> Result<Vec<ImagePackDto>> {
                 .get(&room_id)
                 .is_some_and(|keys| keys.contains_key(&state_key));
 
-            out.push(to_dto(pack, Some(room_id.clone()), Some(state_key), everywhere, can_edit));
+            out.push(to_dto(
+                pack,
+                source,
+                Some(room_id.clone()),
+                room_name.clone(),
+                Some(state_key),
+                everywhere,
+                can_edit,
+            ));
         }
     }
+
+    out.sort_by(|a, b| {
+        let rank = |s: PackSource| match s {
+            PackSource::Personal => 0,
+            PackSource::User => 1,
+            PackSource::Space => 2,
+            PackSource::Room => 3,
+        };
+        rank(a.source)
+            .cmp(&rank(b.source))
+            .then_with(|| a.room_name.cmp(&b.room_name))
+            .then_with(|| a.display_name.to_lowercase().cmp(&b.display_name.to_lowercase()))
+    });
 
     Ok(out)
 }
 
-/// A room a new pack could go in.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PackRoomDto {
-    pub id: String,
-    pub name: String,
-}
-
-/// Rooms this account may write packs in, by name.
-///
-/// A pack has to live somewhere: the personal one is always available, and a
-/// shared one needs a room you have the power level to send state in.
-pub async fn editable_rooms(core: &MatrixCore) -> Result<Vec<PackRoomDto>> {
-    let mut out = Vec::new();
-
-    for room in core.client.joined_rooms() {
-        if room.is_space() || !can_edit_packs(core, room.room_id()).await {
-            continue;
-        }
-
-        out.push(PackRoomDto {
-            id: room.room_id().to_string(),
-            name: room
-                .cached_display_name()
-                .map(|n| n.to_string())
-                .unwrap_or_else(|| room.room_id().to_string()),
-        });
-    }
-
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(out)
+/// Remove a room/space pack by clearing its state event and turning off `everywhere`.
+pub async fn delete_pack(core: &MatrixCore, room_id: &RoomId, state_key: &str) -> Result<()> {
+    save_room_pack(core, room_id, state_key, ImagePackContent::default()).await?;
+    let _ = set_everywhere(core, room_id, state_key, false).await;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -875,7 +1003,9 @@ pub async fn can_edit_packs(core: &MatrixCore, room_id: &RoomId) -> bool {
 
 fn to_dto(
     content: ImagePackContent,
+    source: PackSource,
     room_id: Option<String>,
+    room_name: Option<String>,
     state_key: Option<String>,
     everywhere: bool,
     can_edit: bool,
@@ -891,15 +1021,17 @@ fn to_dto(
     let display_name = info
         .display_name
         .filter(|n| !n.trim().is_empty())
-        .unwrap_or_else(|| match &room_id {
-            Some(_) => "room pack".to_owned(),
-            None => "your emotes".to_owned(),
+        .unwrap_or_else(|| match source {
+            PackSource::User | PackSource::Personal => "your emotes".to_owned(),
+            PackSource::Space => room_name.clone().unwrap_or_else(|| "space pack".to_owned()),
+            PackSource::Room => room_name.clone().unwrap_or_else(|| "room pack".to_owned()),
         });
 
     ImagePackDto {
         id,
-        source: if room_id.is_some() { PackSource::Room } else { PackSource::User },
+        source,
         room_id,
+        room_name,
         state_key,
         display_name,
         avatar_url: info.avatar_url.filter(|url| url.starts_with("mxc://")),
@@ -1102,17 +1234,31 @@ mod tests {
 
     #[test]
     fn a_pack_with_no_name_gets_one() {
-        let dto = to_dto(ImagePackContent::default(), None, None, true, true);
+        let dto = to_dto(ImagePackContent::default(), PackSource::User, None, None, None, true, true);
         assert_eq!(dto.display_name, "your emotes");
 
         let dto = to_dto(
             ImagePackContent::default(),
+            PackSource::Room,
             Some("!r:veil.gg".to_owned()),
+            None,
             Some(String::new()),
             false,
             false,
         );
         assert_eq!(dto.display_name, "room pack");
         assert_eq!(dto.id, "!r:veil.gg|");
+
+        let dto = to_dto(
+            ImagePackContent::default(),
+            PackSource::Space,
+            Some("!s:veil.gg".to_owned()),
+            Some("My Space".to_owned()),
+            Some(String::new()),
+            false,
+            true,
+        );
+        assert_eq!(dto.display_name, "My Space");
+        assert_eq!(dto.source, PackSource::Space);
     }
 }

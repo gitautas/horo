@@ -34,6 +34,8 @@ media = [
   "dep:cpal",
   "dep:rubato",
   "dep:ringbuf",
+  "dep:windows",
+  "dep:libloading",
 ]
 # The horo-call binary: a terminal client for MatrixRTC calls.
 cli = ["media", "tokio/signal", "dep:tracing-subscriber", "dep:rpassword"]
@@ -132,3 +134,16 @@ required-features = ["media"]
 pkg-config = "0.3"
 # Finds MSBuild on Windows.
 cc = "1"
+
+# Hardware video codecs (Option 1: thin native OS backends).
+# macOS/iOS link VideoToolbox/CoreMedia/CoreVideo/CoreFoundation via build.rs.
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", optional = true, features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_System_Variant",
+  "Win32_Media_MediaFoundation",
+] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = { version = "0.8", optional = true }

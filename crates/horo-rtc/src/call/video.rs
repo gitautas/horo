@@ -14,12 +14,26 @@ use std::{
 
 use tokio::sync::mpsc;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::{
     Mid,
-    video::{Frame, Vp8Decoder, Vp8Encoder},
+    video::{Frame, VideoCodec, VideoEncoder, create_decoder, create_encoder},
 };
+
+pub(super) fn encode_codec_tag(codec: VideoCodec) -> u8 {
+    match codec {
+        VideoCodec::Vp8 => 0,
+        VideoCodec::H264 => 1,
+    }
+}
+
+pub(super) fn decode_codec_tag(tag: u8) -> VideoCodec {
+    match tag {
+        1 => VideoCodec::H264,
+        _ => VideoCodec::Vp8,
+    }
+}
 
 /// Encoding limits for an outgoing video feed (camera or screen share).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,9 +69,9 @@ pub enum Source {
     Screen,
 }
 
-/// What a feed hands the engine: which track, which simulcast layer, the
-/// RTP time and one encoded frame.
-pub(super) type VideoPacket = (Source, Option<&'static str>, u64, Vec<u8>);
+/// What a feed hands the engine: which track, which codec, which simulcast
+/// layer, the RTP time and one encoded frame.
+pub(super) type VideoPacket = (Source, VideoCodec, Option<&'static str>, u64, Vec<u8>);
 
 /// Where someone's shared screen is kept in [`Screens`], apart from their
 /// camera (which is under their identity).
@@ -65,16 +79,107 @@ pub fn screen_key(identity: &str) -> String {
     format!("{identity}/screen")
 }
 
-/// One of our video tracks on its way out: pictures in, VP8 frames to the
-/// engine. The camera goes three times over (a quarter, half and the
-/// whole picture: simulcast, so each viewer gets the size they show it
-/// at); a screen once, at a higher rate, as its text has to stay
+/// Live telemetry for one outgoing simulcast/screen encoder layer.
+#[derive(Debug, Clone)]
+pub struct EncoderLayerStats {
+    pub rid: Option<&'static str>,
+    pub codec: VideoCodec,
+    pub backend: &'static str,
+    pub hardware: bool,
+    pub width: u32,
+    pub height: u32,
+    pub target_bitrate_kbps: u32,
+    pub actual_bitrate_kbps: u32,
+    pub fps: f32,
+    pub frames_encoded: u64,
+    pub keyframes: u64,
+}
+
+/// Live telemetry for one outgoing [`VideoFeed`] (camera or screen).
+#[derive(Debug, Clone)]
+pub struct VideoFeedStats {
+    pub source: Source,
+    pub active: bool,
+    pub negotiated_codec: VideoCodec,
+    pub profile: VideoProfile,
+    pub layers: Vec<EncoderLayerStats>,
+}
+
+/// Live telemetry for one incoming remote video decoder.
+#[derive(Debug, Clone)]
+pub struct DecoderStats {
+    pub identity: String,
+    pub codec: VideoCodec,
+    pub backend: &'static str,
+    pub hardware: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+    pub frames_decoded: u64,
+    pub decode_errors: u64,
+}
+
+struct RateWindow {
+    window_start: Instant,
+    window_frames: u32,
+    window_bytes: u64,
+    last_fps: f32,
+    last_kbps: u32,
+    total_frames: u64,
+    total_keyframes: u64,
+}
+
+impl RateWindow {
+    fn new(now: Instant) -> Self {
+        Self { window_start: now, window_frames: 0, window_bytes: 0, last_fps: 0.0, last_kbps: 0, total_frames: 0, total_keyframes: 0 }
+    }
+
+    fn record(&mut self, now: Instant, bytes: usize, keyframe: bool) {
+        self.total_frames += 1;
+        if keyframe {
+            self.total_keyframes += 1;
+        }
+        self.window_frames += 1;
+        self.window_bytes += bytes as u64;
+        let elapsed = now.duration_since(self.window_start);
+        if elapsed >= Duration::from_secs(1) {
+            let secs = elapsed.as_secs_f32();
+            self.last_fps = self.window_frames as f32 / secs;
+            self.last_kbps = ((self.window_bytes as f64 * 8.0) / (f64::from(secs) * 1000.0)).round() as u32;
+            self.window_start = now;
+            self.window_frames = 0;
+            self.window_bytes = 0;
+        }
+    }
+
+    fn rates(&self, now: Instant) -> (f32, u32) {
+        let elapsed = now.duration_since(self.window_start);
+        if elapsed >= Duration::from_secs(2) && self.window_frames == 0 {
+            return (0.0, 0);
+        }
+        if self.last_fps > 0.0 || self.window_frames == 0 {
+            (self.last_fps, self.last_kbps)
+        } else {
+            let secs = elapsed.as_secs_f32().max(0.05);
+            (self.window_frames as f32 / secs, ((self.window_bytes as f64 * 8.0) / (f64::from(secs) * 1000.0)).round() as u32)
+        }
+    }
+}
+
+/// One of our video tracks on its way out: pictures in, H.264 (hardware) or
+/// VP8 frames to the engine. The camera goes three times over (a quarter,
+/// half and the whole picture: simulcast, so each viewer gets the size they
+/// show it at); a screen once, at a higher rate, as its text has to stay
 /// readable. Lives wherever the pictures arrive (the capture's thread).
 pub struct VideoFeed {
     source: Source,
     profile: VideoProfile,
     /// One encoder a layer, smallest first.
-    encoders: Vec<Option<Vp8Encoder>>,
+    encoders: Vec<Option<Box<dyn VideoEncoder>>>,
+    /// Per-layer encoding rate counters.
+    rates: Vec<RateWindow>,
+    /// Active outgoing codec (updated by the engine once SDP negotiates).
+    codec: Arc<AtomicU8>,
     started: Instant,
     last: Option<Instant>,
     /// Last wall-clock time a keyframe was forced, so slow encoders (< 30 fps)
@@ -95,12 +200,57 @@ impl VideoFeed {
         packets: mpsc::UnboundedSender<VideoPacket>,
         on: Arc<AtomicBool>,
         keyframe: Arc<AtomicBool>,
+        codec: Arc<AtomicU8>,
     ) -> VideoFeed {
         let layers = match source {
             Source::Camera => super::CAMERA_LAYERS.len(),
             Source::Screen => 1,
         };
-        VideoFeed { source, profile, encoders: (0..layers).map(|_| None).collect(), started: Instant::now(), last: None, last_keyframe: None, packets, on, keyframe }
+        let now = Instant::now();
+        VideoFeed {
+            source,
+            profile,
+            encoders: (0..layers).map(|_| None).collect(),
+            rates: (0..layers).map(|_| RateWindow::new(now)).collect(),
+            codec,
+            started: now,
+            last: None,
+            last_keyframe: None,
+            packets,
+            on,
+            keyframe,
+        }
+    }
+
+    /// Snapshot live encoder stats for the RTC debug view.
+    pub fn stats(&self) -> VideoFeedStats {
+        let now = Instant::now();
+        let active = self.on.load(Ordering::Relaxed);
+        let negotiated_codec = decode_codec_tag(self.codec.load(Ordering::Relaxed));
+        let mut layers = Vec::new();
+        for (i, slot) in self.encoders.iter().enumerate() {
+            let Some(enc) = slot else { continue };
+            let (width, height) = enc.size();
+            let rid = match self.source {
+                Source::Camera => super::CAMERA_LAYERS.get(i).copied(),
+                Source::Screen => None,
+            };
+            let (fps, actual_bitrate_kbps) = self.rates[i].rates(now);
+            layers.push(EncoderLayerStats {
+                rid,
+                codec: enc.codec(),
+                backend: enc.backend_name(),
+                hardware: enc.is_hardware(),
+                width,
+                height,
+                target_bitrate_kbps: self.bitrate(width, height),
+                actual_bitrate_kbps,
+                fps,
+                frames_encoded: self.rates[i].total_frames,
+                keyframes: self.rates[i].total_keyframes,
+            });
+        }
+        VideoFeedStats { source: self.source, active, negotiated_codec, profile: self.profile, layers }
     }
 
     /// The bitrate for a picture size, in proportion to a reference (with
@@ -140,12 +290,35 @@ impl VideoFeed {
             Source::Screen => vec![(frame, None)],
         };
         // All layers key together: a viewer switched between them needs one.
+        let desired_codec = decode_codec_tag(self.codec.load(Ordering::Relaxed));
         let periodic_key = self.last_keyframe.is_none_or(|at| now.duration_since(at) >= MAX_KEYFRAME_INTERVAL);
         let mut keyframe = self.keyframe.swap(false, Ordering::Relaxed) || self.encoders.iter().any(Option::is_none) || periodic_key;
         for (i, (layer, rid)) in layers.into_iter().enumerate() {
-            if self.encoders[i].as_ref().is_none_or(|e| e.size() != (layer.width, layer.height)) {
-                match Vp8Encoder::new(layer.width, layer.height, self.bitrate(layer.width, layer.height)) {
-                    Ok(encoder) => self.encoders[i] = Some(encoder),
+            if self.encoders[i]
+                .as_ref()
+                .is_none_or(|e| e.size() != (layer.width, layer.height) || e.codec() != desired_codec)
+            {
+                let bitrate = self.bitrate(layer.width, layer.height);
+                let created = create_encoder(desired_codec, layer.width, layer.height, bitrate).or_else(|e| {
+                    if desired_codec != VideoCodec::Vp8 {
+                        tracing::warn!("{:?} ({rid:?}): {e}; falling back to VP8", self.source);
+                        create_encoder(VideoCodec::Vp8, layer.width, layer.height, bitrate)
+                    } else {
+                        Err(e)
+                    }
+                });
+                match created {
+                    Ok(encoder) => {
+                        tracing::info!(
+                            "{:?} ({rid:?}): {} {}x{} @ {bitrate} kbps (hardware={})",
+                            self.source,
+                            encoder.codec(),
+                            layer.width,
+                            layer.height,
+                            encoder.is_hardware()
+                        );
+                        self.encoders[i] = Some(encoder);
+                    }
                     Err(e) => {
                         tracing::warn!("{:?} ({rid:?}): {e}", self.source);
                         continue;
@@ -154,10 +327,12 @@ impl VideoFeed {
                 keyframe = true;
             }
             let Some(encoder) = &mut self.encoders[i] else { continue };
+            let codec = encoder.codec();
             match encoder.encode(layer, elapsed.as_millis() as i64, keyframe) {
                 Ok(packets) => {
                     for packet in packets {
-                        let _ = self.packets.send((self.source, rid, rtp, packet.data));
+                        self.rates[i].record(now, packet.data.len(), packet.keyframe);
+                        let _ = self.packets.send((self.source, codec, rid, rtp, packet.data));
                     }
                 }
                 Err(e) => tracing::warn!("{:?} ({rid:?}): {e}", self.source),
@@ -185,32 +360,54 @@ pub struct Picture {
     pub seq: u64,
 }
 
-/// The newest picture from each person's camera, by identity. Cheap to
-/// clone; read from any thread.
+/// The newest picture from each person's camera, by identity, plus live
+/// decoder telemetry for the RTC debug view. Cheap to clone; read from any thread.
 #[derive(Clone, Default)]
-pub struct Screens(Arc<Mutex<HashMap<String, Picture>>>);
+pub struct Screens {
+    pictures: Arc<Mutex<HashMap<String, Picture>>>,
+    decoders: Arc<Mutex<HashMap<String, DecoderStats>>>,
+}
 
 impl Screens {
     pub fn get(&self, identity: &str) -> Option<Picture> {
-        self.0.lock().ok()?.get(identity).cloned()
+        self.pictures.lock().ok()?.get(identity).cloned()
     }
 
     pub fn set(&self, identity: &str, frame: Frame) {
         static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        if let Ok(mut map) = self.0.lock() {
+        if let Ok(mut map) = self.pictures.lock() {
             let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
             map.insert(identity.to_owned(), Picture { frame: Arc::new(frame), seq });
         }
     }
 
+    pub(super) fn set_decoder_stats(&self, identity: &str, stats: DecoderStats) {
+        if let Ok(mut map) = self.decoders.lock() {
+            map.insert(identity.to_owned(), stats);
+        }
+    }
+
+    /// Snapshot live decoder telemetry for all active remote video tracks.
+    pub fn decoder_stats(&self) -> Vec<DecoderStats> {
+        let mut out: Vec<DecoderStats> = self.decoders.lock().map(|m| m.values().cloned().collect()).unwrap_or_default();
+        out.sort_by(|a, b| a.identity.cmp(&b.identity));
+        out
+    }
+
     pub fn remove(&self, identity: &str) {
-        if let Ok(mut map) = self.0.lock() {
+        if let Ok(mut map) = self.pictures.lock() {
+            map.remove(identity);
+        }
+        if let Ok(mut map) = self.decoders.lock() {
             map.remove(identity);
         }
     }
 
     pub(super) fn clear(&self) {
-        if let Ok(mut map) = self.0.lock() {
+        if let Ok(mut map) = self.pictures.lock() {
+            map.clear();
+        }
+        if let Ok(mut map) = self.decoders.lock() {
             map.clear();
         }
     }
@@ -240,6 +437,7 @@ pub fn owners(sdp: &str) -> HashMap<String, (String, String)> {
 struct Track {
     /// Whose it is.
     identity: String,
+    codec: VideoCodec,
     frames: std_mpsc::Sender<Arc<[u8]>>,
     /// Waiting for a keyframe: nothing decodes until one comes.
     awaiting_key: bool,
@@ -262,16 +460,17 @@ impl Receiver {
 
     /// One frame from `mid`, sent by `identity`. Returns whether a
     /// keyframe should be asked for now.
-    pub fn frame(&mut self, mid: Mid, identity: &str, data: Arc<[u8]>, keyframe: bool, contiguous: bool) -> bool {
+    pub fn frame(&mut self, mid: Mid, codec: VideoCodec, identity: &str, data: Arc<[u8]>, keyframe: bool, contiguous: bool) -> bool {
         let now = Instant::now();
         let broken = self.broken.clone();
         let screens = self.screens.clone();
-        if self.tracks.get(&mid).is_some_and(|t| t.identity != identity) {
+        if self.tracks.get(&mid).is_some_and(|t| t.identity != identity || t.codec != codec) {
             self.tracks.remove(&mid);
         }
         let track = self.tracks.entry(mid).or_insert_with(|| Track {
             identity: identity.to_owned(),
-            frames: spawn_decoder(mid, identity.to_owned(), screens, broken),
+            codec,
+            frames: spawn_decoder(mid, codec, identity.to_owned(), screens, broken),
             awaiting_key: true,
             last_request: None,
         });
@@ -327,31 +526,51 @@ impl Receiver {
 
 /// A thread decoding one track's frames in order, ending when the track
 /// is dropped.
-fn spawn_decoder(mid: Mid, identity: String, screens: Screens, broken: mpsc::UnboundedSender<Mid>) -> std_mpsc::Sender<Arc<[u8]>> {
+fn spawn_decoder(mid: Mid, codec: VideoCodec, identity: String, screens: Screens, broken: mpsc::UnboundedSender<Mid>) -> std_mpsc::Sender<Arc<[u8]>> {
     let (tx, rx) = std_mpsc::channel::<Arc<[u8]>>();
     std::thread::Builder::new()
-        .name(format!("vp8 {identity}"))
+        .name(format!("{codec} {identity}"))
         .spawn(move || {
-            let mut decoder = match Vp8Decoder::new() {
+            let mut decoder = match create_decoder(codec) {
                 Ok(d) => d,
                 Err(e) => {
-                    tracing::warn!("{identity}: no VP8 decoder: {e}");
+                    tracing::warn!("{identity}: no {codec} decoder: {e}");
                     return;
                 }
             };
             let mut size = (0, 0);
+            let mut rate = RateWindow::new(Instant::now());
+            let mut decode_errors = 0u64;
             while let Ok(data) = rx.recv() {
                 match decoder.decode(&data) {
                     Ok(Some(frame)) => {
+                        let now = Instant::now();
+                        rate.record(now, data.len(), false);
                         // Which layer the server sends shows as a size change.
                         if size != (frame.width, frame.height) {
                             size = (frame.width, frame.height);
-                            tracing::info!("{identity}: receiving {}x{}", size.0, size.1);
+                            tracing::info!("{identity}: receiving {}x{} ({codec}, hardware={})", size.0, size.1, decoder.is_hardware());
                         }
+                        let (fps, _) = rate.rates(now);
+                        screens.set_decoder_stats(
+                            &identity,
+                            DecoderStats {
+                                identity: identity.clone(),
+                                codec,
+                                backend: decoder.backend_name(),
+                                hardware: decoder.is_hardware(),
+                                width: frame.width,
+                                height: frame.height,
+                                fps,
+                                frames_decoded: rate.total_frames,
+                                decode_errors,
+                            },
+                        );
                         screens.set(&identity, frame)
                     }
                     Ok(None) => {}
                     Err(e) => {
+                        decode_errors += 1;
                         tracing::debug!("{identity}: {e}");
                         let _ = broken.send(mid);
                     }

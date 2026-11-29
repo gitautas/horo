@@ -1,7 +1,6 @@
-//! Settings' emotes & stickers section, as PackSettings.tsx: every pack
-//! you can see, editable where you may (rename it, carry it everywhere,
-//! add images, change an image's shortcode or what it's for, remove it),
-//! and making a new pack, of your own or in a room.
+//! Emotes & stickers settings — used in both User Settings (personal packs +
+//! packs shared by your spaces) and Space Settings (packs belonging to one
+//! space, automatically available in every room inside that space).
 //!
 //! Every change is one edit horo-core applies to what the server has now
 //! (read, change one thing, write back), then the list is read again, and
@@ -27,7 +26,7 @@ use gpui_component::{
     v_flex,
 };
 use horo_core::matrix::{
-    packs::{self as core_packs, ImagePackDto, PackEdit, PackImageDto, PackRoomDto, PackSource, PackTarget},
+    packs::{self as core_packs, ImagePackDto, PackEdit, PackImageDto, PackSource, PackTarget},
     profile,
 };
 
@@ -44,20 +43,28 @@ use crate::{
     },
 };
 
+#[derive(Clone)]
+enum PackMode {
+    /// Normal settings: personal packs + packs from your spaces (and any legacy room packs).
+    Personal,
+    /// Space settings: packs stored on this space room.
+    Space { space_id: String, space_name: String },
+}
+
 pub struct PackSettings {
     store: Entity<Store>,
+    mode: PackMode,
     /// `None` until first read.
     packs: Option<Vec<ImagePackDto>>,
-    rooms: Vec<PackRoomDto>,
+    /// In `Space` mode, whether this account may create/edit packs in the space.
+    can_edit_space: bool,
     busy: bool,
     error: Option<SharedString>,
     /// Each editable pack's name field, by pack id.
     names: HashMap<String, Entity<InputState>>,
     /// The image open for editing: (pack id, shortcode) and its field.
     editing: Option<(String, String, Entity<InputState>)>,
-    new_mine: Entity<InputState>,
-    new_room_name: Entity<InputState>,
-    new_room: Option<String>,
+    new_pack_name: Entity<InputState>,
 }
 
 fn target_of(pack: &ImagePackDto) -> PackTarget {
@@ -65,48 +72,62 @@ fn target_of(pack: &ImagePackDto) -> PackTarget {
 }
 
 impl PackSettings {
+    /// Normal settings view: personal packs + packs from your spaces.
     pub fn new(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> PackSettings {
-        let new_mine = cx.new(|cx| InputState::new(window, cx).placeholder("pack name"));
-        let new_room_name = cx.new(|cx| InputState::new(window, cx).placeholder("pack name"));
-        for input in [&new_mine, &new_room_name] {
-            cx.subscribe(input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
-        }
+        Self::with_mode(store, PackMode::Personal, window, cx)
+    }
+
+    /// Space settings view: packs stored on a single space room.
+    pub fn for_space(store: Entity<Store>, space_id: String, space_name: String, window: &mut Window, cx: &mut Context<Self>) -> PackSettings {
+        Self::with_mode(store, PackMode::Space { space_id, space_name }, window, cx)
+    }
+
+    fn with_mode(store: Entity<Store>, mode: PackMode, window: &mut Window, cx: &mut Context<Self>) -> PackSettings {
+        let new_pack_name = cx.new(|cx| InputState::new(window, cx).placeholder("pack name"));
+        cx.subscribe(&new_pack_name, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         let settings = PackSettings {
             store,
+            mode,
             packs: None,
-            rooms: Vec::new(),
+            can_edit_space: false,
             busy: false,
             error: None,
             names: HashMap::new(),
             editing: None,
-            new_mine,
-            new_room_name,
-            new_room: None,
+            new_pack_name,
         };
         settings.refresh(window, cx);
         settings
     }
 
-    /// Read every pack and the rooms a pack could go in.
+    /// Read packs for the current mode.
     fn refresh(&self, window: &mut Window, cx: &mut Context<Self>) {
         let backend = Backend::global(cx);
+        let mode = self.mode.clone();
         let task = backend.run({
             let state = backend.state.clone();
             async move {
                 let core = state.core().await?;
-                let all = core_packs::all(&core).await?;
-                let rooms = core_packs::editable_rooms(&core).await?;
-                Ok::<_, horo_core::Error>((all, rooms))
+                match mode {
+                    PackMode::Personal => {
+                        let all = core_packs::all(&core).await?;
+                        Ok::<_, horo_core::Error>((all, true))
+                    }
+                    PackMode::Space { space_id, .. } => {
+                        let room_id = matrix_sdk::ruma::RoomId::parse(&space_id)?;
+                        core_packs::for_room(&core, &room_id).await
+                    }
+                }
             }
         });
         cx.spawn_in(window, async move |this, cx| {
             let outcome = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 match outcome {
-                    Ok(Ok((all, rooms))) => {
+                    Ok(Ok((all, can_edit_space))) => {
                         this.sync_names(&all, window, cx);
                         this.packs = Some(all);
-                        this.rooms = rooms;
+                        this.can_edit_space = can_edit_space;
                     }
                     Ok(Err(e)) => this.fail(e.to_string(), cx),
                     Err(e) => this.fail(e.to_string(), cx),
@@ -132,7 +153,9 @@ impl PackSettings {
         for pack in all.iter().filter(|p| p.can_edit) {
             match self.names.get(&pack.id) {
                 Some(field) => {
-                    if field.read(cx).value() != pack.display_name.as_str() && !gpui::Focusable::focus_handle(field.read(cx), cx).is_focused(window) {
+                    if field.read(cx).value() != pack.display_name.as_str()
+                        && !gpui::Focusable::focus_handle(field.read(cx), cx).is_focused(window)
+                    {
                         let name = pack.display_name.clone();
                         field.update(cx, |f, cx| f.set_value(name, window, cx));
                     }
@@ -217,28 +240,30 @@ impl PackSettings {
             let Ok(Ok(Some(paths))) = picked.await else { return };
             let paths: Vec<String> = paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
             let _ = this.update_in(cx, |this, window, cx| {
-                this.run(window, cx, move |core| Box::pin(async move {
-                    let core = &*core;
-                    for path in paths {
-                        let url = profile::upload_media(core, &path).await?;
-                        // Other clients size stickers by these; nobody wants
-                        // to type them in.
-                        let size = imagesize::size(&path).ok();
-                        let edit = PackEdit::PutImage {
-                            shortcode: packs::shortcode_from_path(&path),
-                            url,
-                            body: None,
-                            is_emoticon: true,
-                            is_sticker: true,
-                            width: size.as_ref().map(|s| s.width as u32),
-                            height: size.as_ref().map(|s| s.height as u32),
-                            size: std::fs::metadata(&path).ok().map(|m| m.len()),
-                            mimetype: packs::mime_from_path(&path),
-                        };
-                        core_packs::edit(core, target.clone(), edit).await?;
-                    }
-                    Ok(())
-                }));
+                this.run(window, cx, move |core| {
+                    Box::pin(async move {
+                        let core = &*core;
+                        for path in paths {
+                            let url = profile::upload_media(core, &path).await?;
+                            // Other clients size stickers by these; nobody wants
+                            // to type them in.
+                            let size = imagesize::size(&path).ok();
+                            let edit = PackEdit::PutImage {
+                                shortcode: packs::shortcode_from_path(&path),
+                                url,
+                                body: None,
+                                is_emoticon: true,
+                                is_sticker: true,
+                                width: size.as_ref().map(|s| s.width as u32),
+                                height: size.as_ref().map(|s| s.height as u32),
+                                size: std::fs::metadata(&path).ok().map(|m| m.len()),
+                                mimetype: packs::mime_from_path(&path),
+                            };
+                            core_packs::edit(core, target.clone(), edit).await?;
+                        }
+                        Ok(())
+                    })
+                });
             });
         })
         .detach();
@@ -341,33 +366,78 @@ impl PackSettings {
             .into_any_element()
     }
 
-    fn pack_card(&mut self, pack: &ImagePackDto, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn pack_card(&mut self, pack: &ImagePackDto, show_origin: bool, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let locked = !pack.can_edit;
+        let is_personal = matches!(pack.source, PackSource::User | PackSource::Personal);
         let title: AnyElement = match self.names.get(&pack.id).filter(|_| !locked) {
-            Some(field) => well(palette).flex_1().py(space(6.)).font_weight(FontWeight::BOLD).child(div().flex_1().child(Input::new(field).appearance(false))).into_any_element(),
-            None => div().flex_1().font_family(palette.heading_font.clone()).font_weight(FontWeight::BOLD).text_size(heading(15.)).child(pack.display_name.clone()).into_any_element(),
+            Some(field) => well(palette)
+                .flex_1()
+                .py(space(6.))
+                .font_weight(FontWeight::BOLD)
+                .child(div().flex_1().child(Input::new(field).appearance(false)))
+                .into_any_element(),
+            None => div()
+                .flex_1()
+                .font_family(palette.heading_font.clone())
+                .font_weight(FontWeight::BOLD)
+                .text_size(heading(15.))
+                .child(pack.display_name.clone())
+                .into_any_element(),
         };
-        let everywhere = (pack.source == PackSource::Room).then(|| {
+
+        let everywhere = (!is_personal).then(|| {
             let (room, key, on) = (pack.room_id.clone().unwrap_or_default(), pack.state_key.clone().unwrap_or_default(), pack.everywhere);
             h_flex()
                 .gap(space(8.))
                 .child(div().text_size(text(12.)).text_color(palette.text_tertiary).child("use everywhere"))
-                .child(Switch::new(SharedString::from(format!("everywhere-{}", pack.id))).checked(on).on_click(cx.listener(move |this, checked: &bool, window, cx| {
-                    let (room, key, on) = (room.clone(), key.clone(), *checked);
-                    this.run(window, cx, move |core| Box::pin(async move {
-                        let room = matrix_sdk::ruma::RoomId::parse(&room)?;
-                        core_packs::set_everywhere(&core, &room, &key, on).await
-                    }));
-                })))
+                .child(
+                    Switch::new(SharedString::from(format!("everywhere-{}", pack.id)))
+                        .checked(on)
+                        .on_click(cx.listener(move |this, checked: &bool, window, cx| {
+                            let (room, key, on) = (room.clone(), key.clone(), *checked);
+                            this.run(window, cx, move |core| {
+                                Box::pin(async move {
+                                    let room = matrix_sdk::ruma::RoomId::parse(&room)?;
+                                    core_packs::set_everywhere(&core, &room, &key, on).await
+                                })
+                            });
+                        })),
+                )
         });
-        let note = (pack.source == PackSource::Room).then(|| {
-            let whose = if locked {
-                "you can use this pack, but you can't change it — that needs permission to send state in that room."
-            } else {
-                "shared with everyone in that room."
-            };
-            let reach = if pack.everywhere { "on in every room." } else { "on in that room only, until you turn it on everywhere." };
-            div().mt(zpx(-8.)).mb(zpx(12.)).text_size(text(12.)).line_height(gpui::relative(1.5)).text_color(palette.text_tertiary).child(format!("{whose} {reach}"))
+
+        let note_text: Option<String> = match pack.source {
+            PackSource::User | PackSource::Personal => Some("yours — available in every room and space.".to_owned()),
+            PackSource::Space => {
+                let origin = if show_origin {
+                    pack.room_name.as_deref().map(|n| format!("from {n}. ")).unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let reach = if pack.everywhere {
+                    "on in every room and space."
+                } else {
+                    "available in all rooms in this space; turn on \"use everywhere\" to carry it elsewhere."
+                };
+                Some(format!("{origin}{reach}"))
+            }
+            PackSource::Room => {
+                let origin = pack.room_name.as_deref().map(|n| format!("in {n}. ")).unwrap_or_default();
+                let reach = if pack.everywhere {
+                    "on in every room."
+                } else {
+                    "on in that room only, until you turn it on everywhere."
+                };
+                Some(format!("{origin}{reach}"))
+            }
+        };
+        let note = note_text.map(|msg| {
+            div()
+                .mt(zpx(-8.))
+                .mb(zpx(12.))
+                .text_size(text(12.))
+                .line_height(gpui::relative(1.5))
+                .text_color(palette.text_tertiary)
+                .child(msg)
         });
 
         let editing = self.editing.clone().filter(|(p, _, _)| *p == pack.id);
@@ -386,7 +456,13 @@ impl PackSettings {
                     .justify_center()
                     .rounded(corner(14.))
                     .border_1()
-                    .map(|d| if on { d.bg(Hsla { a: 0.16, ..palette.accent }).border_color(palette.accent) } else { d.bg(palette.inset).border_color(palette.border_subtle) })
+                    .map(|d| {
+                        if on {
+                            d.bg(Hsla { a: 0.16, ..palette.accent }).border_color(palette.accent)
+                        } else {
+                            d.bg(palette.inset).border_color(palette.border_subtle)
+                        }
+                    })
                     .when(!locked, |d| d.cursor_pointer())
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!(":{code}:")).build(window, cx))
                     .child(face)
@@ -399,6 +475,28 @@ impl PackSettings {
         });
         let target = target_of(pack);
         let busy = self.busy;
+        let can_delete = !locked && pack.room_id.is_some() && pack.state_key.is_some();
+        let delete_btn = can_delete.then(|| {
+            let (room, key) = (pack.room_id.clone().unwrap_or_default(), pack.state_key.clone().unwrap_or_default());
+            let pack_name = pack.display_name.clone();
+            div()
+                .id(SharedString::from(format!("del-pack-{}", pack.id)))
+                .p(space(6.))
+                .rounded(corner(8.))
+                .cursor_pointer()
+                .hover(|d| d.bg(Hsla { a: 0.12, ..palette.danger }))
+                .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(format!("delete pack \"{pack_name}\"")).build(window, cx))
+                .child(icon("icons/trash.svg").size(zpx(15.)).text_color(palette.danger))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let (room, key) = (room.clone(), key.clone());
+                    this.run(window, cx, move |core| {
+                        Box::pin(async move {
+                            let room = matrix_sdk::ruma::RoomId::parse(&room)?;
+                            core_packs::delete_pack(&core, &room, &key).await
+                        })
+                    });
+                }))
+        });
 
         v_flex()
             .p(space(16.))
@@ -410,14 +508,25 @@ impl PackSettings {
                 h_flex()
                     .gap(space(10.))
                     .mb(zpx(14.))
-                    .child(icon(if pack.source == PackSource::User { "icons/circle-user.svg" } else { "icons/users.svg" }).size(zpx(17.)).text_color(palette.accent))
+                    .child(
+                        icon(if is_personal { "icons/circle-user.svg" } else { "icons/users.svg" })
+                            .size(zpx(17.))
+                            .text_color(palette.accent),
+                    )
                     .child(title)
                     .children(everywhere),
             )
             .children(note)
             .map(|d| {
                 if pack.images.is_empty() {
-                    d.child(div().pb(space(12.)).pt(space(4.)).text_size(text(13.)).text_color(palette.text_tertiary).child("nothing in here yet~"))
+                    d.child(
+                        div()
+                            .pb(space(12.))
+                            .pt(space(4.))
+                            .text_size(text(13.))
+                            .text_color(palette.text_tertiary)
+                            .child("nothing in here yet~"),
+                    )
                 } else {
                     d.child(grid)
                 }
@@ -425,119 +534,256 @@ impl PackSettings {
             .children(editor)
             .when(!locked, |d| {
                 d.child(
-                    h_flex().child(
-                        Button::new(SharedString::from(format!("add-{}", pack.id)))
-                            .ghost()
-                            .small()
-                            .label("+ add images")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, window, cx| this.add_images(target.clone(), window, cx))),
-                    ),
+                    h_flex()
+                        .justify_between()
+                        .child(
+                            Button::new(SharedString::from(format!("add-{}", pack.id)))
+                                .ghost()
+                                .small()
+                                .label("+ add images")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| this.add_images(target.clone(), window, cx))),
+                        )
+                        .children(delete_btn),
                 )
             })
             .into_any_element()
     }
 
-    fn new_pack(&mut self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let card = || v_flex().p(space(16.)).rounded(corner(20.)).bg(palette.card).border_1().border_color(palette.border_subtle);
-        let hint = |words: &'static str| div().mt(zpx(10.)).text_size(text(12.)).line_height(gpui::relative(1.5)).text_color(palette.text_tertiary).child(words);
-        let mine_ready = !self.new_mine.read(cx).value().trim().is_empty() && !self.busy;
-        let mine = card()
-            .child(label(palette, "NEW PACK OF YOUR OWN"))
-            .child(
-                h_flex()
-                    .gap(space(8.))
-                    .child(well(palette).flex_1().child(div().flex_1().child(Input::new(&self.new_mine).appearance(false))))
-                    .child(accent_button("new-mine", "make it~", mine_ready, false, palette).on_click(cx.listener(move |this, _, window, cx| {
-                        let name = this.new_mine.read(cx).value().trim().to_owned();
-                        if name.is_empty() || this.busy {
-                            return;
-                        }
-                        this.new_mine.update(cx, |f, cx| f.set_value("", window, cx));
-                        this.run(window, cx, move |core| Box::pin(async move { core_packs::create_personal_pack(&core, &name).await.map(|_| ()) }));
-                    }))),
-            )
-            .child(hint("as many as you like. each one gets a private room to live in — matrix keeps packs in rooms — and is turned on everywhere straight away."));
+    fn new_pack_card(&mut self, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ready = !self.new_pack_name.read(cx).value().trim().is_empty() && !self.busy;
+        let card = || {
+            v_flex()
+                .p(space(16.))
+                .rounded(corner(20.))
+                .bg(palette.card)
+                .border_1()
+                .border_color(palette.border_subtle)
+        };
+        let hint = |words: String| {
+            div()
+                .mt(zpx(10.))
+                .text_size(text(12.))
+                .line_height(gpui::relative(1.5))
+                .text_color(palette.text_tertiary)
+                .child(words)
+        };
 
-        let in_room = (!self.rooms.is_empty()).then(|| {
-            let chosen = self.new_room.clone();
-            let ready = chosen.is_some() && !self.new_room_name.read(cx).value().trim().is_empty() && !self.busy;
-            let mut chips = h_flex().flex_wrap().gap(space(6.)).mb(zpx(10.));
-            for room in &self.rooms {
-                let on = chosen.as_deref() == Some(room.id.as_str());
-                let id = room.id.clone();
-                chips = chips.child(
-                    div()
-                        .id(SharedString::from(format!("pack-room-{}", room.id)))
-                        .px(space(11.))
-                        .py(space(5.))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .text_size(text(12.))
-                        .border_1()
-                        .map(|d| if on { d.bg(palette.accent).text_color(palette.text_on_accent).border_color(palette.accent) } else { d.text_color(palette.text_secondary).border_color(palette.border_subtle) })
-                        .child(room.name.clone())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.new_room = Some(id.clone());
-                            cx.notify();
-                        })),
-                );
-            }
-            card()
-                .child(label(palette, "NEW PACK IN A ROOM"))
-                .child(chips)
-                .child(
-                    h_flex()
-                        .gap(space(8.))
-                        .child(well(palette).flex_1().child(div().flex_1().child(Input::new(&self.new_room_name).appearance(false))))
-                        .child(accent_button("new-room-pack", "make it~", ready, false, palette).on_click(cx.listener(move |this, _, window, cx| {
-                            let name = this.new_room_name.read(cx).value().trim().to_owned();
-                            let Some(room) = this.new_room.clone().filter(|_| !name.is_empty() && !this.busy) else { return };
-                            this.new_room_name.update(cx, |f, cx| f.set_value("", window, cx));
-                            // The state key tells packs in one room apart;
-                            // made from the name so it reads in a dump.
-                            let target = PackTarget { room_id: Some(room), state_key: Some(packs::state_key_for(&name)) };
-                            this.run_edit(target, PackEdit::SetName { name }, window, cx);
-                        }))),
+        match &self.mode {
+            PackMode::Personal => Some(
+                card()
+                    .child(label(palette, "NEW PERSONAL PACK"))
+                    .child(
+                        h_flex()
+                            .gap(space(8.))
+                            .child(well(palette).flex_1().child(div().flex_1().child(Input::new(&self.new_pack_name).appearance(false))))
+                            .child(accent_button("new-personal-pack", "make it~", ready, false, palette).on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    let name = this.new_pack_name.read(cx).value().trim().to_owned();
+                                    if name.is_empty() || this.busy {
+                                        return;
+                                    }
+                                    this.new_pack_name.update(cx, |f, cx| f.set_value("", window, cx));
+                                    this.run(window, cx, move |core| {
+                                        Box::pin(async move { core_packs::create_personal_pack(&core, &name).await.map(|_| ()) })
+                                    });
+                                },
+                            ))),
+                    )
+                    .child(hint(
+                        "make as many personal packs as you like — they're available everywhere you chat.".to_owned(),
+                    ))
+                    .into_any_element(),
+            ),
+            PackMode::Space { space_id, space_name } => {
+                if !self.can_edit_space {
+                    return None;
+                }
+                let space_id = space_id.clone();
+                let space_name = space_name.clone();
+                Some(
+                    card()
+                        .child(label(palette, "NEW PACK IN THIS SPACE"))
+                        .child(
+                            h_flex()
+                                .gap(space(8.))
+                                .child(well(palette).flex_1().child(div().flex_1().child(Input::new(&self.new_pack_name).appearance(false))))
+                                .child(accent_button("new-space-pack", "make it~", ready, false, palette).on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        let name = this.new_pack_name.read(cx).value().trim().to_owned();
+                                        if name.is_empty() || this.busy {
+                                            return;
+                                        }
+                                        this.new_pack_name.update(cx, |f, cx| f.set_value("", window, cx));
+                                        let target = PackTarget {
+                                            room_id: Some(space_id.clone()),
+                                            state_key: Some(packs::state_key_for(&name)),
+                                        };
+                                        this.run_edit(target, PackEdit::SetName { name }, window, cx);
+                                    },
+                                ))),
+                        )
+                        .child(hint(format!(
+                            "everyone in {space_name} gets these in every room inside the space, and can also carry them everywhere."
+                        )))
+                        .into_any_element(),
                 )
-                .child(hint("everyone in the room gets these, and other matrix clients can read them too."))
-        });
-        v_flex().gap(space(12.)).child(mine).children(in_room).into_any_element()
+            }
+        }
     }
 }
 
 impl Render for PackSettings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = cx.global::<Palette>().clone();
-        let heading_el = div().pt_2().font_family(palette.heading_font.clone()).text_size(zpx(22.)).font_weight(FontWeight::SEMIBOLD).child("emotes & stickers");
+        let heading_el = div()
+            .pt_2()
+            .font_family(palette.heading_font.clone())
+            .text_size(zpx(22.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child("emotes & stickers");
+
         let Some(all) = self.packs.clone() else {
-            return v_flex().gap(space(12.)).child(heading_el).child(div().py(space(40.)).text_center().text_color(palette.text_tertiary).child("loading…")).into_any_element();
+            return v_flex()
+                .gap(space(12.))
+                .child(heading_el)
+                .child(div().py(space(40.)).text_center().text_color(palette.text_tertiary).child("loading…"))
+                .into_any_element();
         };
-        // The MSC's one personal pack only exists on accounts an older client
-        // made one for; shown when it has something in it, never offered.
-        let legacy = all.iter().find(|p| p.source == PackSource::User && !p.images.is_empty()).cloned();
-        let rooms: Vec<ImagePackDto> = all.iter().filter(|p| p.source == PackSource::Room).cloned().collect();
-        let mut cards: Vec<AnyElement> = Vec::new();
-        for pack in rooms.iter().chain(legacy.iter()) {
-            cards.push(self.pack_card(pack, &palette, cx));
-        }
-        let empty = cards.is_empty().then(|| {
-            v_flex().p(space(16.)).rounded(corner(20.)).bg(palette.card).border_1().border_color(palette.border_subtle).child(
-                div()
-                    .text_size(text(13.))
-                    .line_height(gpui::relative(1.55))
+
+        let error_el = self.error.clone().map(|e| div().text_size(text(12.5)).text_color(palette.danger).child(e));
+
+        match &self.mode {
+            PackMode::Space { space_name, .. } => {
+                let subtitle = div()
+                    .mt(zpx(-4.))
+                    .text_size(text(12.5))
+                    .line_height(gpui::relative(1.5))
                     .text_color(palette.text_secondary)
-                    .child("no packs yet. make as many as you like — one for your own images, or one in a room to share with everyone in it."),
-            )
-        });
-        let new_pack = self.new_pack(&palette, cx);
-        v_flex()
-            .gap(space(12.))
-            .child(heading_el)
-            .children(self.error.clone().map(|e| div().text_size(text(12.5)).text_color(palette.danger).child(e)))
-            .children(empty)
-            .children(cards)
-            .child(new_pack)
-            .into_any_element()
+                    .child(format!(
+                        "custom emotes & stickers for {space_name}. automatically available in every room in this space."
+                    ));
+
+                let mut cards: Vec<AnyElement> = Vec::new();
+                for pack in &all {
+                    cards.push(self.pack_card(pack, false, &palette, cx));
+                }
+
+                let empty = cards.is_empty().then(|| {
+                    let msg = if self.can_edit_space {
+                        "no packs in this space yet. make one below and drop in some images~"
+                    } else {
+                        "no packs in this space yet. ask a space moderator to add some~"
+                    };
+                    v_flex()
+                        .p(space(16.))
+                        .rounded(corner(20.))
+                        .bg(palette.card)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(div().text_size(text(13.)).line_height(gpui::relative(1.55)).text_color(palette.text_secondary).child(msg))
+                });
+
+                let new_pack = self.new_pack_card(&palette, cx);
+                v_flex()
+                    .gap(space(12.))
+                    .child(heading_el)
+                    .child(subtitle)
+                    .children(error_el)
+                    .children(empty)
+                    .children(cards)
+                    .children(new_pack)
+                    .into_any_element()
+            }
+
+            PackMode::Personal => {
+                let personal: Vec<ImagePackDto> = all
+                    .iter()
+                    .filter(|p| matches!(p.source, PackSource::Personal | PackSource::User))
+                    .cloned()
+                    .collect();
+                let space_packs: Vec<ImagePackDto> = all.iter().filter(|p| p.source == PackSource::Space).cloned().collect();
+                let room_packs: Vec<ImagePackDto> = all.iter().filter(|p| p.source == PackSource::Room).cloned().collect();
+
+                let mut personal_cards: Vec<AnyElement> = Vec::new();
+                for pack in &personal {
+                    personal_cards.push(self.pack_card(pack, false, &palette, cx));
+                }
+
+                let mut space_cards: Vec<AnyElement> = Vec::new();
+                for pack in &space_packs {
+                    space_cards.push(self.pack_card(pack, true, &palette, cx));
+                }
+
+                let mut room_cards: Vec<AnyElement> = Vec::new();
+                for pack in &room_packs {
+                    room_cards.push(self.pack_card(pack, true, &palette, cx));
+                }
+
+                let personal_empty = personal_cards.is_empty().then(|| {
+                    v_flex()
+                        .p(space(16.))
+                        .rounded(corner(20.))
+                        .bg(palette.card)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .child(
+                            div()
+                                .text_size(text(13.))
+                                .line_height(gpui::relative(1.55))
+                                .text_color(palette.text_secondary)
+                                .child("no personal packs yet. make one below to use your own custom emojis everywhere~"),
+                        )
+                });
+
+                let new_pack = self.new_pack_card(&palette, cx);
+
+                let spaces_section = v_flex()
+                    .gap(space(10.))
+                    .mt(space(12.))
+                    .child(label(&palette, "FROM YOUR SPACES"))
+                    .map(|d| {
+                        if space_cards.is_empty() {
+                            d.child(
+                                v_flex()
+                                    .p(space(16.))
+                                    .rounded(corner(20.))
+                                    .bg(palette.card)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .child(
+                                        div()
+                                            .text_size(text(13.))
+                                            .line_height(gpui::relative(1.55))
+                                            .text_color(palette.text_secondary)
+                                            .child("no space packs yet. add packs in any space's settings → emotes & stickers to share them with everyone in that space."),
+                                    ),
+                            )
+                        } else {
+                            d.children(space_cards)
+                        }
+                    });
+
+                let rooms_section = (!room_cards.is_empty()).then(|| {
+                    v_flex()
+                        .gap(space(10.))
+                        .mt(space(12.))
+                        .child(label(&palette, "FROM ROOMS"))
+                        .children(room_cards)
+                });
+
+                v_flex()
+                    .gap(space(12.))
+                    .child(heading_el)
+                    .children(error_el)
+                    .child(label(&palette, "YOUR PACKS"))
+                    .children(personal_empty)
+                    .children(personal_cards)
+                    .children(new_pack)
+                    .child(spaces_section)
+                    .children(rooms_section)
+                    .into_any_element()
+            }
+        }
     }
 }

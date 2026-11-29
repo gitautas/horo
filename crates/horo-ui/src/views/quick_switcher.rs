@@ -394,6 +394,7 @@ mod tests {
             parent_spaces: Vec::new(),
             has_active_call: false,
             call_participants: Vec::new(),
+            call_media: std::collections::HashMap::new(),
             is_video_room: false,
         }
     }

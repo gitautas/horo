@@ -3921,6 +3921,7 @@ dependencies = [
  "hmac",
  "horo-core",
  "jsonwebtoken",
+ "libloading",
  "livekit-protocol",
  "matrix-sdk",
  "md-5",
@@ -3946,6 +3947,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "webpki-roots 1.0.9",
+ "windows 0.62.2",
 ]
 
 [[package]]

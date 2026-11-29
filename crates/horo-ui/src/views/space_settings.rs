@@ -34,6 +34,7 @@ use crate::{
         avatar::{accent_for, avatar},
         explore::Closed,
         modal::{accent_button, well},
+        pack_settings::PackSettings,
     },
 };
 
@@ -70,6 +71,7 @@ const ROLE_COLORS: [u32; 8] = [
 pub enum SpaceSection {
     Profile,
     Voice,
+    Emojis,
     Members,
     Roles,
     Access,
@@ -113,6 +115,8 @@ pub struct SpaceSettings {
     rtc_dirty: bool,
     saving_rtc: bool,
     rtc_saved: bool,
+    /// Emotes & stickers (`m.room.image_pack`) tab view, created lazily.
+    packs: Option<Entity<PackSettings>>,
     /// Feedback.
     error: Option<SharedString>,
 }
@@ -225,6 +229,7 @@ impl SpaceSettings {
             rtc_dirty: false,
             saving_rtc: false,
             rtc_saved: false,
+            packs: None,
             error: None,
         };
         view.load_all(window, cx);
@@ -1921,8 +1926,14 @@ fn section_label(title: &'static str, palette: &Palette) -> AnyElement {
 }
 
 impl Render for SpaceSettings {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = cx.global::<Palette>().clone();
+        if self.section == SpaceSection::Emojis && self.packs.is_none() {
+            let store = self.store.clone();
+            let space_id = self.space_id.clone();
+            let space_name = self.space_name.clone();
+            self.packs = Some(cx.new(|cx| PackSettings::for_space(store, space_id, space_name, window, cx)));
+        }
         let nav_item = |section: SpaceSection, title: &'static str, cx: &mut Context<Self>| {
             let active = self.section == section;
             div()
@@ -1956,6 +1967,7 @@ impl Render for SpaceSettings {
             .child(div().px(space(10.)).pb(space(8.)).truncate().font_family(palette.heading_font.clone()).font_weight(FontWeight::EXTRA_BOLD).text_size(heading(14.)).text_color(palette.text).child(self.space_name.clone()))
             .child(nav_item(SpaceSection::Profile, "space profile", cx))
             .child(nav_item(SpaceSection::Voice, "voice & video", cx))
+            .child(nav_item(SpaceSection::Emojis, "emotes & stickers", cx))
             .child(div().px(space(10.)).pt(space(12.)).pb(zpx(4.)).child(section_label("people", &palette)))
             .child(nav_item(SpaceSection::Members, "members", cx))
             .child(nav_item(SpaceSection::Roles, "roles", cx))
@@ -1966,6 +1978,7 @@ impl Render for SpaceSettings {
         let content = match self.section {
             SpaceSection::Profile => self.profile_pane(&palette, cx),
             SpaceSection::Voice => self.voice_pane(&palette, cx),
+            SpaceSection::Emojis => self.packs.clone().map(|p| p.into_any_element()).unwrap_or_else(|| div().into_any_element()),
             SpaceSection::Members => self.members_pane(&palette, cx),
             SpaceSection::Roles => self.roles_pane(&palette, cx),
             SpaceSection::Access => self.access_pane(&palette, cx),

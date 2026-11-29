@@ -170,7 +170,10 @@ impl EmojiPicker {
                 if images.is_empty() {
                     continue;
                 }
-                let icon = if pack.source == horo_core::matrix::packs::PackSource::User { "icons/circle-user.svg" } else { "icons/users.svg" };
+                let icon = match pack.source {
+                    horo_core::matrix::packs::PackSource::User | horo_core::matrix::packs::PackSource::Personal => "icons/circle-user.svg",
+                    horo_core::matrix::packs::PackSource::Space | horo_core::matrix::packs::PackSource::Room => "icons/users.svg",
+                };
                 sections.push((icon, SharedString::from(pack.display_name.clone()), rows.len()));
                 rows.push(Row::Title(pack.display_name.clone().into()));
                 grid(&mut rows, images);
