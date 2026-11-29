@@ -1,6 +1,7 @@
 //! horo on the desktop.
 
 fn main() {
+    log_panics_to(horo_ui::Backend::default_data_dir().join("panic.log"));
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -41,6 +42,50 @@ fn main() {
             cx.quit();
         }
     });
+}
+
+/// Append every panic to `path` before the default hook runs. Release builds
+/// abort on panic and the app is usually started by `open`, which keeps no
+/// stderr, so without this a crash report is all that's left — and a stripped
+/// binary's report has no symbols. The message and its file:line survive
+/// stripping; the backtrace is only readable in builds that keep symbols.
+fn log_panics_to(path: std::path::PathBuf) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let thread = std::thread::current();
+        let entry = format!(
+            "--- panic at unix {secs}, thread '{}', horo {}\n{info}\n{}\n",
+            thread.name().unwrap_or("<unnamed>"),
+            env!("CARGO_PKG_VERSION"),
+            std::backtrace::Backtrace::force_capture(),
+        );
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = file.write_all(entry.as_bytes());
+        }
+        default_hook(info);
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_panic_lands_in_the_log() {
+        let dir = std::env::temp_dir().join(format!("horo-panic-test-{}", std::process::id()));
+        let path = dir.join("panic.log");
+        super::log_panics_to(path.clone());
+        let _ = std::thread::Builder::new().name("boom".into()).spawn(|| panic!("test panic 42")).unwrap().join();
+        let _ = std::panic::take_hook();
+        let log = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(log.contains("thread 'boom'"), "{log}");
+        assert!(log.contains("test panic 42"), "{log}");
+        assert!(log.contains("main.rs:"), "{log}");
+    }
 }
 
 /// Register `horo://` and `matrix:` URL schemes at the OS level (per-user, no
