@@ -215,6 +215,7 @@ async fn announce(host: Host, core: Arc<MatrixCore>, request: VerificationReques
                 log_cancel(&flow_id, "request", info);
             }
 
+            tracing::info!(flow_id, we_started = request.we_started(), state = ?request_state(&state), "verification request");
             emit(&host, Event::VerificationRequestUpdate(to_dto(&request, &state)));
 
             // Once the other side picks SAS, start reporting emoji instead.
@@ -378,7 +379,9 @@ fn watch_sas(host: Host, sas: SasVerification, flow_id: String) {
                 log_cancel(&flow_id, "sas", info);
             }
 
-            emit(&host, Event::SasUpdate(sas_dto(&sas, &flow_id, &state)));
+            let dto = sas_dto(&sas, &flow_id, &state);
+            tracing::info!(flow_id, stage = ?dto.state, emoji = dto.emoji.is_some(), "verification sas");
+            emit(&host, Event::SasUpdate(dto));
             if matches!(state, SasState::Done { .. } | SasState::Cancelled(_)) {
                 break;
             }
@@ -465,7 +468,14 @@ pub async fn accept(core: &MatrixCore, user_id: &str, flow_id: &str) -> Result<(
     // Emoji SAS is the only method the UI implements, so drive it directly
     // rather than waiting for the other side to choose. If they start one too,
     // the spec's tie-break picks a winner and `watch_sas` accepts theirs.
-    request.start_sas().await?;
+    //
+    // `start_sas` sends nothing and returns `None` when their app didn't offer
+    // emoji. Unless they've started one themselves, nothing will ever arrive,
+    // so say so rather than leave the dialog waiting.
+    if request.start_sas().await?.is_none() && !matches!(request.state(), VerificationRequestState::Transitioned { .. }) {
+        tracing::warn!(flow_id, state = ?request.state(), "verification: couldn't start emoji SAS");
+        return Err(Error::Other("their app didn't offer emoji verification, the only kind horo can do. cancel, and have them start it again from an app that offers emoji.".into()));
+    }
     Ok(())
 }
 

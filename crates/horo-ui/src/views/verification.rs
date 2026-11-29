@@ -75,8 +75,17 @@ pub fn dialog(store: &Entity<Store>, palette: &Palette, cx: &App) -> Option<AnyE
                 .into_any_element()
         }
         Stage::Confirmed => waiting(palette, "waiting for them to confirm…"),
-        Stage::Waiting if flow.request.we_started => waiting(palette, "waiting for them to accept…"),
-        Stage::Waiting => waiting(palette, "accept to see the emoji to compare"),
+        Stage::Waiting if flow.request.state == RequestState::Requested => waiting(palette, "accept to see the emoji to compare"),
+        // Both of these are past anything this side can press: the emoji
+        // come up once their app answers, which some only do after the
+        // person picks emoji on their screen.
+        Stage::Waiting if flow.request.we_started && flow.request.state == RequestState::Created => {
+            waiting(palette, &format!("waiting for {who} to accept…"))
+        }
+        Stage::Waiting => waiting(
+            palette,
+            &format!("waiting for {who}'s app to start the emoji. if it asks them how to verify, they should pick emoji."),
+        ),
     };
 
     let act = |action: VerifyAction| {

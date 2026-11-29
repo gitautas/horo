@@ -1,13 +1,9 @@
 //! horo on the desktop.
 
 fn main() {
-    log_panics_to(horo_ui::Backend::default_data_dir().join("panic.log"));
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,horo_ui=info,horo_core=info,horo_rtc=info".into()),
-        )
-        .init();
+    let data_dir = horo_ui::Backend::default_data_dir();
+    log_panics_to(data_dir.join("panic.log"));
+    init_logging(&data_dir.join("horo.log"));
     // Before any TLS: matrix-sdk links ring too, and with two providers
     // rustls won't pick one on its own.
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -32,7 +28,7 @@ fn main() {
     // in-app updates (and Windows/Linux installs) always handle invite links.
     std::thread::spawn(register_url_schemes);
 
-    let backend = horo_ui::Backend::new(horo_ui::Backend::default_data_dir()).expect("a tokio runtime");
+    let backend = horo_ui::Backend::new(data_dir).expect("a tokio runtime");
     let app = gpui_platform::application().with_assets(horo_ui::assets());
     app.on_open_urls(|urls| horo_ui::queue_deep_links(urls));
     app.run(|cx| {
@@ -42,6 +38,27 @@ fn main() {
             cx.quit();
         }
     });
+}
+
+/// Log to stderr and to `path`. The app is usually started by `open` or the
+/// Dock, which keep no stderr, so the file is the only record of what it was
+/// doing. One previous run's log is kept as `horo.old.log` beside it.
+fn init_logging(path: &std::path::Path) {
+    use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+    let filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| "warn,horo_ui=info,horo_core=info,horo_rtc=info".into())
+    };
+    let file = path.parent().and_then(|dir| std::fs::create_dir_all(dir).ok()).and_then(|()| {
+        let _ = std::fs::rename(path, path.with_file_name("horo.old.log"));
+        std::fs::File::create(path).ok()
+    });
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(filter()))
+        .with(file.map(|file| {
+            tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(file)).with_filter(filter())
+        }))
+        .init();
 }
 
 /// Append every panic to `path` before the default hook runs. Release builds
