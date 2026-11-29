@@ -603,6 +603,11 @@ struct Outgoing {
     /// first), from the server's `SubscribedQualityUpdate`: the rest aren't
     /// encoded. All on until the server says otherwise.
     layers_on: Arc<AtomicU8>,
+    /// Whether anyone has watched this publication yet. Until then a
+    /// "nobody's watching" is ignored: the server can't subscribe anyone
+    /// to a track it has had no media on, so pausing a new one would keep
+    /// it unwatchable for good.
+    watched: bool,
     mid: Option<Mid>,
     sid: Option<String>,
 }
@@ -615,6 +620,7 @@ impl Outgoing {
             keyframe: Arc::new(AtomicBool::new(true)),
             codec: Arc::new(AtomicU8::new(video::encode_codec_tag(crate::video::preferred_outgoing_codec()))),
             layers_on: Arc::new(AtomicU8::new(video::ALL_LAYERS)),
+            watched: false,
             mid: None,
             sid: None,
         }
@@ -1375,6 +1381,7 @@ impl Engine {
                 out.sid = track.map(|t| t.sid);
                 // A new publication: send everything until the server narrows it.
                 out.layers_on.store(video::ALL_LAYERS, Ordering::Relaxed);
+                out.watched = false;
                 if out.on.load(Ordering::Relaxed) {
                     out.keyframe.store(true, Ordering::Relaxed);
                 }
@@ -1477,13 +1484,19 @@ impl Engine {
             SignalEvent::Closed(reason) => return Err(Trouble::Lost(format!("signalling closed: {reason}"), ReconnectReason::RrSignalDisconnected)),
             SignalEvent::Other(message) => {
                 if let proto::signal_response::Message::SubscribedQualityUpdate(update) = *message
-                    && let Some(out) = self.outgoing.iter().find(|o| o.sid.as_deref() == Some(update.track_sid.as_str()))
+                    && let Some(out) = self.outgoing.iter_mut().find(|o| o.sid.as_deref() == Some(update.track_sid.as_str()))
                 {
                     let layers = match out.source {
                         Source::Camera => CAMERA_LAYERS.len(),
                         Source::Screen => 1,
                     };
                     let mask = video::subscribed_layers(&update, layers);
+                    out.watched |= mask != 0;
+                    if !out.watched {
+                        // The server's first word on a new track, before it has
+                        // any media to subscribe anyone to: keep sending.
+                        return Ok(());
+                    }
                     if out.layers_on.swap(mask, Ordering::Relaxed) != mask {
                         tracing::info!("{}: {:?} layers watched: {mask:03b}", self.identity, out.source);
                     }

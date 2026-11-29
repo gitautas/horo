@@ -511,3 +511,39 @@ async fn a_camera_turned_on_while_joining_waits_its_turn() {
     alice.call.leave().await;
     bob.call.leave().await;
 }
+
+/// Alice starts sharing her screen mid-call, with Bob already in: he has
+/// to see it (the server's word on who watches must not leave it paused).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_screen_shared_mid_call_is_seen() {
+    let Some(url) = server() else { return };
+    #[cfg(feature = "cli")]
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
+    let (mut alice, mut bob) = pair(&url, "screen-mid-call").await;
+    let picture = horo_rtc::video::Frame::black(1280, 720);
+    let key = horo_rtc::call::screen_key("alice");
+    let mut seen = (0u64, f64::MAX, 0u32);
+    let (_, alice_events, bob_events) = run_call_with_camera(
+        &mut alice,
+        &mut bob,
+        10.0,
+        2.0,
+        |alice, _| alice.set_screen(true),
+        |now, alice, bob| {
+            if now >= 2.0 && ((now * 50.0) as u64).is_multiple_of(3) {
+                alice.screen.push(&picture);
+            }
+            if let Some(p) = bob.screens.get(&key)
+                && p.seq != seen.0
+            {
+                seen = (p.seq, now, seen.2 + 1);
+            }
+        },
+    )
+    .await;
+    report("screen mid-call", &[], &alice_events, &bob_events);
+    eprintln!("bob saw {} pictures of alice's screen, the last at {:.1}s", seen.2, seen.1);
+    assert!(seen.2 > 10 && seen.1 > 8.0, "bob barely saw alice's screen: {seen:?}");
+    alice.call.leave().await;
+    bob.call.leave().await;
+}
