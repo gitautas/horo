@@ -2769,7 +2769,7 @@ fn update_banner(store: &Entity<Store>, palette: &Palette, cx: &mut gpui::App) -
                 h_flex()
                     .id("update-banner")
                     .occlude()
-                    .max_w(zpx(520.))
+                    .max_w(zpx(640.))
                     .gap(space(12.))
                     .px(space(16.))
                     .py(space(10.))
@@ -2778,18 +2778,22 @@ fn update_banner(store: &Entity<Store>, palette: &Palette, cx: &mut gpui::App) -
                     .border_1()
                     .border_color(palette.accent)
                     .shadow_lg()
-                    .child(voice::icon("icons/sparkles.svg").size(zpx(15.)).text_color(palette.accent))
+                    .child(voice::icon("icons/sparkles.svg").flex_none().size(zpx(15.)).text_color(palette.accent))
+                    // Shrinks and wraps, so the button and ✕ stay inside the pill.
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_size(text(13.))
                             .line_height(gpui::relative(1.45))
                             .text_color(palette.text_secondary)
                             .child(line),
                     )
-                    .child(action)
+                    .child(div().flex_none().child(action))
                     .child(
                         div()
                             .id("update-dismiss")
+                            .flex_none()
                             .cursor_pointer()
                             .text_size(text(12.))
                             .text_color(palette.text_tertiary)
