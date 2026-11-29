@@ -230,10 +230,13 @@ impl Peer {
         // H.264 is listed only where the hardware can take it, and first only
         // when we mean to send it: the SFU takes the publisher's first video
         // codec as the track's.
+        // Read once: the codec order is fixed here, so a setting changed
+        // mid-call takes effect from the next connection.
+        let send_h264 = crate::video::h264_sending_enabled();
         let mut builder = Rtc::builder().set_reordering_size_audio(0).clear_codecs().enable_opus(true, false);
         builder = if !crate::video::hardware_h264_available() {
             builder.enable_vp8(true)
-        } else if crate::video::h264_sending_enabled() {
+        } else if send_h264 {
             builder.enable_h264(true).enable_vp8(true)
         } else {
             builder.enable_vp8(true).enable_h264(true)
@@ -256,6 +259,7 @@ impl Peer {
             events,
             pending_offer: None,
             send_video_mids: Vec::new(),
+            send_h264,
             timeout: Instant::now(),
             last_received: None,
             path_alive: true,
@@ -662,6 +666,8 @@ struct Driver {
     events: mpsc::UnboundedSender<PeerEvent>,
     pending_offer: Option<SdpPendingOffer>,
     send_video_mids: Vec<Mid>,
+    /// Whether this connection offered H.264 first (to send it).
+    send_h264: bool,
     timeout: Instant,
     /// When anything last came in, once something has.
     last_received: Option<Instant>,
@@ -785,7 +791,7 @@ impl Driver {
                     let pending = self.pending_offer.take().ok_or(PeerError::NoPendingOffer)?;
                     let answer = SdpAnswer::from_sdp_string(&sdp).map_err(|e| PeerError::Sdp(e.to_string()))?;
                     self.rtc.sdp_api().accept_answer(pending, answer)?;
-                    let send_h264 = crate::video::h264_sending_enabled();
+                    let send_h264 = self.send_h264;
                     for &mid in &self.send_video_mids {
                         if let Some(writer) = self.rtc.writer(mid) {
                             let has_h264 = send_h264 && writer.payload_params().any(|p| p.spec().codec == Codec::H264);

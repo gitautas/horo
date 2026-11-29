@@ -771,6 +771,7 @@ impl Settings {
                             ),
                     ),
             )
+            .child(self.encoding_card(prefs, palette, in_call, cx))
             .child(
                 card(palette)
                     .child(field(palette, "input mode", Some("voice activity sends whenever you speak; push-to-talk sends while holding the key.")))
@@ -1118,6 +1119,36 @@ impl Settings {
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     fn camera_card(&mut self, _prefs: &Prefs, _palette: &Palette, _cx: &mut Context<Self>) -> Option<AnyElement> {
         None
+    }
+
+    /// Hardware H.264 for outgoing video, where the GPU can encode it.
+    fn encoding_card(&self, prefs: &Prefs, palette: &Palette, in_call: bool, cx: &mut Context<Self>) -> AnyElement {
+        let available = horo_rtc::video::hardware_h264_available();
+        card(palette)
+            .child(field(
+                palette,
+                "hardware video encoding",
+                Some("send your camera and screen as H.264 on the GPU instead of VP8 on the CPU. much lighter, but people on Linux or on horo older than 0.12.32 will see a black tile."),
+            ))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_1()
+                    .child(div().text_xs().text_color(palette.text_secondary).child(if available {
+                        format!("use {}", horo_rtc::video::platform_hardware_backend())
+                    } else {
+                        "no hardware encoder found on this machine".to_owned()
+                    }))
+                    .when(available, |row| {
+                        row.child(Switch::new("hardware-video-encoding").checked(prefs.hardware_video_encoding).on_click(cx.listener(|this, on, _, cx| {
+                            let on = *on;
+                            this.store.update(cx, |s, cx| s.update_prefs(|p| p.hardware_video_encoding = on, cx));
+                        })))
+                    }),
+            )
+            .when(in_call && available, |c| c.child(div().text_xs().text_color(palette.text_tertiary).child("takes effect from your next call.")))
+            .into_any_element()
     }
 
     /// The same news as the update banner, and a way to ask.

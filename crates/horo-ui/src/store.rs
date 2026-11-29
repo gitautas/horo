@@ -438,6 +438,7 @@ impl Store {
             }
         })
         .detach();
+        horo_rtc::video::set_h264_sending_preferred(store.prefs.hardware_video_encoding);
         store.restore(cx);
         store
     }
@@ -1405,6 +1406,7 @@ impl Store {
         let video_before = self.prefs.video_input.clone();
         let ptt_before = (self.prefs.push_to_talk, self.prefs.ptt_key.clone());
         change(&mut self.prefs);
+        horo_rtc::video::set_h264_sending_preferred(self.prefs.hardware_video_encoding);
         self.prefs.save(&Backend::global(cx).data_dir);
         // A call in progress moves to newly chosen devices and input mode.
         self.follow_audio_devices(devices, cx);

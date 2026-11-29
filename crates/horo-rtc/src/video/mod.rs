@@ -267,12 +267,20 @@ fn probe_hardware_h264() -> bool {
 
 /// Whether `HORO_VIDEO_ENCODER=h264` asks for H.264 on our outgoing tracks.
 pub fn h264_sending_requested() -> bool {
-    std::env::var("HORO_VIDEO_ENCODER").is_ok_and(|v| v.eq_ignore_ascii_case("h264"))
+    H264_SENDING_PREFERRED.load(std::sync::atomic::Ordering::Relaxed) || std::env::var("HORO_VIDEO_ENCODER").is_ok_and(|v| v.eq_ignore_ascii_case("h264"))
+}
+
+static H264_SENDING_PREFERRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The app's "hardware video encoding" setting. Read when a call connects,
+/// so a change applies from the next call.
+pub fn set_h264_sending_preferred(on: bool) {
+    H264_SENDING_PREFERRED.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether we send H.264 (where the SFU takes it) rather than VP8.
 ///
-/// Opt-in for now (`HORO_VIDEO_ENCODER=h264`): LiveKit forwards a track in
+/// Opt-in for now (the hardware encoding setting, or `HORO_VIDEO_ENCODER=h264`): LiveKit forwards a track in
 /// the codec it was sent in, and horo on Linux (no VA-API encoder or decoder
 /// yet) and every release before this one can only decode VP8, so an H.264
 /// sender would be a black tile to them. Receiving H.264 is always on where

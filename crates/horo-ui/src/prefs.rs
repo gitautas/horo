@@ -150,6 +150,10 @@ pub struct Prefs {
     pub screen_quality: ScreenQuality,
     /// Include system/app audio when sharing your screen (where supported).
     pub share_screen_audio: bool,
+    /// Send camera and screen video as hardware H.264 instead of software
+    /// VP8 (where the GPU has an encoder). Off by default: Linux clients and
+    /// releases before 0.12.32 can't decode H.264 and would see a black tile.
+    pub hardware_video_encoding: bool,
     /// Remembered per-user local voice volume (`0.0..=2.0`), keyed by Matrix user ID.
     pub user_volumes: std::collections::HashMap<String, f32>,
     /// Remembered per-user local screen-share audio volume (`0.0..=2.0`), keyed by Matrix user ID.
@@ -230,6 +234,7 @@ impl Default for Prefs {
             custom_status: String::new(),
             screen_quality: ScreenQuality::default(),
             share_screen_audio: true,
+            hardware_video_encoding: false,
             user_volumes: std::collections::HashMap::new(),
             user_screen_volumes: std::collections::HashMap::new(),
             pip_corner: "bottomRight".into(),
