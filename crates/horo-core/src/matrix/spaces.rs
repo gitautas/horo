@@ -298,9 +298,17 @@ pub async fn discover_well_known_rtc_config(homeserver_url: &str) -> Option<RtcC
 /// Resolve the effective RTC config for a call in `room_id`, layering:
 /// homeserver `.well-known` → parent Space `im.horo.rtc_config` → room `im.horo.rtc_config`.
 pub async fn resolve_rtc_config(core: &MatrixCore, room_id: &RoomId, space_id: Option<&RoomId>) -> RtcConfigDto {
+    let server_url = core.own_user_id().ok().map(|u| format!("https://{}", u.server_name()));
     let hs_url = core.client.homeserver().to_string();
     let (wk, space_cfg, room_cfg) = tokio::join!(
-        discover_well_known_rtc_config(&hs_url),
+        async {
+            if let Some(url) = &server_url
+                && let Some(cfg) = discover_well_known_rtc_config(url).await
+            {
+                return Some(cfg);
+            }
+            discover_well_known_rtc_config(&hs_url).await
+        },
         async {
             match space_id {
                 Some(sid) => get_rtc_config(core, sid).await.unwrap_or_default(),

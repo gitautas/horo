@@ -88,6 +88,16 @@ struct SfuResponse {
 /// Joining someone else's call uses *their* focus instead, so we land on
 /// their SFU rather than a second, disconnected one.
 async fn own_focus(core: &MatrixCore) -> Result<String> {
+    // Per the Matrix spec, `.well-known/matrix/client` lives on the user's
+    // server name (e.g. `matrix.org`), not the delegated homeserver base URL
+    // (e.g. `matrix-client.matrix.org`, which 404s on `.well-known`). Try the
+    // server name first, then fall back to the resolved homeserver URL.
+    if let Ok(user_id) = core.own_user_id() {
+        let server_url = format!("https://{}", user_id.server_name());
+        if let Some(url) = horo_core::matrix::auth::discover_livekit_focus(&server_url).await {
+            return Ok(url);
+        }
+    }
     horo_core::matrix::auth::discover_livekit_focus(core.client.homeserver().as_str())
         .await
         .ok_or_else(|| {

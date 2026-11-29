@@ -176,8 +176,14 @@ impl Settings {
                 SliderEvent::Change(value) => (value.start(), false),
                 SliderEvent::Release(value) => (value.start(), true),
             };
-            if let Some(Preview { state: PreviewState::Live(meter), .. }) = &this.meter {
-                meter.set_threshold(db);
+            let ptt = this.store.read(cx).prefs.push_to_talk;
+            if !ptt {
+                if let Some(Preview { state: PreviewState::Live(meter), .. }) = &this.meter {
+                    meter.set_threshold(db);
+                }
+                if let Some(lb) = &this.loopback {
+                    lb.set_threshold(db);
+                }
             }
             this.store.update(cx, |s, cx| s.set_input_sensitivity(db, save, cx));
         })
@@ -602,7 +608,7 @@ impl Settings {
             self.meter = Some(Preview::open(
                 prefs.audio_input.clone(),
                 {
-                    let threshold = prefs.input_sensitivity;
+                    let threshold = if prefs.push_to_talk { horo_rtc::audio::gate::GATE_OFF_DB } else { prefs.input_sensitivity };
                     move |device| horo_rtc::voice::Meter::start(device, threshold).map_err(|e| e.to_string())
                 },
                 |this| &mut this.meter,
@@ -791,6 +797,17 @@ impl Settings {
                                         if !ptt {
                                             this.recording_ptt = false;
                                         }
+                                        let threshold = if ptt {
+                                            horo_rtc::audio::gate::GATE_OFF_DB
+                                        } else {
+                                            this.store.read(cx).prefs.input_sensitivity
+                                        };
+                                        if let Some(Preview { state: PreviewState::Live(meter), .. }) = &this.meter {
+                                            meter.set_threshold(threshold);
+                                        }
+                                        if let Some(lb) = &this.loopback {
+                                            lb.set_threshold(threshold);
+                                        }
                                         this.store.update(cx, |s, cx| s.update_prefs(|p| p.push_to_talk = ptt, cx));
                                     }))
                             })),
@@ -923,10 +940,11 @@ impl Settings {
                                             return;
                                         }
                                         let prefs = this.store.read(cx).prefs.clone();
+                                        let threshold = if prefs.push_to_talk { horo_rtc::audio::gate::GATE_OFF_DB } else { prefs.input_sensitivity };
                                         match horo_rtc::voice::Loopback::start(
                                             prefs.audio_input.as_deref(),
                                             prefs.audio_output.as_deref(),
-                                            prefs.input_sensitivity,
+                                            threshold,
                                         ) {
                                             Ok(lb) => {
                                                 this.loopback = Some(lb);
@@ -955,8 +973,9 @@ impl Settings {
     fn meter_bar(&self, palette: &Palette, cx: &gpui::App) -> AnyElement {
         use horo_rtc::audio::gate::GATE_OFF_DB;
         let state = self.store.read(cx);
+        let ptt = state.prefs.push_to_talk;
         let threshold = state.prefs.input_sensitivity;
-        let gated = threshold > GATE_OFF_DB;
+        let gated = !ptt && threshold > GATE_OFF_DB;
         let from_call = state.call.as_ref().and_then(|c| c.mic);
         let (reading, problem) = match (from_call, self.meter.as_ref().map(|m| &m.state)) {
             (Some(reading), _) => (Some(reading), None),
@@ -970,7 +989,13 @@ impl Settings {
         let level = reading.map_or(0., |r| at(r.level));
         let open = reading.is_some_and(|r| r.open) || !gated;
         let hint = problem.unwrap_or_else(|| {
-            if muted {
+            if ptt {
+                if muted {
+                    "push-to-talk is on — hold your key to send all microphone audio without a noise gate.".to_owned()
+                } else {
+                    "push-to-talk is on — all microphone audio is sent while holding the key, without a noise gate.".to_owned()
+                }
+            } else if muted {
                 "you're muted in the call, so nothing is sent whatever the meter says.".to_owned()
             } else if gated {
                 "anything quieter than the marker is cut. talk normally: the bar lights up when you'd be heard. drag it all the way left to let everything through.".to_owned()
@@ -978,7 +1003,13 @@ impl Settings {
                 "everything gets through. to cut out background noise, stay quiet and drag the marker just past where the bar stops.".to_owned()
             }
         });
-        let label = if gated { format!("input sensitivity — {threshold:.0} db") } else { "input sensitivity — −∞ db".to_owned() };
+        let label = if ptt {
+            "input level".to_owned()
+        } else if gated {
+            format!("input sensitivity — {threshold:.0} db")
+        } else {
+            "input sensitivity — −∞ db".to_owned()
+        };
         v_flex()
             .gap_1()
             .pt_1()
@@ -1003,7 +1034,7 @@ impl Settings {
                                     .child(div().h_full().w(gpui::relative(level)).rounded_full().bg(if open { palette.accent } else { palette.idle }).when(!open, |d| d.opacity(0.7)))
                                     .when(gated, |d| d.child(div().absolute().top_0().bottom_0().left(gpui::relative(at(threshold))).w(zpx(2.)).bg(palette.text))),
                             )
-                            .child(Slider::new(&self.sensitivity)),
+                            .when(!ptt, |d| d.child(Slider::new(&self.sensitivity))),
                     )
                     .when(gated, |d| {
                         d.child(

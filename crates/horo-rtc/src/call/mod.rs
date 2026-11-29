@@ -1285,8 +1285,9 @@ impl Engine {
                 for (mid, owner) in &incoming {
                     if self.owners.get(mid).is_some_and(|prev| prev != owner) {
                         // LiveKit reused a `mid` for a new track (e.g. after a
-                        // participant rejoined); reset its VP8 decoder cleanly.
+                        // participant rejoined); reset its VP8 decoder and audio jitter buffer cleanly.
                         self.video.reset_mid(mid);
+                        self.remotes.lock().unwrap().tracks.remove(&Mid::from(mid.as_str()));
                         reset_mids.push(mid.clone());
                     }
                 }

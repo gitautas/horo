@@ -114,6 +114,9 @@ pub struct Store {
     pub call: Option<CallView>,
     /// The engine behind `call`, once connected.
     pub(crate) call_live: Option<crate::call::Live>,
+    /// Incremented on every PTT press/release/mode switch so a stale release
+    /// delay timer never mutes after the key was pressed again.
+    pub(crate) ptt_release_epoch: u64,
     /// Per-participant volume slider states (`0.0..=2.0`), shared by the
     /// participant right-click context menu and the full volume mixer.
     pub(crate) call_volume_sliders: HashMap<String, gpui::Entity<gpui_component::slider::SliderState>>,
@@ -404,6 +407,7 @@ impl Store {
             profile_card: None,
             call: None,
             call_live: None,
+            ptt_release_epoch: 0,
             call_volume_sliders: HashMap::new(),
             call_participant_menu: None,
             incoming: None,
@@ -1399,11 +1403,13 @@ impl Store {
     pub fn update_prefs(&mut self, change: impl FnOnce(&mut Prefs), cx: &mut Context<Self>) {
         let devices = (self.prefs.audio_input.clone(), self.prefs.audio_output.clone());
         let video_before = self.prefs.video_input.clone();
+        let ptt_before = (self.prefs.push_to_talk, self.prefs.ptt_key.clone());
         change(&mut self.prefs);
         self.prefs.save(&Backend::global(cx).data_dir);
-        // A call in progress moves to newly chosen devices.
+        // A call in progress moves to newly chosen devices and input mode.
         self.follow_audio_devices(devices, cx);
         self.follow_video_device(video_before, cx);
+        self.follow_input_mode(ptt_before, cx);
         cx.notify();
     }
 

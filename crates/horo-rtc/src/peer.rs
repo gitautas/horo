@@ -767,16 +767,16 @@ impl Driver {
             }
             Command::AcceptOffer { sdp, reset_mids, reply } => {
                 let result = (|| {
-                    // str0m keeps old `StreamRx` entries when a transceiver goes
-                    // `a=inactive` or is recycled for a new participant/SSRC,
-                    // causing `writer.request_keyframe()` to send PLIs to the
-                    // dead SSRC. Purge stale receive streams on inactive or
-                    // reassigned mids before accepting the new offer.
-                    for mid in reset_mids.into_iter().chain(inactive_mids(&sdp)) {
-                        while let Some(ssrc) = self.rtc.direct_api().stream_rx_by_mid(mid, None).map(|s| s.ssrc()) {
-                            self.rtc.direct_api().remove_stream_rx(ssrc);
-                        }
-                    }
+                    // When LiveKit recycles an existing `mid` for a new
+                    // participant/track, str0m's `accept_offer` registers the
+                    // new pre-communicated `a=ssrc:` without resetting
+                    // `Media.depayloaders` — whose `DepacketizingBuffer` then
+                    // drops every new video packet whose `seq_no <= last_processed`.
+                    // Stripping `a=ssrc` on reassigned mids leaves the old
+                    // `StreamRx` in place so the first incoming RTP packet of
+                    // the new stream hits str0m's `map_dynamic_finish`, which
+                    // both replaces the SSRC and calls `reset_depayloaders_for_rid`.
+                    let sdp = if reset_mids.is_empty() { sdp } else { strip_ssrc_for_mids(&sdp, &reset_mids) };
                     let offer = SdpOffer::from_sdp_string(&sdp).map_err(|e| PeerError::Sdp(e.to_string()))?;
                     let answer = self.rtc.sdp_api().accept_offer(offer)?;
                     self.drain()?;
@@ -1040,32 +1040,34 @@ fn spawn_rfc4571_reader(
     })
 }
 
-/// Media lines marked `a=inactive` in an SDP offer (e.g. a participant left
-/// and LiveKit deactivated their transceiver for later reuse).
-fn inactive_mids(sdp: &str) -> Vec<Mid> {
-    let mut out = Vec::new();
-    let mut mid: Option<&str> = None;
-    let mut inactive = false;
-    let flush = |mid: &mut Option<&str>, inactive: &mut bool, out: &mut Vec<Mid>| {
-        if *inactive
-            && let Some(m) = mid.take()
-        {
-            out.push(Mid::from(m));
+/// Strip `a=ssrc:` and `a=ssrc-group:` lines from `m=` sections whose `a=mid:`
+/// is in `reset_mids`, so str0m maps the new SSRC dynamically via the `mid`
+/// RTP header extension and resets its `DepacketizingBuffer` for that mid.
+fn strip_ssrc_for_mids(sdp: &str, reset_mids: &[Mid]) -> String {
+    let mut out = String::with_capacity(sdp.len());
+    let mut section: Vec<&str> = Vec::new();
+    let mut section_mid: Option<&str> = None;
+    let flush = |section: &mut Vec<&str>, section_mid: &mut Option<&str>, out: &mut String| {
+        let strip = section_mid.is_some_and(|m| reset_mids.iter().any(|r| &**r == m));
+        for line in section.drain(..) {
+            if strip && (line.starts_with("a=ssrc:") || line.starts_with("a=ssrc-group:")) {
+                continue;
+            }
+            out.push_str(line);
+            out.push_str("\r\n");
         }
-        *mid = None;
-        *inactive = false;
+        *section_mid = None;
     };
-    for line in sdp.lines() {
-        let line = line.trim();
+    for raw in sdp.lines() {
+        let line = raw.trim_end_matches('\r');
         if line.starts_with("m=") {
-            flush(&mut mid, &mut inactive, &mut out);
+            flush(&mut section, &mut section_mid, &mut out);
         } else if let Some(m) = line.strip_prefix("a=mid:") {
-            mid = Some(m);
-        } else if line == "a=inactive" {
-            inactive = true;
+            section_mid = Some(m.trim());
         }
+        section.push(line);
     }
-    flush(&mut mid, &mut inactive, &mut out);
+    flush(&mut section, &mut section_mid, &mut out);
     out
 }
 
@@ -1074,9 +1076,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inactive_mids_finds_deactivated_transceivers() {
-        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=sendonly\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=inactive\r\na=mid:1\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:2\r\na=inactive\r\n";
-        assert_eq!(inactive_mids(sdp), vec![Mid::from("1"), Mid::from("2")]);
+    fn strip_ssrc_only_touches_reset_mids() {
+        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=ssrc:111 cname:a\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=ssrc-group:FID 222 333\r\na=ssrc:222 cname:b\r\na=ssrc:333 cname:b\r\n";
+        let out = strip_ssrc_for_mids(sdp, &[Mid::from("1")]);
+        assert!(out.contains("a=ssrc:111 cname:a"));
+        assert!(!out.contains("a=ssrc:222"));
+        assert!(!out.contains("a=ssrc-group:FID"));
+        assert!(out.contains("a=mid:1"));
     }
 
     #[test]

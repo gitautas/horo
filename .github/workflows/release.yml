@@ -17,15 +17,13 @@ concurrency:
   cancel-in-progress: false   # never kill a release run mid-upload
 
 jobs:
-  create-release:
+  check:
     # Tag pushes only; workflow_dispatch runs are build-only.
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write
-    outputs:
-      release_id: ${{ steps.create.outputs.release_id }}
+      contents: read
     steps:
       - uses: actions/checkout@v7
 
@@ -49,6 +47,28 @@ jobs:
             echo "::error::TAURI_SIGNING_PRIVATE_KEY is not set — see docs/releasing.md. Without it the release cannot feed the in-app updater."
             exit 1
           fi
+
+  # Run every job in ci.yml (Linux workspace clippy + tests, macOS/Windows voice
+  # clippy + tests). If any job fails, abort before creating a release or building.
+  test:
+    needs: check
+    if: ${{ !cancelled() && (needs.check.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  create-release:
+    needs: [check, test]
+    # Tag pushes only, and only after all CI jobs pass.
+    if: ${{ !cancelled() && github.event_name == 'push' && needs.check.result == 'success' && needs.test.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      release_id: ${{ steps.create.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@v7
 
       # Idempotent: re-running a failed release run reuses the draft it already
       # made instead of failing on the duplicate tag. Draft releases are
@@ -75,10 +95,10 @@ jobs:
           echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
 
   build:
-    needs: create-release
-    # Run when create-release succeeded (tag push) OR when it was skipped
-    # because this is a manual build-only run. Never after a failure.
-    if: ${{ !cancelled() && (needs.create-release.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    needs: [create-release, test]
+    # Run when all CI jobs passed AND either create-release succeeded (tag push)
+    # or it was skipped because this is a manual build-only run. Never after a failure.
+    if: ${{ !cancelled() && needs.test.result == 'success' && (needs.create-release.result == 'success' || github.event_name == 'workflow_dispatch') }}
     permissions:
       contents: write
     strategy:
@@ -236,9 +256,10 @@ jobs:
           path: dist-release/*
 
   publish:
-    needs: [create-release, build]
+    needs: [create-release, test, build]
     if: ${{ !cancelled() && github.event_name == 'push'
             && needs.create-release.result == 'success'
+            && needs.test.result == 'success'
             && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5

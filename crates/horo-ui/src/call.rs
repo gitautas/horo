@@ -294,7 +294,11 @@ impl CallView {
     }
 
     /// Take in a microphone reading; whether our speaking changed.
-    fn heard(&mut self, reading: GateReading, now: Instant) -> bool {
+    fn heard(&mut self, reading: GateReading, ptt: bool, now: Instant) -> bool {
+        if ptt {
+            let speaking = !self.muted && !self.deafened;
+            return std::mem::replace(&mut self.self_speaking, speaking) != speaking;
+        }
         if reading.open && reading.level > SPEAKING_DB && !self.muted && !self.deafened {
             self.loud_at = Some(now);
         }
@@ -327,6 +331,8 @@ pub struct Live {
     /// Our camera, while it's on (and its picture, for our own tile).
     #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
     pub camera: Option<crate::camera::Camera>,
+    /// Global Push-to-Talk watcher (e.g. X11 on Linux) while PTT is enabled.
+    global_ptt: Option<crate::ptt::GlobalPtt>,
 }
 
 /// Map a resolved `im.horo.rtc_config` onto `horo-rtc`'s encoder parameters.
@@ -420,7 +426,7 @@ impl Store {
         });
         cx.notify();
 
-        let gate_threshold = self.prefs.input_sensitivity;
+        let gate_threshold = self.effective_gate_threshold();
         let devices = AudioDevices { input: self.prefs.audio_input.clone(), output: self.prefs.audio_output.clone(), cancel_echo: true };
         let parent_space = self
             .space_for_room(&room_id)
@@ -521,7 +527,9 @@ impl Store {
                             camera: None,
                             #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                             screen: None,
+                            global_ptt: None,
                         });
+                        store.sync_global_ptt(cx);
                         cx.notify();
                         Some(events)
                     }
@@ -544,6 +552,7 @@ impl Store {
                                 camera: None,
                                 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
                                 screen: None,
+                                global_ptt: None,
                             },
                             cx,
                         );
@@ -645,7 +654,7 @@ impl Store {
             // when our ring lights or goes out.
             CallEvent::Level(reading) => {
                 view.mic = Some(reading);
-                if !view.heard(reading, Instant::now()) {
+                if !view.heard(reading, self.prefs.push_to_talk, Instant::now()) {
                     return;
                 }
             }
@@ -716,7 +725,11 @@ impl Store {
         }
         if let Some(view) = &mut self.call {
             view.muted = muted;
-            view.self_speaking &= !muted;
+            view.self_speaking = if self.prefs.push_to_talk {
+                !muted && !view.deafened
+            } else {
+                view.self_speaking && !muted
+            };
             view.loud_at = None;
         }
         if changed {
@@ -831,10 +844,72 @@ impl Store {
         }
     }
 
+    /// Effective noise-gate threshold for the current input mode:
+    /// Push-to-Talk disables the noise gate so all audio goes out while held.
+    pub fn effective_gate_threshold(&self) -> f32 {
+        if self.prefs.push_to_talk {
+            horo_rtc::audio::gate::GATE_OFF_DB
+        } else {
+            self.prefs.input_sensitivity
+        }
+    }
+
+    /// Start, update, or stop the global Push-to-Talk watcher for the active call.
+    fn sync_global_ptt(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = &mut self.call_live else { return };
+        if !self.prefs.push_to_talk {
+            live.global_ptt = None;
+            return;
+        }
+        let key = self.prefs.ptt_key.clone();
+        if let Some(ptt) = &live.global_ptt {
+            ptt.set_key(key);
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        if let Some(ptt) = crate::ptt::GlobalPtt::start(key, move |active| {
+            let _ = tx.send(active);
+        }) {
+            live.global_ptt = Some(ptt);
+            cx.spawn(async move |this, cx| {
+                while let Some(active) = rx.recv().await {
+                    if this.update(cx, |store, cx| store.set_ptt_active(active, cx)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// React to switching between Voice Activity and Push-to-Talk (or changing
+    /// the PTT keybind) mid-call.
+    pub(crate) fn follow_input_mode(&mut self, before: (bool, String), cx: &mut Context<Self>) {
+        let mode_changed = self.prefs.push_to_talk != before.0;
+        let key_changed = self.prefs.ptt_key != before.1;
+        if !mode_changed && !key_changed {
+            return;
+        }
+        if mode_changed {
+            self.ptt_release_epoch = self.ptt_release_epoch.wrapping_add(1);
+            if let Some(live) = &self.call_live {
+                live.call.set_gate_threshold(self.effective_gate_threshold());
+            }
+            if self.prefs.push_to_talk
+                && self.call.as_ref().is_some_and(|c| c.is_live() && !c.muted)
+            {
+                self.set_call_muted(true, cx);
+            }
+        }
+        self.sync_global_ptt(cx);
+    }
+
     /// Move the noise gate's threshold: in the call now, and (`save`) for
     /// calls to come.
     pub fn set_input_sensitivity(&mut self, db: f32, save: bool, cx: &mut Context<Self>) {
-        if let Some(live) = &self.call_live {
+        if let Some(live) = &self.call_live
+            && !self.prefs.push_to_talk
+        {
             live.call.set_gate_threshold(db);
         }
         if save {
@@ -1084,18 +1159,26 @@ impl Store {
         if !self.prefs.push_to_talk || self.call.as_ref().is_none_or(|c| !c.is_live() || c.deafened) {
             return;
         }
+        self.ptt_release_epoch = self.ptt_release_epoch.wrapping_add(1);
         if active {
+            if let Some(live) = &self.call_live {
+                live.call.set_gate_threshold(horo_rtc::audio::gate::GATE_OFF_DB);
+            }
             if self.call.as_ref().is_some_and(|c| c.muted) {
                 self.set_call_muted(false, cx);
             }
         } else {
+            let epoch = self.ptt_release_epoch;
             let delay = Duration::from_millis(self.prefs.ptt_release_ms as u64);
             cx.spawn(async move |this, cx| {
                 if !delay.is_zero() {
                     cx.background_executor().timer(delay).await;
                 }
                 let _ = this.update(cx, |store, cx| {
-                    if store.prefs.push_to_talk && store.call.as_ref().is_some_and(|c| c.is_live() && !c.muted) {
+                    if store.ptt_release_epoch == epoch
+                        && store.prefs.push_to_talk
+                        && store.call.as_ref().is_some_and(|c| c.is_live() && !c.muted)
+                    {
                         store.set_call_muted(true, cx);
                     }
                 });

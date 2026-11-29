@@ -114,9 +114,19 @@ pub async fn discover(server: &str) -> Result<HomeserverInfo> {
         }
     }
 
+    let server_origin = if server.starts_with("http://") || server.starts_with("https://") {
+        server.to_owned()
+    } else {
+        format!("https://{server}")
+    };
+    let livekit_service_url = match discover_livekit_focus(&server_origin).await {
+        Some(url) => Some(url),
+        None => discover_livekit_focus(&homeserver_url).await,
+    };
+
     Ok(HomeserverInfo {
         server_name: server.to_owned(),
-        livekit_service_url: discover_livekit_focus(&homeserver_url).await,
+        livekit_service_url,
         homeserver_url,
         supports_password,
         supports_sso,

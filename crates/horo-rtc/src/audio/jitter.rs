@@ -49,6 +49,12 @@ const MAX_TARGET: Duration = Duration::from_millis(300);
 const SLACK: Duration = Duration::from_millis(60);
 /// Running dry for longer than this (200 ms) is inventing sound: rebuffer.
 const MAX_STRETCHED: u32 = 10;
+/// A forward RTP gap this large (200 ms) means the sender muted/paused or
+/// the SFU resynced timestamps: snap to the new stream instead of concealing.
+const MAX_GAP: u64 = MAX_STRETCHED as u64 * FRAME_U64;
+/// A backward RTP jump larger than this (2 s) is a timestamp reset from the
+/// SFU or sender, not a late packet.
+const MAX_BACKWARD_LATE: u64 = 2 * SAMPLE_RATE as u64;
 /// An Opus packet this small carries no audio: the sender is in DTX.
 const DTX_MAX_LEN: usize = 2;
 /// DTX sends a packet every 400 ms; a second without one, the sender is gone.
@@ -149,9 +155,23 @@ impl JitterBuffer {
     /// A packet arrived. `rtp_time` counts samples at 48 kHz.
     pub fn push(&mut self, rtp_time: u64, packet: Vec<u8>, now: Instant) {
         self.stats.received += 1;
-        if self.next.is_some_and(|next| rtp_time < next) {
-            self.stats.late += 1;
-            return;
+        if let Some(next) = self.next
+            && rtp_time < next
+        {
+            if next - rtp_time > MAX_BACKWARD_LATE {
+                // RTP timestamp jumped backwards (e.g. SFU resync after mute/unmute):
+                // reset the playhead so we don't drop every future packet as late.
+                self.next = None;
+                self.packets.clear();
+                self.last_arrival = None;
+                self.in_dtx = false;
+                self.stretched_in_a_row = 0;
+                self.silent_in_a_row = 0;
+                self.stats.rebuffers += 1;
+            } else {
+                self.stats.late += 1;
+                return;
+            }
         }
         if self.packets.contains_key(&rtp_time) {
             self.stats.duplicates += 1;
@@ -177,7 +197,7 @@ impl JitterBuffer {
 
     /// The next 20 ms of this speaker, on the audio device's clock.
     pub fn pop(&mut self, out: &mut [f32; FRAME]) -> Result<Played, CodecError> {
-        let Some(next) = self.next else {
+        let Some(mut next) = self.next else {
             // Not playing: start once the target delay is buffered.
             if self.buffered() >= self.target_delay() {
                 self.next = self.packets.keys().next().copied();
@@ -187,36 +207,61 @@ impl JitterBuffer {
             return Ok(Played::Buffering);
         };
 
-        // Too much waiting: skip a frame to bring the delay back down.
-        let mut next = next;
-        if self.buffered() > self.target_delay() + SLACK && self.packets.contains_key(&next) {
-            self.packets.remove(&next);
-            self.stats.dropped += 1;
-            next += FRAME_U64;
+        // If the earliest queued packet jumped far ahead (e.g. after a brief
+        // mute/PTT pause or SFU timestamp resync), snap to it rather than
+        // concealing through a dead gap.
+        if let Some(&first) = self.packets.keys().next()
+            && first.saturating_sub(next) >= MAX_GAP
+        {
+            self.stats.rebuffers += 1;
+            self.next = None;
+            self.stretched_in_a_row = 0;
+            self.in_dtx = false;
+            self.silent_in_a_row = 0;
+            return self.pop(out);
         }
 
-        let ahead = self.packets.range(next + 1..).next().is_some();
-        let played = if let Some(packet) = self.packets.remove(&next) {
+        // Too much waiting: skip a frame to bring the delay back down.
+        if self.buffered() > self.target_delay() + SLACK
+            && let Some(&ts) = self.packets.range(next..next + FRAME_U64).next().map(|(k, _)| k)
+        {
+            self.packets.remove(&ts);
+            self.stats.dropped += 1;
+            next = ts + FRAME_U64;
+        }
+
+        // Match any packet in the current 20 ms frame window `[next, next + FRAME_U64)`
+        // rather than requiring exact equality with `next`. LiveKit's SFU can shift
+        // RTP timestamp phase by a non-multiple of 960 samples after mute/unmute;
+        // snapping `next` to `ts + FRAME_U64` re-locks immediately instead of
+        // concealing forever.
+        let current_ts = self.packets.range(next..next + FRAME_U64).next().map(|(&k, _)| k);
+        let next_window_ts = self.packets.range(next + FRAME_U64..next + 2 * FRAME_U64).next().map(|(&k, _)| k);
+        let ahead = self.packets.range(next + FRAME_U64..).next().is_some();
+
+        let (played, advance_to) = if let Some(ts) = current_ts {
+            let packet = self.packets.remove(&ts).unwrap();
             self.decoder.decode(&packet, out)?;
             self.stats.decoded += 1;
             self.in_dtx = packet.len() <= DTX_MAX_LEN;
             self.silent_in_a_row = 0;
-            Played::Decoded
+            (Played::Decoded, ts + FRAME_U64)
         } else if self.in_dtx && self.silent_in_a_row < MAX_SILENT {
             // The sender is quiet and said so: comfort noise, on time.
             self.decoder.conceal(out)?;
             self.stats.silent += 1;
             self.silent_in_a_row += 1;
-            Played::Silent
-        } else if let Some(following) = self.packets.get(&(next + FRAME_U64)) {
+            (Played::Silent, next + FRAME_U64)
+        } else if let Some(following_ts) = next_window_ts {
+            let following = &self.packets[&following_ts];
             self.decoder.recover(following, out)?;
             self.stats.recovered += 1;
-            Played::Recovered
+            (Played::Recovered, following_ts)
         } else if ahead {
             // Later frames are here and this one isn't: it's lost.
             self.decoder.conceal(out)?;
             self.stats.concealed += 1;
-            Played::Concealed
+            (Played::Concealed, next + FRAME_U64)
         } else if self.stretched_in_a_row >= MAX_STRETCHED || self.in_dtx {
             // Nothing for 200 ms: the speaker stopped or the path is gone.
             // Stop inventing sound and wait for real audio again.
@@ -238,10 +283,9 @@ impl JitterBuffer {
         };
 
         self.stretched_in_a_row = 0;
-        let next = next + FRAME_U64;
-        self.next = Some(next);
+        self.next = Some(advance_to);
         // Anything older than what's next will never play.
-        self.packets = self.packets.split_off(&next);
+        self.packets = self.packets.split_off(&advance_to);
         Ok(played)
     }
 }
@@ -511,5 +555,54 @@ mod tests {
         assert!(buffer.stats().dropped > 0, "{:?}", buffer.stats());
         assert!(buffer.buffered() < before, "{:?} -> {:?}", before, buffer.buffered());
         assert!(buffer.buffered() <= buffer.target_delay() + SLACK + FRAME_DURATION, "{:?}", buffer.buffered());
+    }
+
+    #[test]
+    fn phase_shifted_rtp_after_mute_unmute_keeps_decoding() {
+        let mut encoder = Encoder::new().unwrap();
+        let mut buffer = JitterBuffer::new().unwrap();
+        let start = Instant::now();
+        let mut out = [0f32; FRAME];
+        // Normal speech for 20 frames.
+        for i in 0..20u64 {
+            buffer.push(i * FRAME_U64, encoder.encode(&[0.2; FRAME]).unwrap(), start + Duration::from_millis(i * 20));
+            assert_eq!(buffer.pop(&mut out).unwrap(), Played::Decoded);
+        }
+        // Brief mute/PTT release (3 frames, < MAX_STRETCHED), then resume with
+        // an SFU-resynced timestamp that is NOT a multiple of 960 (+137 samples).
+        for _ in 0..3 {
+            assert_eq!(buffer.pop(&mut out).unwrap(), Played::Stretched);
+        }
+        let base = 23 * FRAME_U64 + 137;
+        let mut decoded_after = 0;
+        for i in 0..20u64 {
+            buffer.push(base + i * FRAME_U64, encoder.encode(&[0.2; FRAME]).unwrap(), start + Duration::from_millis((23 + i) * 20));
+            if buffer.pop(&mut out).unwrap() == Played::Decoded {
+                decoded_after += 1;
+            }
+        }
+        assert!(decoded_after >= 18, "expected phase-shifted stream to decode, got {decoded_after} ({:?})", buffer.stats());
+    }
+
+    #[test]
+    fn backward_rtp_jump_resets_instead_of_dropping_all_packets() {
+        let mut encoder = Encoder::new().unwrap();
+        let mut buffer = JitterBuffer::new().unwrap();
+        let start = Instant::now();
+        let mut out = [0f32; FRAME];
+        let high_base = 10 * SAMPLE_RATE as u64;
+        for i in 0..5u64 {
+            buffer.push(high_base + i * FRAME_U64, encoder.encode(&[0.2; FRAME]).unwrap(), start + Duration::from_millis(i * 20));
+            assert_eq!(buffer.pop(&mut out).unwrap(), Played::Decoded);
+        }
+        // Timestamp resets back to 0 (> 2 s backwards).
+        let mut decoded_after = 0;
+        for i in 0..10u64 {
+            buffer.push(i * FRAME_U64, encoder.encode(&[0.2; FRAME]).unwrap(), start + Duration::from_millis((5 + i) * 20));
+            if buffer.pop(&mut out).unwrap() == Played::Decoded {
+                decoded_after += 1;
+            }
+        }
+        assert!(decoded_after >= 8, "expected backward reset to recover, got {decoded_after} ({:?})", buffer.stats());
     }
 }
