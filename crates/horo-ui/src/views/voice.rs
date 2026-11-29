@@ -622,6 +622,12 @@ fn draw(tile: &Tile, size: Size, focused: bool, mask_bg: Hsla, store: &Entity<St
 /// `area` is the room the tiles have, in design pixels, when the call
 /// fills the window: everyone alike then shares it in one grid.
 fn stage(call: &CallView, store: &Entity<Store>, palette: &Palette, full: bool, area: (f32, f32), cx: &mut App) -> AnyElement {
+    stage_sized(call, store, palette, full, area, cx).0
+}
+
+/// [`stage`], plus the height a grid of tiles takes up (`None` when one tile
+/// is focused and fills the area), so the mini window can hug its tiles.
+fn stage_sized(call: &CallView, store: &Entity<Store>, palette: &Palette, full: bool, area: (f32, f32), cx: &mut App) -> (AnyElement, Option<f32>) {
     let mut tiles = tiles(call, store, cx);
     // In the mini PiP modal: when someone has video on, focus on video tiles
     // so they stay large; when it's voice-only, show everyone's avatar tile
@@ -659,15 +665,10 @@ fn stage(call: &CallView, store: &Entity<Store>, palette: &Palette, full: bool, 
                 h_flex().gap_2().justify_center().items_center().children(drawn).into_any_element()
             })
             .collect();
-        return v_flex()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .gap_2()
-            .justify_center()
-            .items_center()
-            .children(rows)
-            .into_any_element();
+        let row_count = rows.len().max(1) as f32;
+        let height = row_count * fitted.1 + (row_count - 1.) * STAGE_GAP;
+        let grid = v_flex().flex_1().min_h_0().w_full().gap_2().justify_center().items_center().children(rows).into_any_element();
+        return (grid, Some(height));
     };
     let big = draw(&tiles[focused], Size::Fill, true, mask_bg, store, palette, cx);
     let others: Vec<AnyElement> = tiles
@@ -679,15 +680,19 @@ fn stage(call: &CallView, store: &Entity<Store>, palette: &Palette, full: bool, 
             draw(t, Size::Fixed(sz.0, sz.1), false, mask_bg, store, palette, cx)
         })
         .collect();
-    v_flex()
+    let focused_view = v_flex()
         .flex_1()
         .min_h_0()
         .w_full()
         .gap_2()
         .child(div().relative().w_full().flex_1().min_h_0().child(big))
         .when(!others.is_empty(), |d| d.child(h_flex().flex_none().flex_wrap().gap_2().justify_center().children(others)))
-        .into_any_element()
+        .into_any_element();
+    (focused_view, None)
 }
+
+/// The space between grid rows (`gap_2`).
+const STAGE_GAP: f32 = 8.;
 
 /// Drag payload for repositioning the floating mini call modal.
 #[derive(Clone, Copy)]
@@ -744,9 +749,20 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
         });
     }
 
-    // Border (2) + header + body padding + controls + gaps (+ connecting banner if shown).
-    let chrome_h = if connecting { 130. } else { 106. };
+    // Border (2) + header + body padding (+ connecting banner if shown). The
+    // controls float over the video, so they take no height.
+    let chrome_h = if connecting { 88. } else { 64. };
     let stage_area = ((pip_w - 24.).max(80.), (pip_h - chrome_h).max(60.));
+    // A grid of 16:9 tiles is often shorter than the window was sized: drop
+    // the empty band by fitting the window to its tiles (resizing smaller
+    // still shrinks the video).
+    let (stage_view, grid_h) = stage_sized(&call, store, palette, false, stage_area, cx);
+    let pip_h = grid_h.map_or(pip_h, |g| (chrome_h + g).clamp(crate::call::PIP_MIN_SIZE.1, pip_h));
+    let (right, bottom) = if call.pip_pos.is_none() {
+        crate::call::pip_corner_pos(call.pip_corner, (pip_w, pip_h), viewport)
+    } else {
+        (right, bottom)
+    };
 
     let resize_handle = |id: &'static str, edge: crate::call::PipResizeEdge, cursor: gpui::CursorStyle, store: Entity<Store>| {
         div()
@@ -851,6 +867,8 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
         );
     }
 
+    let hover_store = store.clone();
+    let controls_shown = call.pip_hovered;
     out.push(
         v_flex()
             .id("call-floating")
@@ -860,6 +878,10 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
             .w(zpx(pip_w))
             .h(zpx(pip_h))
             .occlude()
+            .on_hover(move |hovered, _, cx| {
+                let hovered = *hovered;
+                hover_store.update(cx, |s, cx| s.set_call_pip_hovered(hovered, cx));
+            })
             .on_drop(move |_: &DraggedCallPip, window, cx| {
                 let z = crate::theme::zoom();
                 let vp = window.viewport_size();
@@ -953,8 +975,32 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
                     .p(space(10.))
                     .gap(space(8.))
                     .when(connecting, |col| col.child(div().flex_none().text_xs().text_color(palette.text_tertiary).child("joining the call…")))
-                    .child(stage(&call, store, palette, false, stage_area, cx))
-                    .child(h_flex().flex_none().justify_center().child(controls(store, &call, "float"))),
+                    .relative()
+                    .child(stage_view)
+                    .child(
+                        // Over the bottom of the video, shown only while the
+                        // pointer is over the window, fading in and out.
+                        gpui::AnimationExt::with_animation(
+                            h_flex()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom(space(18.))
+                                .justify_center()
+                                .child(
+                                    controls(store, &call, "float")
+                                        .p(space(4.))
+                                        .rounded_full()
+                                        .bg(Hsla { a: 0.82, ..palette.card })
+                                        .border_1()
+                                        .border_color(palette.border)
+                                        .shadow_lg(),
+                                ),
+                            ("call-floating-controls", controls_shown as usize),
+                            gpui::Animation::new(std::time::Duration::from_millis(180)).with_easing(gpui::ease_in_out),
+                            move |row, t| row.opacity(if controls_shown { t } else { 1. - t }),
+                        ),
+                    ),
             )
             .child(t_handle)
             .child(b_handle)

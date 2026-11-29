@@ -282,6 +282,8 @@ pub struct CallView {
     pub stats_open: bool,
     /// User minimized the bottom-right mini call modal.
     pub pip_hidden: bool,
+    /// The pointer is over the mini call window: its controls show.
+    pub pip_hovered: bool,
     /// Call is popped out into its own OS window.
     pub popped_out: bool,
     /// Which of the four viewport corners the floating mini call window rests in.
@@ -447,6 +449,7 @@ impl Store {
             mixer_open: false,
             stats_open: false,
             pip_hidden: false,
+            pip_hovered: false,
             popped_out: false,
             pip_corner: saved_corner,
             pip_pos: None,
@@ -1104,6 +1107,15 @@ impl Store {
     pub fn set_call_pip_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
         if let Some(view) = &mut self.call {
             view.pip_hidden = hidden;
+            cx.notify();
+        }
+    }
+
+    pub fn set_call_pip_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if let Some(view) = &mut self.call
+            && view.pip_hovered != hovered
+        {
+            view.pip_hovered = hovered;
             cx.notify();
         }
     }
