@@ -3987,6 +3987,7 @@ dependencies = [
  "tracing",
  "url",
  "windows-capture 2.0.1",
+ "x11rb",
 ]
 
 [[package]]
