@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use crate::{
     Mid,
+    livekit::proto,
     video::{Frame, VideoCodec, VideoEncoder, create_decoder, create_encoder},
 };
 
@@ -191,6 +192,36 @@ pub struct VideoFeed {
     pub(super) on: Arc<AtomicBool>,
     /// The next picture should be a keyframe (a new viewer, a loss).
     pub(super) keyframe: Arc<AtomicBool>,
+    /// Which layers someone is watching (bit `i` = layer `i`); the others
+    /// aren't encoded at all.
+    layers_on: Arc<AtomicU8>,
+    /// `layers_on` as of the last picture, to key a layer that comes back.
+    prev_layers: u8,
+}
+
+/// Every layer on: before the server has said who watches what.
+pub(super) const ALL_LAYERS: u8 = 0b111;
+
+/// The layers of a `layers`-layer track that someone is subscribed to, as
+/// bits (smallest first), from LiveKit's `SubscribedQualityUpdate`. LOW,
+/// MEDIUM and HIGH are layers 0, 1 and 2 as we published them; a track with
+/// fewer layers serves the higher qualities from its largest.
+pub(super) fn subscribed_layers(update: &proto::SubscribedQualityUpdate, layers: usize) -> u8 {
+    let top = layers.clamp(1, 8) - 1;
+    #[allow(deprecated)]
+    let legacy = update.subscribed_qualities.iter();
+    let qualities: Vec<&proto::SubscribedQuality> =
+        if update.subscribed_codecs.is_empty() { legacy.collect() } else { update.subscribed_codecs.iter().flat_map(|c| &c.qualities).collect() };
+    qualities
+        .into_iter()
+        .filter(|q| q.enabled)
+        .filter_map(|q| match q.quality() {
+            proto::VideoQuality::Low => Some(0),
+            proto::VideoQuality::Medium => Some(1),
+            proto::VideoQuality::High => Some(2),
+            proto::VideoQuality::Off => None,
+        })
+        .fold(0, |mask, layer: usize| mask | 1 << layer.min(top))
 }
 
 impl VideoFeed {
@@ -201,6 +232,7 @@ impl VideoFeed {
         on: Arc<AtomicBool>,
         keyframe: Arc<AtomicBool>,
         codec: Arc<AtomicU8>,
+        layers_on: Arc<AtomicU8>,
     ) -> VideoFeed {
         let layers = match source {
             Source::Camera => super::CAMERA_LAYERS.len(),
@@ -219,6 +251,8 @@ impl VideoFeed {
             packets,
             on,
             keyframe,
+            layers_on,
+            prev_layers: 0,
         }
     }
 
@@ -278,22 +312,42 @@ impl VideoFeed {
         self.last = Some(now);
         let elapsed = now.duration_since(self.started);
         let rtp = (elapsed.as_micros() * 9 / 100) as u64;
-        // The pictures for each layer, smallest first, with their rids.
+        // Only the layers someone watches; with none, nothing at all.
+        let mask = self.layers_on.load(Ordering::Relaxed) & ((1u8 << self.encoders.len()) - 1);
+        let resumed = mask & !self.prev_layers != 0;
+        self.prev_layers = mask;
+        if mask == 0 {
+            return;
+        }
+        let on = |i: usize| mask & (1 << i) != 0;
+        // The pictures for each watched layer, smallest first, with their
+        // index and rid. The quarter is made from the half.
         let half;
         let quarter;
-        let layers: Vec<(&Frame, Option<&'static str>)> = match self.source {
+        let pictures: Vec<(usize, &Frame, Option<&'static str>)> = match self.source {
             Source::Camera => {
-                half = frame.half();
-                quarter = half.half();
-                vec![(&quarter, Some(super::CAMERA_LAYERS[0])), (&half, Some(super::CAMERA_LAYERS[1])), (frame, Some(super::CAMERA_LAYERS[2]))]
+                half = (on(0) || on(1)).then(|| frame.half());
+                quarter = on(0).then(|| half.as_ref().map(Frame::half)).flatten();
+                let mut pictures = Vec::with_capacity(3);
+                if let Some(quarter) = &quarter {
+                    pictures.push((0, quarter, Some(super::CAMERA_LAYERS[0])));
+                }
+                if let Some(half) = half.as_ref().filter(|_| on(1)) {
+                    pictures.push((1, half, Some(super::CAMERA_LAYERS[1])));
+                }
+                if on(2) {
+                    pictures.push((2, frame, Some(super::CAMERA_LAYERS[2])));
+                }
+                pictures
             }
-            Source::Screen => vec![(frame, None)],
+            Source::Screen => vec![(0, frame, None)],
         };
-        // All layers key together: a viewer switched between them needs one.
+        // All layers key together: a viewer switched between them needs one,
+        // and so does one that starts watching a layer that was paused.
         let desired_codec = decode_codec_tag(self.codec.load(Ordering::Relaxed));
         let periodic_key = self.last_keyframe.is_none_or(|at| now.duration_since(at) >= MAX_KEYFRAME_INTERVAL);
-        let mut keyframe = self.keyframe.swap(false, Ordering::Relaxed) || self.encoders.iter().any(Option::is_none) || periodic_key;
-        for (i, &(layer, rid)) in layers.iter().enumerate() {
+        let mut keyframe = self.keyframe.swap(false, Ordering::Relaxed) || resumed || pictures.iter().any(|&(i, ..)| self.encoders[i].is_none()) || periodic_key;
+        for &(i, layer, rid) in &pictures {
             if self.encoders[i]
                 .as_ref()
                 .is_none_or(|e| e.size() != (layer.width, layer.height) || e.codec() != desired_codec)
@@ -331,7 +385,8 @@ impl VideoFeed {
         // row threads spin on small pictures, separate layers never wait on
         // each other. The largest layer runs here, the rest on scoped threads.
         let at_ms = elapsed.as_millis() as i64;
-        let mut jobs: Vec<_> = self.encoders.iter_mut().zip(&layers).enumerate().filter_map(|(i, (e, &(layer, _)))| Some((i, e.as_mut()?, layer))).collect();
+        let mut slots: Vec<_> = self.encoders.iter_mut().map(Option::as_mut).collect();
+        let mut jobs: Vec<_> = pictures.iter().filter_map(|&(i, layer, _)| Some((i, slots[i].take()?, layer))).collect();
         let results = std::thread::scope(|scope| {
             let last = jobs.pop();
             let spawned: Vec<_> = jobs
@@ -344,7 +399,7 @@ impl VideoFeed {
             out
         });
         for (i, codec, result) in results {
-            let rid = layers[i].1;
+            let rid = pictures.iter().find(|p| p.0 == i).and_then(|p| p.2);
             match result {
                 Ok(packets) => {
                     for packet in packets {
@@ -601,6 +656,47 @@ fn spawn_decoder(mid: Mid, codec: VideoCodec, identity: String, screens: Screens
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quality_update(codecs: &[(&str, &[(proto::VideoQuality, bool)])]) -> proto::SubscribedQualityUpdate {
+        proto::SubscribedQualityUpdate {
+            track_sid: "TR_x".into(),
+            subscribed_codecs: codecs
+                .iter()
+                .map(|(codec, qualities)| proto::SubscribedCodec {
+                    codec: (*codec).into(),
+                    qualities: qualities.iter().map(|&(q, enabled)| proto::SubscribedQuality { quality: q as i32, enabled }).collect(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn watched_qualities_become_layer_bits() {
+        use proto::VideoQuality::{High, Low, Medium};
+        let nobody = quality_update(&[("vp8", &[(Low, false), (Medium, false), (High, false)])]);
+        assert_eq!(subscribed_layers(&nobody, 3), 0);
+        let small = quality_update(&[("vp8", &[(Low, true), (Medium, false), (High, false)])]);
+        assert_eq!(subscribed_layers(&small, 3), 0b001);
+        let big_and_small = quality_update(&[("vp8", &[(Low, true), (Medium, false), (High, true)])]);
+        assert_eq!(subscribed_layers(&big_and_small, 3), 0b101);
+        // Codecs are merged: we send one, whichever the server names.
+        let split = quality_update(&[("h264", &[(Medium, true)]), ("vp8", &[(High, true)])]);
+        assert_eq!(subscribed_layers(&split, 3), 0b110);
+        // A single-layer track (a screen) serves every quality from layer 0.
+        assert_eq!(subscribed_layers(&small, 1), 0b1);
+        assert_eq!(subscribed_layers(&nobody, 1), 0);
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn older_servers_send_bare_qualities() {
+        let update = proto::SubscribedQualityUpdate {
+            subscribed_qualities: vec![proto::SubscribedQuality { quality: proto::VideoQuality::Medium as i32, enabled: true }],
+            ..Default::default()
+        };
+        assert_eq!(subscribed_layers(&update, 3), 0b010);
+    }
 
     #[test]
     fn media_lines_are_matched_to_participants() {

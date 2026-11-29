@@ -376,8 +376,8 @@ impl Call {
             max_bitrate_kbps: options.media.screen_bitrate_kbps.saturating_mul(2).max(2500),
             max_fps: options.media.screen_max_fps,
         };
-        let camera = VideoFeed::new(Source::Camera, cam_profile, video_tx.clone(), outgoing[0].on.clone(), outgoing[0].keyframe.clone(), outgoing[0].codec.clone());
-        let screen = VideoFeed::new(Source::Screen, screen_profile, video_tx, outgoing[1].on.clone(), outgoing[1].keyframe.clone(), outgoing[1].codec.clone());
+        let camera = VideoFeed::new(Source::Camera, cam_profile, video_tx.clone(), outgoing[0].on.clone(), outgoing[0].keyframe.clone(), outgoing[0].codec.clone(), outgoing[0].layers_on.clone());
+        let screen = VideoFeed::new(Source::Screen, screen_profile, video_tx, outgoing[1].on.clone(), outgoing[1].keyframe.clone(), outgoing[1].codec.clone(), outgoing[1].layers_on.clone());
 
         let mut engine = Engine {
             url: livekit_url.to_owned(),
@@ -599,6 +599,10 @@ struct Outgoing {
     on: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     codec: Arc<AtomicU8>,
+    /// Which layers someone is watching (bit `i` = layer `i`, smallest
+    /// first), from the server's `SubscribedQualityUpdate`: the rest aren't
+    /// encoded. All on until the server says otherwise.
+    layers_on: Arc<AtomicU8>,
     mid: Option<Mid>,
     sid: Option<String>,
 }
@@ -610,6 +614,7 @@ impl Outgoing {
             on: Arc::new(AtomicBool::new(false)),
             keyframe: Arc::new(AtomicBool::new(true)),
             codec: Arc::new(AtomicU8::new(video::encode_codec_tag(crate::video::preferred_outgoing_codec()))),
+            layers_on: Arc::new(AtomicU8::new(video::ALL_LAYERS)),
             mid: None,
             sid: None,
         }
@@ -1368,6 +1373,8 @@ impl Engine {
                 let source = if cid == CAMERA_CID { Source::Camera } else { Source::Screen };
                 let out = self.outgoing(source);
                 out.sid = track.map(|t| t.sid);
+                // A new publication: send everything until the server narrows it.
+                out.layers_on.store(video::ALL_LAYERS, Ordering::Relaxed);
                 if out.on.load(Ordering::Relaxed) {
                     out.keyframe.store(true, Ordering::Relaxed);
                 }
@@ -1468,6 +1475,20 @@ impl Engine {
                 });
             }
             SignalEvent::Closed(reason) => return Err(Trouble::Lost(format!("signalling closed: {reason}"), ReconnectReason::RrSignalDisconnected)),
+            SignalEvent::Other(message) => {
+                if let proto::signal_response::Message::SubscribedQualityUpdate(update) = *message
+                    && let Some(out) = self.outgoing.iter().find(|o| o.sid.as_deref() == Some(update.track_sid.as_str()))
+                {
+                    let layers = match out.source {
+                        Source::Camera => CAMERA_LAYERS.len(),
+                        Source::Screen => 1,
+                    };
+                    let mask = video::subscribed_layers(&update, layers);
+                    if out.layers_on.swap(mask, Ordering::Relaxed) != mask {
+                        tracing::info!("{}: {:?} layers watched: {mask:03b}", self.identity, out.source);
+                    }
+                }
+            }
             _ => {}
         }
         Ok(())
