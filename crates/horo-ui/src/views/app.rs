@@ -124,6 +124,7 @@ impl Render for AppView {
             .on_action(cx.listener(|this, _: &crate::About, _, cx| {
                 this.store.update(cx, |s, cx| s.show_settings(Some(crate::store::SettingsSection::About), cx))
             }))
+            .on_action(cx.listener(|this, _: &crate::RestartInPlace, _, cx| this.store.update(cx, |s, cx| s.restart_into_update(cx))))
             .on_action(cx.listener(|this, _: &crate::ToggleRtcDebug, window, cx| {
                 let next = !this.rtc_debug_open;
                 this.set_rtc_debug(next, window, cx);

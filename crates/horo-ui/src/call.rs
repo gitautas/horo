@@ -424,20 +424,27 @@ impl Store {
     /// Join the call in `room_id`, leaving any other first. Already in it,
     /// this does nothing.
     pub fn join_call(&mut self, room_id: String, cx: &mut Context<Self>) {
+        let muted = self.prefs.push_to_talk;
+        self.join_call_as(room_id, muted, false, cx);
+    }
+
+    /// [`Self::join_call`], starting muted or deafened: coming back into a
+    /// call after a restart the way it was left.
+    pub fn join_call_as(&mut self, room_id: String, muted: bool, deafened: bool, cx: &mut Context<Self>) {
         if self.call.as_ref().is_some_and(|c| c.room_id == room_id && c.is_live()) {
             return;
         }
         self.leave_call(cx);
         self.stop_ringing(cx);
         let Ok(room) = OwnedRoomId::try_from(room_id.as_str()) else { return };
-        let start_muted = self.prefs.push_to_talk;
+        let start_muted = muted || deafened || self.prefs.push_to_talk;
         let saved_corner = PipCorner::from_pref(&self.prefs.pip_corner);
         let saved_size = self.prefs.pip_size;
         self.call = Some(CallView {
             room_id: room_id.clone(),
             status: CallStatus::Connecting,
             muted: start_muted,
-            deafened: false,
+            deafened,
             focus: FocusMode::Auto,
             fullscreen: false,
             camera: false,
@@ -567,6 +574,13 @@ impl Store {
                             screen: None,
                             global_ptt: None,
                         });
+                        // Muting or deafening while it connected only reached the view.
+                        if let (Some(live), Some(view)) = (&store.call_live, &store.call) {
+                            live.call.set_muted(view.muted);
+                            if view.deafened {
+                                live.call.set_deafened(true);
+                            }
+                        }
                         store.sync_global_ptt(cx);
                         cx.notify();
                         Some(events)
@@ -767,6 +781,10 @@ impl Store {
         fn restart_once() {
             static RESTART: std::sync::Once = std::sync::Once::new();
             RESTART.call_once(|| crate::updater::relaunch());
+        }
+        let snapshot = self.snapshot(cx);
+        if let Err(e) = crate::resume::save(&Backend::global(cx).data_dir, &snapshot) {
+            tracing::warn!("saving where we were for the restart: {e}");
         }
         self.call = None;
         let Some(live) = self.call_live.take() else {

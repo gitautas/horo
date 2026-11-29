@@ -149,6 +149,13 @@ pub struct Store {
     pending_deep_link: Option<String>,
     /// Unsent composer drafts, keyed by room ID (or `room_id/thread_root`).
     pub drafts: HashMap<String, String>,
+    /// Where the open timeline is scrolled up to (`None` at the present),
+    /// kept by the timeline for a restart's snapshot.
+    pub scroll_anchor: Option<crate::resume::ScrollAnchor>,
+    /// A scroll position a restart left, for its timeline to go back to.
+    pub resume_scroll: Option<crate::resume::ScrollAnchor>,
+    /// The rest of what a restart left, applied once the rooms are in.
+    resume: Option<crate::resume::Resume>,
 }
 
 /// How long a cached profile card stays fresh before re-fetching from the homeserver.
@@ -222,7 +229,12 @@ pub struct ProfileTarget {
 
 /// When to first look for a new version, and how often after.
 const UPDATE_FIRST: Duration = Duration::from_secs(20);
-const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+const UPDATE_EVERY: Duration = Duration::from_secs(60 * 60);
+/// Untouched this long with the window in the background (or
+/// [`RESTART_IDLE_FOCUSED`] in front), the app restarts into an installed
+/// update by itself.
+const RESTART_IDLE: Duration = Duration::from_secs(3 * 60);
+const RESTART_IDLE_FOCUSED: Duration = Duration::from_secs(15 * 60);
 
 /// The least time between two sounds of a kind.
 const SOUND_GAP: Duration = Duration::from_millis(800);
@@ -418,7 +430,17 @@ impl Store {
             profile_card_cache: HashMap::new(),
             pending_deep_link: None,
             drafts: HashMap::new(),
+            scroll_anchor: None,
+            resume_scroll: None,
+            resume: cx.try_global::<crate::resume::Pending>().and_then(|p| p.0.clone()),
         };
+        if let Some(resume) = &mut store.resume {
+            // Drafts first: a composer reads its own when it opens.
+            store.drafts = std::mem::take(&mut resume.drafts);
+            store.resume_scroll = resume.scroll.take();
+            store.settings = resume.settings.as_deref().and_then(|l| SettingsSection::ALL.into_iter().find(|s| s.label() == l));
+        }
+        cx.set_global(crate::resume::Pending(None));
         // The saved look and zoom, before anything is drawn.
         crate::theme::set_zoom(store.prefs.zoom);
         let data_dir = Backend::global(cx).data_dir.clone();
@@ -546,7 +568,18 @@ impl Store {
             };
             let _ = this.update(cx, |s, cx| {
                 s.update = match found {
-                    Ok(release) if horo_core::update::is_newer(&release.version, env!("CARGO_PKG_VERSION")) => UpdateState::Available(release),
+                    Ok(release) if horo_core::update::is_newer(&release.version, env!("CARGO_PKG_VERSION")) => {
+                        // Put it in place now, quietly; the restart waits for
+                        // a quiet moment. (Windows' installer restarts the app
+                        // itself, so there the install waits too.)
+                        let quietly = s.prefs.auto_update && crate::updater::installable() && !cfg!(target_os = "windows");
+                        s.update = UpdateState::Available(release);
+                        if quietly {
+                            s.install_update(cx);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     Ok(_) => UpdateState::UpToDate,
                     Err(e) if asked => UpdateState::Failed(e),
                     // A quiet look that failed leaves what was known.
@@ -767,6 +800,7 @@ impl Store {
                     store.watch_presence(cx);
                     store.spaces_fetched = None;
                     store.refresh_spaces(cx);
+                    store.apply_resume(cx);
                     cx.notify();
                 }
                 Ok(Err(e)) => store.failed(e.to_string(), cx),
@@ -1001,6 +1035,41 @@ impl Store {
         }
     }
 
+    /// Where the app is now, for [`crate::resume`] to bring back after a
+    /// restart into an update.
+    pub fn snapshot(&self, cx: &mut Context<Self>) -> crate::resume::Resume {
+        crate::resume::Resume {
+            saved_at: 0,
+            window: crate::resume::main_window(cx),
+            space: self.space.clone(),
+            room: self.room.clone(),
+            thread: self.thread.clone(),
+            settings: self.settings.map(|s| s.label().to_owned()),
+            drafts: self.drafts.clone(),
+            scroll: self.scroll_anchor.clone(),
+            call: self.call.as_ref().map(|c| crate::resume::SavedCall { room_id: c.room_id.clone(), muted: c.muted, deafened: c.deafened }),
+        }
+    }
+
+    /// Go back to where a restart left off, once the rooms are in: what's
+    /// since been left is skipped.
+    fn apply_resume(&mut self, cx: &mut Context<Self>) {
+        let Some(resume) = self.resume.take() else { return };
+        let known = |id: &str| self.rooms.iter().any(|r| r.id == id);
+        let (room, call) = (resume.room.filter(|r| known(r)), resume.call.filter(|c| known(&c.room_id)));
+        if resume.space.is_some() {
+            self.open_space(resume.space, cx);
+        }
+        if let Some(room) = room {
+            self.open_room(room, cx);
+            self.open_thread(resume.thread, cx);
+        }
+        if let Some(call) = call {
+            self.join_call_as(call.room_id, call.muted, call.deafened, cx);
+        }
+        cx.notify();
+    }
+
     pub fn open_room(&mut self, room: String, cx: &mut Context<Self>) {
         if self.room.as_deref() != Some(room.as_str()) {
             self.thread = None;
@@ -1197,12 +1266,43 @@ impl Store {
                         store.away = true;
                         store.publish_own(OwnPresence::Unavailable, cx);
                     }
+                    store.restart_if_quiet(cx);
                 }) else {
                     break;
                 };
             }
         })
         .detach();
+    }
+
+    /// With an update ready and nobody using the app, restart into it: the
+    /// snapshot brings back the window, room, scroll and drafts. Never in a
+    /// call, while one rings, or with a dialog or picture open.
+    fn restart_if_quiet(&mut self, cx: &mut Context<Self>) {
+        if !self.prefs.auto_update || !matches!(self.phase, Phase::SignedIn(_)) {
+            return;
+        }
+        let ready = match self.update {
+            UpdateState::Installed(_) => true,
+            UpdateState::Available(_) => cfg!(target_os = "windows") && crate::updater::installable(),
+            _ => false,
+        };
+        let idle_for = if self.window_active { RESTART_IDLE_FOCUSED } else { RESTART_IDLE };
+        let busy = self.call.is_some() || self.incoming.is_some() || self.verification.is_some() || self.lightbox.is_some();
+        if !ready || busy || self.last_activity.elapsed() < idle_for {
+            return;
+        }
+        tracing::info!("restarting into the installed update while idle");
+        if matches!(self.update, UpdateState::Installed(_)) {
+            self.restart_into_update(cx);
+        } else {
+            // Windows: its installer quits and restarts us; leave where we were first.
+            let snapshot = self.snapshot(cx);
+            if let Err(e) = crate::resume::save(&Backend::global(cx).data_dir, &snapshot) {
+                tracing::warn!("saving where we were for the restart: {e}");
+            }
+            self.install_update(cx);
+        }
     }
 
     /// Manually pick Online, Away, or Invisible from the bottom-left user bar.

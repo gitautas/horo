@@ -1161,7 +1161,7 @@ impl Settings {
             (UpdateState::Checking, _) => ("looking for a new version…".to_owned(), false),
             (UpdateState::UpToDate, _) => ("you're on the latest version~".to_owned(), false),
             (UpdateState::Failed(e), _) => (format!("couldn't look for a new version: {e}"), true),
-            _ => ("checked automatically every few hours".to_owned(), false),
+            _ => ("checked automatically every hour".to_owned(), false),
         };
         let action = match offer {
             Some((_, button)) => button,
@@ -1187,6 +1187,23 @@ impl Settings {
                             .child(div().mt_1().text_xs().line_height(gpui::relative(1.5)).text_color(if warn { palette.idle } else { palette.text_tertiary }).child(line)),
                     )
                     .child(action),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .line_height(gpui::relative(1.5))
+                            .text_color(palette.text_secondary)
+                            .child("install updates by themselves and restart into them while you're away (never mid-call), right back where you were"),
+                    )
+                    .child(Switch::new("auto-update").checked(self.store.read(cx).prefs.auto_update).on_click(cx.listener(|this, on, _, cx| {
+                        let on = *on;
+                        this.store.update(cx, |s, cx| s.update_prefs(|p| p.auto_update = on, cx));
+                    }))),
             )
             .into_any_element()
     }

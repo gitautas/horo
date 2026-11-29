@@ -23,6 +23,7 @@ pub mod packs;
 pub mod prefs;
 pub mod ptt;
 pub mod registration;
+pub mod resume;
 pub mod presence;
 pub mod rich;
 pub mod rooms;
@@ -111,6 +112,9 @@ gpui::actions!(
         ToggleFullScreen,
         /// Open/close the hidden RTC media debug overlay (⌘⇧⌥D / Ctrl+Shift+Alt+D).
         ToggleRtcDebug,
+        /// Restart the way an update does, coming back where it was: dev
+        /// builds only, which never update, to try that out.
+        RestartInPlace,
     ]
 );
 
@@ -157,6 +161,8 @@ pub fn init(backend: Backend, cx: &mut App) {
     gpui_component::init(cx);
     theme::install(cx);
     alerts::init();
+    // What a restart into an update left, for the window and the store.
+    cx.set_global(resume::Pending(resume::take(&backend.data_dir)));
     cx.set_global(backend);
     // ⌘ on macOS, Ctrl elsewhere. (This gpui has no `secondary-`: it
     // panics on it at startup.)
@@ -258,7 +264,10 @@ fn menus() -> Vec<gpui::Menu> {
                 MenuItem::separator(),
                 MenuItem::action("RTC Debug…", ToggleRtcDebug),
                 // macOS adds Enter Full Screen to a menu named View itself.
-            ],
+            ]
+            .into_iter()
+            .chain((!updater::installable()).then(|| MenuItem::action("Restart in Place (dev)", RestartInPlace)))
+            .collect(),
         ),
         menu("Window", vec![MenuItem::action("Minimize", Minimize), MenuItem::action("Zoom", ZoomWindow)]),
     ]
@@ -266,9 +275,11 @@ fn menus() -> Vec<gpui::Menu> {
 
 /// The main window.
 pub fn open_window(cx: &mut App) -> anyhow::Result<()> {
-    let bounds = Bounds::centered(None, size(px(1180.), px(780.)), cx);
+    // Where it was before a restart into an update, if that's still on a screen.
+    let saved = cx.try_global::<resume::Pending>().and_then(|p| p.0.as_ref()?.window).filter(|w| resume::on_a_display(w, cx));
+    let window_bounds = saved.map_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1180.), px(780.)), cx)), |w| w.window_bounds());
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(window_bounds),
         // No title bar: the traffic lights sit over the spaces rail, as the
         // Tauri build's overlay title bar has them, and the columns' tops
         // drag the window.
@@ -284,10 +295,11 @@ pub fn open_window(cx: &mut App) -> anyhow::Result<()> {
         app_id: Some("horo".into()),
         ..Default::default()
     };
-    cx.open_window(options, |window, cx| {
+    let handle = cx.open_window(options, |window, cx| {
         let view = cx.new(|cx| views::app::AppView::new(window, cx));
         cx.new(|cx| gpui_component::Root::new(view, window, cx))
     })?;
+    cx.set_global(resume::MainWindow(handle.into()));
     cx.activate(true);
     Ok(())
 }

@@ -50,6 +50,8 @@ const PAGINATE_WITHIN: usize = 8;
 const FILL_UNTIL: usize = 30;
 /// …but no more than this many, so a room of hidden events can't spin.
 const MAX_FILL_PAGES: u32 = 8;
+/// Pages fetched, at most, looking for where a restart left a timeline.
+const MAX_RESUME_PAGES: u32 = 10;
 
 pub struct Timeline {
     room_id: OwnedRoomId,
@@ -71,6 +73,8 @@ pub struct Timeline {
     at_start: bool,
     /// Pages fetched to fill the screen since the room opened.
     fill_pages: u32,
+    /// Pages fetched looking for where a restart left this timeline.
+    resume_pages: u32,
     error: Option<SharedString>,
     /// A read marker is due to go out shortly.
     marking_read: bool,
@@ -225,6 +229,9 @@ impl Timeline {
                     timeline.scrolled_up = next;
                     cx.notify();
                 }
+                // Where we are, for a restart to come back to.
+                let anchor = is_scrolled.then(|| timeline.anchor()).flatten();
+                timeline.store.update(cx, |s, _| s.scroll_anchor = anchor);
                 if paginate {
                     timeline.paginate(cx);
                 }
@@ -252,6 +259,7 @@ impl Timeline {
             paginating: false,
             at_start: false,
             fill_pages: 0,
+            resume_pages: 0,
             error: None,
             marking_read: false,
             confirm_delete: None,
@@ -310,7 +318,42 @@ impl Timeline {
         if self.thread_root.is_none() {
             self.load_pins(cx);
         }
+        self.store.update(cx, |s, _| s.scroll_anchor = None);
+        self.resume_scroll(cx);
         cx.notify();
+    }
+
+    /// The first message at or below the top of the view, and how far
+    /// into it the view starts.
+    fn anchor(&self) -> Option<crate::resume::ScrollAnchor> {
+        let top = self.list.logical_scroll_top();
+        let (ix, event_id) = self.items.iter().enumerate().skip(top.item_ix).find_map(|(ix, i)| Some((ix, i.event.as_ref()?.event_id.clone()?)))?;
+        let offset = if ix == top.item_ix { f32::from(top.offset_in_item) } else { 0. };
+        Some(crate::resume::ScrollAnchor { timeline: self.key.clone(), event_id, offset })
+    }
+
+    /// Scroll back to where a restart left this timeline, paging back
+    /// (a few pages at most) until that message is in.
+    fn resume_scroll(&mut self, cx: &mut Context<Self>) {
+        let Some(anchor) = self.store.read(cx).resume_scroll.clone() else { return };
+        if anchor.timeline != self.key {
+            // Another timeline opened first: that place is gone.
+            self.store.update(cx, |s, _| s.resume_scroll = None);
+            return;
+        }
+        if let Some(ix) = self.items.iter().position(|i| i.event.as_ref().and_then(|e| e.event_id.as_deref()) == Some(anchor.event_id.as_str())) {
+            self.list.scroll_to(ListOffset { item_ix: ix, offset_in_item: gpui::px(anchor.offset) });
+            self.store.update(cx, |s, _| {
+                s.resume_scroll = None;
+                s.scroll_anchor = Some(anchor);
+            });
+            cx.notify();
+        } else if self.at_start || self.resume_pages >= MAX_RESUME_PAGES {
+            self.store.update(cx, |s, _| s.resume_scroll = None);
+        } else if !self.paginating {
+            self.resume_pages += 1;
+            self.paginate(cx);
+        }
     }
 
     /// Whether the divider or marker at `ix` has nothing drawn under it.
@@ -383,6 +426,7 @@ impl Timeline {
         if self.thread_root.is_none() {
             self.load_pins(cx);
         }
+        self.resume_scroll(cx);
         cx.notify();
     }
 
@@ -411,6 +455,7 @@ impl Timeline {
                             timeline.fill_pages += 1;
                             timeline.paginate(cx);
                         }
+                        timeline.resume_scroll(cx);
                     }
                     Ok(Err(e)) => tracing::warn!("paginating {}: {e}", timeline.room_id),
                     Err(e) => tracing::warn!("paginating {}: {e}", timeline.room_id),

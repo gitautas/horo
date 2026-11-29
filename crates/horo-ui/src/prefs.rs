@@ -154,6 +154,9 @@ pub struct Prefs {
     /// VP8 (where the GPU has an encoder). Off by default: Linux clients and
     /// releases before 0.12.32 can't decode H.264 and would see a black tile.
     pub hardware_video_encoding: bool,
+    /// Install new versions by themselves and restart into them while
+    /// nobody's using the app (never mid-call), back where it was.
+    pub auto_update: bool,
     /// Remembered per-user local voice volume (`0.0..=2.0`), keyed by Matrix user ID.
     pub user_volumes: std::collections::HashMap<String, f32>,
     /// Remembered per-user local screen-share audio volume (`0.0..=2.0`), keyed by Matrix user ID.
@@ -235,6 +238,7 @@ impl Default for Prefs {
             screen_quality: ScreenQuality::default(),
             share_screen_audio: true,
             hardware_video_encoding: false,
+            auto_update: true,
             user_volumes: std::collections::HashMap::new(),
             user_screen_volumes: std::collections::HashMap::new(),
             pip_corner: "bottomRight".into(),
