@@ -111,7 +111,8 @@ fn people(call: &CallView, profiles: &HashMap<String, Known>) -> Vec<Person> {
         out.push(person);
     };
     if let Some(me) = &call.identity {
-        add(me, "", call.muted, true, false, false, false);
+        // Our own flags, so the roster shows our camera / screen icons too.
+        add(me, "", call.muted, true, call.camera, call.sharing, false);
     }
     for p in &call.participants {
         add(&p.identity, &p.name, p.muted, false, p.camera, p.screen, p.screen_audio);
@@ -357,7 +358,9 @@ fn tiles(call: &CallView, store: &Entity<Store>, cx: &mut App) -> Vec<Tile> {
         let id = person.identity.clone();
         let mine = id.is_some() && id == call.identity;
         let key = id.clone().unwrap_or_else(|| person.user_id.clone());
+        // Our own share is drawn from the local capture just below.
         if person.screen
+            && !mine
             && let Some(identity) = &id
         {
             out.push(Tile { key: screen_key(identity), shows: Shows::Screen { identity: identity.clone() }, person: person.clone() });
