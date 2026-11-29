@@ -131,7 +131,12 @@ impl Vp8Encoder {
             cfg.g_h = height;
             // Timestamps in milliseconds.
             cfg.g_timebase = ffi::vpx_rational { num: 1, den: 1000 };
-            cfg.g_threads = std::thread::available_parallelism().map_or(2, |n| n.get().min(4) as u32);
+            // libvpx's row threads busy-wait on the row above, so below ~1MP
+            // they spin far more than they encode (profiled: ~3x at 720p and
+            // under). Camera layers stay single-threaded and run side by side
+            // in `VideoFeed::push`; only large screen shares get a second row thread.
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            cfg.g_threads = if u64::from(width) * u64::from(height) >= 1280 * 960 && cores > 6 { 2 } else { 1 };
             cfg.g_lag_in_frames = 0;
             cfg.g_error_resilient = ffi::VPX_ERROR_RESILIENT_DEFAULT;
             cfg.rc_end_usage = ffi::vpx_rc_mode_VPX_CBR;

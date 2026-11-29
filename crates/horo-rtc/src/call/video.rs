@@ -293,7 +293,7 @@ impl VideoFeed {
         let desired_codec = decode_codec_tag(self.codec.load(Ordering::Relaxed));
         let periodic_key = self.last_keyframe.is_none_or(|at| now.duration_since(at) >= MAX_KEYFRAME_INTERVAL);
         let mut keyframe = self.keyframe.swap(false, Ordering::Relaxed) || self.encoders.iter().any(Option::is_none) || periodic_key;
-        for (i, (layer, rid)) in layers.into_iter().enumerate() {
+        for (i, &(layer, rid)) in layers.iter().enumerate() {
             if self.encoders[i]
                 .as_ref()
                 .is_none_or(|e| e.size() != (layer.width, layer.height) || e.codec() != desired_codec)
@@ -326,9 +326,26 @@ impl VideoFeed {
                 }
                 keyframe = true;
             }
-            let Some(encoder) = &mut self.encoders[i] else { continue };
-            let codec = encoder.codec();
-            match encoder.encode(layer, elapsed.as_millis() as i64, keyframe) {
+        }
+        // Encode the layers side by side, each single-threaded: libvpx's own
+        // row threads spin on small pictures, separate layers never wait on
+        // each other. The largest layer runs here, the rest on scoped threads.
+        let at_ms = elapsed.as_millis() as i64;
+        let mut jobs: Vec<_> = self.encoders.iter_mut().zip(&layers).enumerate().filter_map(|(i, (e, &(layer, _)))| Some((i, e.as_mut()?, layer))).collect();
+        let results = std::thread::scope(|scope| {
+            let last = jobs.pop();
+            let spawned: Vec<_> = jobs
+                .into_iter()
+                .map(|(i, encoder, layer)| scope.spawn(move || (i, encoder.codec(), encoder.encode(layer, at_ms, keyframe))))
+                .collect();
+            let mine = last.map(|(i, encoder, layer)| (i, encoder.codec(), encoder.encode(layer, at_ms, keyframe)));
+            let mut out: Vec<_> = spawned.into_iter().filter_map(|h| h.join().ok()).collect();
+            out.extend(mine);
+            out
+        });
+        for (i, codec, result) in results {
+            let rid = layers[i].1;
+            match result {
                 Ok(packets) => {
                     for packet in packets {
                         self.rates[i].record(now, packet.data.len(), packet.keyframe);
