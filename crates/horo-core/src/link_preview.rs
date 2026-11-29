@@ -35,20 +35,75 @@ pub fn first_url(body: &str) -> Option<String> {
     None
 }
 
+/// Whether a URL is fine to fetch on behalf of whoever posted it: `https://`
+/// on a public host. Previews are fetched for links anyone in a room sends,
+/// so loopback, private, link-local and similar addresses are refused, or
+/// a message could make this machine poke at its own network.
 fn is_safe_url(parsed: &url::Url) -> bool {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn public_v4(ip: Ipv4Addr) -> bool {
+        let [a, b, ..] = ip.octets();
+        !(ip.is_loopback()
+            || ip.is_private()
+            || ip.is_link_local()
+            || ip.is_unspecified()
+            || ip.is_broadcast()
+            || ip.is_multicast()
+            || ip.is_documentation()
+            // Carrier-grade NAT, 100.64.0.0/10.
+            || (a == 100 && (64..128).contains(&b))
+            // "This network" and reserved, 0/8 and 240/4.
+            || a == 0
+            || a >= 240)
+    }
+    fn public_v6(ip: Ipv6Addr) -> bool {
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return public_v4(v4);
+        }
+        let first = ip.segments()[0];
+        !(ip.is_loopback()
+            || ip.is_unspecified()
+            || ip.is_multicast()
+            // Unique local fc00::/7 and link-local fe80::/10.
+            || (first & 0xfe00) == 0xfc00
+            || (first & 0xffc0) == 0xfe80)
+    }
+
     if parsed.scheme() != "https" {
         return false;
     }
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    !(host == "localhost" || host.ends_with(".local") || host == "127.0.0.1" || host == "::1")
+    match parsed.host() {
+        Some(url::Host::Domain(host)) => {
+            let host = host.trim_end_matches('.').to_ascii_lowercase();
+            !(host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host.ends_with(".internal")
+                || host.ends_with(".lan")
+                || host.ends_with(".home.arpa")
+                || !host.contains('.'))
+        }
+        Some(url::Host::Ipv4(ip)) => public_v4(ip),
+        Some(url::Host::Ipv6(ip)) => public_v6(ip),
+        None => false,
+    }
 }
 
 fn build_client(timeout_secs: u64) -> Option<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(timeout_secs))
-        .redirect(reqwest::redirect::Policy::limited(5))
+        // Every hop is held to the same rule as the first URL: a public page
+        // mustn't be able to bounce the fetch onto `http://` or the LAN.
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                attempt.error("too many redirects")
+            } else if is_safe_url(attempt.url()) {
+                attempt.follow()
+            } else {
+                attempt.stop()
+            }
+        }))
         .user_agent(USER_AGENT)
         .build()
         .ok()
@@ -392,5 +447,32 @@ mod tests {
 
         let other = url::Url::parse("https://example.com/page").unwrap();
         assert!(oembed_endpoint(&other).is_none());
+    }
+
+    #[test]
+    fn refuses_local_and_private_hosts() {
+        let safe = |s: &str| is_safe_url(&url::Url::parse(s).unwrap());
+        assert!(safe("https://example.com/a"));
+        assert!(safe("https://93.184.216.34/"));
+        assert!(safe("https://[2606:4700::1111]/"));
+        for bad in [
+            "http://example.com/",
+            "https://localhost/",
+            "https://printer.local/",
+            "https://router/",
+            "https://127.0.0.1/",
+            "https://10.0.0.1/",
+            "https://192.168.1.1/",
+            "https://172.16.5.4/",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.1.1/",
+            "https://0.0.0.0/",
+            "https://[::1]/",
+            "https://[fe80::1]/",
+            "https://[fd00::1]/",
+            "https://[::ffff:127.0.0.1]/",
+        ] {
+            assert!(!safe(bad), "{bad} should be refused");
+        }
     }
 }

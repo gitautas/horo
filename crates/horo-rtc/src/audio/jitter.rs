@@ -210,8 +210,12 @@ impl JitterBuffer {
         // If the earliest queued packet jumped far ahead (e.g. after a brief
         // mute/PTT pause or SFU timestamp resync), snap to it rather than
         // concealing through a dead gap.
+        // A sender in DTX leaves ~400 ms between packets, which shows up here
+        // as a gap about as long as the target delay: with a deep buffer
+        // (up to MAX_TARGET) that's normal, so only a gap past it counts.
+        let max_gap = MAX_GAP.max((self.target_delay() + SLACK).as_micros() as u64 * u64::from(SAMPLE_RATE) / 1_000_000);
         if let Some(&first) = self.packets.keys().next()
-            && first.saturating_sub(next) >= MAX_GAP
+            && first.saturating_sub(next) >= max_gap
         {
             self.stats.rebuffers += 1;
             self.next = None;
@@ -219,6 +223,22 @@ impl JitterBuffer {
             self.in_dtx = false;
             self.silent_in_a_row = 0;
             return self.pop(out);
+        }
+
+        // We've been holding the playhead (stretching) and audio has come
+        // back further on, out of step with the old timestamps: the sender
+        // or the SFU restarted its RTP clock (a PTT release, mute/unmute).
+        // Those missing timestamps were never sent, and the stretch already
+        // spent the time, so pick up at the new audio rather than conceal
+        // through the gap, which would only invent sound and add delay.
+        // Frames lost on the same clock stay a whole number of frames apart
+        // and are still filled (FEC or concealment) below.
+        if self.stretched_in_a_row > 0
+            && let Some(&first) = self.packets.keys().next()
+            && first >= next + FRAME_U64
+            && (first - next) % FRAME_U64 != 0
+        {
+            next = first;
         }
 
         // Too much waiting: skip a frame to bring the delay back down.

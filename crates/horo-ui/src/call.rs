@@ -719,6 +719,13 @@ impl Store {
     }
 
     pub fn set_call_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        self.set_call_muted_cued(muted, true, cx);
+    }
+
+    /// [`Self::set_call_muted`], with the mute/unmute cue only if `cue`:
+    /// Push-to-Talk flips this on every press and release, and a sound each
+    /// time would be noise in your own ears.
+    fn set_call_muted_cued(&mut self, muted: bool, cue: bool, cx: &mut Context<Self>) {
         let changed = self.call.as_ref().is_some_and(|v| v.muted != muted);
         if let Some(live) = &self.call_live {
             live.call.set_muted(muted);
@@ -732,7 +739,7 @@ impl Store {
             };
             view.loud_at = None;
         }
-        if changed {
+        if changed && cue {
             let cue = if muted { crate::sounds::CallCue::Mute } else { crate::sounds::CallCue::Unmute };
             crate::sounds::play_call_cue(cue, self.prefs.notification_volume, self.prefs.audio_output.clone());
         }
@@ -770,51 +777,54 @@ impl Store {
     /// Adjust a remote participant's local volume (`0.0`..=`2.0`) in the active call,
     /// and remember it by Matrix user ID for future calls.
     pub fn set_participant_volume(&mut self, identity: String, volume: f32, cx: &mut Context<Self>) {
-        let clamped = volume.clamp(0.0, 2.0);
-        if let Some(live) = &self.call_live {
-            live.call.set_participant_volume(&identity, clamped);
-        }
-        let uid = user_of(&identity).to_owned();
-        if let Some(view) = &mut self.call {
-            if (clamped - 1.0).abs() < 0.001 {
-                view.participant_volumes.remove(&identity);
-            } else {
-                view.participant_volumes.insert(identity, clamped);
-            }
-        }
-        self.update_prefs(
-            |p| {
-                if (clamped - 1.0).abs() < 0.001 {
-                    p.user_volumes.remove(&uid);
-                } else {
-                    p.user_volumes.insert(uid, clamped);
-                }
-            },
-            cx,
-        );
+        self.adjust_volume(false, identity, volume, true, false, cx);
     }
 
     /// Adjust a remote participant's screen-share audio local volume (`0.0`..=`2.0`) in the active call,
     /// and remember it by Matrix user ID for future calls.
     pub fn set_screen_audio_volume(&mut self, identity: String, volume: f32, cx: &mut Context<Self>) {
+        self.adjust_volume(true, identity, volume, true, false, cx);
+    }
+
+    /// The one place a participant's voice (or, `screen`, screen-share audio)
+    /// volume changes: in the call now, in the view, and (`save`) in prefs.
+    /// A change that didn't come from its slider (a mute or reset button)
+    /// drops the slider, so the next draw makes it again at the new value.
+    fn adjust_volume(&mut self, screen: bool, identity: String, volume: f32, save: bool, from_slider: bool, cx: &mut Context<Self>) {
         let clamped = volume.clamp(0.0, 2.0);
+        let normal = (clamped - 1.0).abs() < 0.001;
         if let Some(live) = &self.call_live {
-            live.call.set_screen_audio_volume(&identity, clamped);
+            if screen {
+                live.call.set_screen_audio_volume(&identity, clamped);
+            } else {
+                live.call.set_participant_volume(&identity, clamped);
+            }
+        }
+        if !from_slider {
+            let key = if screen { horo_rtc::call::screen_key(&identity) } else { identity.clone() };
+            self.call_volume_sliders.remove(&key);
         }
         let uid = user_of(&identity).to_owned();
         if let Some(view) = &mut self.call {
-            if (clamped - 1.0).abs() < 0.001 {
-                view.screen_audio_volumes.remove(&identity);
+            let table = if screen { &mut view.screen_audio_volumes } else { &mut view.participant_volumes };
+            if normal {
+                table.remove(&identity);
             } else {
-                view.screen_audio_volumes.insert(identity, clamped);
+                table.insert(identity, clamped);
             }
         }
+        if !save {
+            cx.notify();
+            return;
+        }
+        // Writes settings.json: once per change, not per pixel of a drag.
         self.update_prefs(
             |p| {
-                if (clamped - 1.0).abs() < 0.001 {
-                    p.user_screen_volumes.remove(&uid);
+                let table = if screen { &mut p.user_screen_volumes } else { &mut p.user_volumes };
+                if normal {
+                    table.remove(&uid);
                 } else {
-                    p.user_screen_volumes.insert(uid, clamped);
+                    table.insert(uid, clamped);
                 }
             },
             cx,
@@ -961,10 +971,11 @@ impl Store {
         let slider = cx.new(|_| gpui_component::slider::SliderState::new().min(0.0).max(2.0).step(0.01).default_value(vol));
         let id = identity.to_owned();
         cx.subscribe(&slider, move |store, _, event: &gpui_component::slider::SliderEvent, cx| {
-            let val = match event {
-                gpui_component::slider::SliderEvent::Change(v) | gpui_component::slider::SliderEvent::Release(v) => v.start(),
+            let (val, save) = match event {
+                gpui_component::slider::SliderEvent::Change(v) => (v.start(), false),
+                gpui_component::slider::SliderEvent::Release(v) => (v.start(), true),
             };
-            store.set_participant_volume(id.clone(), val, cx);
+            store.adjust_volume(false, id.clone(), val, save, true, cx);
         })
         .detach();
         self.call_volume_sliders.insert(identity.to_owned(), slider.clone());
@@ -985,10 +996,11 @@ impl Store {
         let slider = cx.new(|_| gpui_component::slider::SliderState::new().min(0.0).max(2.0).step(0.01).default_value(vol));
         let id = identity.to_owned();
         cx.subscribe(&slider, move |store, _, event: &gpui_component::slider::SliderEvent, cx| {
-            let val = match event {
-                gpui_component::slider::SliderEvent::Change(v) | gpui_component::slider::SliderEvent::Release(v) => v.start(),
+            let (val, save) = match event {
+                gpui_component::slider::SliderEvent::Change(v) => (v.start(), false),
+                gpui_component::slider::SliderEvent::Release(v) => (v.start(), true),
             };
-            store.set_screen_audio_volume(id.clone(), val, cx);
+            store.adjust_volume(true, id.clone(), val, save, true, cx);
         })
         .detach();
         self.call_volume_sliders.insert(key, slider.clone());
@@ -1165,7 +1177,7 @@ impl Store {
                 live.call.set_gate_threshold(horo_rtc::audio::gate::GATE_OFF_DB);
             }
             if self.call.as_ref().is_some_and(|c| c.muted) {
-                self.set_call_muted(false, cx);
+                self.set_call_muted_cued(false, false, cx);
             }
         } else {
             let epoch = self.ptt_release_epoch;
@@ -1179,7 +1191,7 @@ impl Store {
                         && store.prefs.push_to_talk
                         && store.call.as_ref().is_some_and(|c| c.is_live() && !c.muted)
                     {
-                        store.set_call_muted(true, cx);
+                        store.set_call_muted_cued(true, false, cx);
                     }
                 });
             })
@@ -1219,7 +1231,24 @@ impl Store {
             view.participant_volumes.clear();
             view.screen_audio_volumes.clear();
         }
-        cx.notify();
+        // The sliders show the old values until they're made again, and the
+        // remembered volumes would come straight back next call.
+        self.call_volume_sliders.clear();
+        if ids.is_empty() && screen_ids.is_empty() {
+            cx.notify();
+            return;
+        }
+        self.update_prefs(
+            |p| {
+                for id in &ids {
+                    p.user_volumes.remove(user_of(id));
+                }
+                for id in &screen_ids {
+                    p.user_screen_volumes.remove(user_of(id));
+                }
+            },
+            cx,
+        );
     }
 
     /// Move an active call's camera to a newly chosen device (`before` is

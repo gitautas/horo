@@ -1596,9 +1596,10 @@ impl Speaker {
     pub fn pull(&mut self, out: &mut [f32; FRAME]) {
         let now = Instant::now();
         let mut remotes = self.remotes.lock().unwrap();
-        let volumes = remotes.volumes.clone();
-        let screen_volumes = remotes.screen_volumes.clone();
-        let live = remotes.tracks.values_mut().filter(|r| now.duration_since(r.last_packet) <= IDLE);
+        // Borrowed field by field: this runs on the audio thread every 20 ms,
+        // where copying the volume tables would allocate.
+        let Remotes { tracks, volumes, screen_volumes } = &mut *remotes;
+        let live = tracks.values_mut().filter(|r| now.duration_since(r.last_packet) <= IDLE);
         let mut used = 0;
         let mut speaking_now = Vec::new();
         for remote in live {
@@ -1617,7 +1618,7 @@ impl Speaker {
                         speaking_now.push(id.clone());
                     }
                 }
-                let table = if remote.screen_audio { &screen_volumes } else { &volumes };
+                let table = if remote.screen_audio { &*screen_volumes } else { &*volumes };
                 let gain = remote.identity.as_deref().and_then(|id| table.get(id).copied()).unwrap_or(1.0);
                 if gain <= 0.001 {
                     continue;

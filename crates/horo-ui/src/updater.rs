@@ -10,7 +10,9 @@
 //!
 //! [`PUBKEY`]: horo_core::update::PUBKEY
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+#[cfg(not(any(target_os = "macos", windows)))]
+use std::path::Path;
 
 use cargo_packager_updater::{Config, UpdaterBuilder, WindowsConfig, WindowsUpdateInstallMode};
 
@@ -194,7 +196,7 @@ fn install_linux(current: semver::Version, config: Config, version: &str) -> Res
 
 /// Atomically replace `target` with `bytes` using a sibling temp file on the
 /// same filesystem, preserving executable permissions.
-#[cfg(unix)]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn atomic_replace_executable(target: &Path, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
@@ -225,17 +227,30 @@ fn install_deb_bytes(version: &str, bytes: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
-    let deb_path = std::env::temp_dir().join(format!("horo-update-{version}-{}.deb", std::process::id()));
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    // The verified package is installed as root, so nobody else may get to
+    // swap it in between: a fresh directory only we can write to (anything
+    // already at a name in the shared temp dir could be someone else's),
+    // readable by apt's unprivileged `_apt` user.
+    let dir = (0..16)
+        .find_map(|attempt| {
+            let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+            let dir = std::env::temp_dir().join(format!("horo-update-{}-{nanos:x}-{attempt}", std::process::id()));
+            std::fs::DirBuilder::new().mode(0o755).create(&dir).ok().map(|()| dir)
+        })
+        .ok_or("couldn't make a private folder for the update")?;
+    let deb_path = dir.join(format!("horo-{version}.deb"));
     let write_res = (|| -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&deb_path)?;
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&deb_path)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        // World-readable so apt's unprivileged `_apt` user can read the local .deb.
+        // The umask may have narrowed the mode above.
         std::fs::set_permissions(&deb_path, std::fs::Permissions::from_mode(0o644))?;
         Ok(())
     })();
     if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&deb_path);
+        let _ = std::fs::remove_dir_all(&dir);
         return Err(format!("couldn't write temporary .deb: {err}"));
     }
 
@@ -248,7 +263,7 @@ fn install_deb_bytes(version: &str, bytes: &[u8]) -> Result<(), String> {
         std::process::Command::new("pkexec").args(["dpkg", "-i"]).arg(&deb_path).output()
     };
 
-    let _ = std::fs::remove_file(&deb_path);
+    let _ = std::fs::remove_dir_all(&dir);
 
     let output = output.map_err(|e| format!("couldn't launch pkexec: {e}"))?;
     if output.status.success() {
@@ -352,7 +367,7 @@ mod tests {
         assert_eq!(strip_appdir_entries("/usr/bin:/bin", appdir), Some("/usr/bin:/bin".to_owned()));
     }
 
-    #[cfg(unix)]
+    #[cfg(not(any(target_os = "macos", windows)))]
     #[test]
     fn atomic_replace_updates_bytes_and_keeps_executable_bit() {
         use std::os::unix::fs::PermissionsExt;

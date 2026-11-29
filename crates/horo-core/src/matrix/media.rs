@@ -371,125 +371,6 @@ pub async fn save_to(client: &Client, mxc: &str, destination: &str) -> Result<()
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const MXC: &str = "mxc://uwu.gg/AbCdEf123";
-
-    fn encoded() -> String {
-        // What `encodeURIComponent` produces on the JS side.
-        MXC.replace(':', "%3A").replace('/', "%2F")
-    }
-
-    #[test]
-    fn parses_the_macos_and_linux_form() {
-        // Here `media` is the URL *host*, and the mxc is the whole path.
-        let request = parse_request(&format!("horo://media/{}", encoded())).unwrap();
-        assert_eq!(request.mxc, MXC);
-        assert_eq!(request.size, None);
-    }
-
-    #[test]
-    fn parses_the_windows_and_android_form() {
-        // Here the host is the app and `media` is a path segment.
-        let request =
-            parse_request(&format!("http://horo.localhost/media/{}", encoded())).unwrap();
-        assert_eq!(request.mxc, MXC);
-    }
-
-    #[test]
-    fn reads_thumbnail_dimensions_and_mime_hint() {
-        let request =
-            parse_request(&format!("horo://media/{}?w=64&h=48&mime=image/png", encoded()))
-                .unwrap();
-        assert_eq!(request.size, Some((64, 48)));
-        assert_eq!(request.mime_hint.as_deref(), Some("image/png"));
-    }
-
-    #[test]
-    fn ignores_degenerate_dimensions() {
-        // A zero or half-specified size means "give me the original", not a
-        // request for a 0-pixel thumbnail.
-        assert_eq!(parse_request(&format!("horo://media/{}?w=0&h=0", encoded())).unwrap().size, None);
-        assert_eq!(parse_request(&format!("horo://media/{}?w=64", encoded())).unwrap().size, None);
-    }
-
-    #[test]
-    fn rejects_anything_that_is_not_an_mxc_uri() {
-        // The WebView is untrusted input; this must not become an SSRF vector.
-        assert!(parse_request("horo://media/https%3A%2F%2Fevil.example%2Fx").is_none());
-        assert!(parse_request("horo://media/%2Fetc%2Fpasswd").is_none());
-        assert!(parse_request("horo://other/whatever").is_none());
-    }
-
-    #[test]
-    fn parses_the_probe_wkwebview_opens_video_with() {
-        // The very first thing WKWebView asks for.
-        assert_eq!(parse_range("bytes=0-1", 1000), Some(ByteRange { start: 0, end: 1 }));
-    }
-
-    #[test]
-    fn parses_open_ended_and_suffix_ranges() {
-        assert_eq!(parse_range("bytes=500-", 1000), Some(ByteRange { start: 500, end: 999 }));
-        assert_eq!(parse_range("bytes=-100", 1000), Some(ByteRange { start: 900, end: 999 }));
-    }
-
-    #[test]
-    fn clamps_an_end_past_the_content() {
-        assert_eq!(parse_range("bytes=0-99999", 1000), Some(ByteRange { start: 0, end: 999 }));
-    }
-
-    #[test]
-    fn serves_the_first_of_a_multipart_range() {
-        // Legal, but no media element asks for it; one range is a valid answer.
-        assert_eq!(parse_range("bytes=0-9,20-29", 1000), Some(ByteRange { start: 0, end: 9 }));
-    }
-
-    #[test]
-    fn rejects_unsatisfiable_and_malformed_ranges() {
-        // A start past the end would slice out of bounds — this must never
-        // reach the indexing in the protocol handler.
-        assert_eq!(parse_range("bytes=1000-1001", 1000), None);
-        assert_eq!(parse_range("bytes=900-100", 1000), None);
-        assert_eq!(parse_range("bytes=abc-def", 1000), None);
-        assert_eq!(parse_range("items=0-1", 1000), None);
-        assert_eq!(parse_range("bytes=", 1000), None);
-        assert_eq!(parse_range("", 1000), None);
-        assert_eq!(parse_range("bytes=-0", 1000), None);
-        // Nothing to serve from an empty body.
-        assert_eq!(parse_range("bytes=0-1", 0), None);
-    }
-
-    #[test]
-    fn a_full_range_stays_in_bounds() {
-        let range = parse_range("bytes=0-", 10).unwrap();
-        assert_eq!(range.len(), 10);
-        assert_eq!(range.end, 9);
-    }
-
-    #[test]
-    fn sniffs_only_formats_we_render_inline() {
-        assert_eq!(sniff_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]), Some("image/png"));
-        assert_eq!(sniff_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
-        // SVG can carry script, so it must never be served as a renderable image.
-        assert_eq!(sniff_mime(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"), None);
-        assert_eq!(sniff_mime(b"whatever this is"), None);
-    }
-
-    #[test]
-    fn parses_png_and_jpeg_thumbnail_dimensions() {
-        // Minimal PNG header + IHDR (320x180).
-        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
-        png.extend_from_slice(&320u32.to_be_bytes());
-        png.extend_from_slice(&180u32.to_be_bytes());
-        assert_eq!(png_dimensions(&png), Some((320, 180)));
-
-        // Minimal JPEG SOI + SOF0 (640x360).
-        let jpg = [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08, 0x08, 0x01, 0x68, 0x02, 0x80, 0x03];
-        assert_eq!(jpeg_dimensions(&jpg), Some((640, 360)));
-    }
-}
 
 /// A preview thumbnail extracted from a video file.
 pub struct VideoThumbnail {
@@ -635,8 +516,142 @@ pub fn extract_video_thumbnail_bytes(bytes: &[u8], extension: &str) -> Option<Vi
     let ext = extension.trim_start_matches('.').chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>();
     let ext = if ext.is_empty() { "mp4" } else { ext.as_str() };
     let tmp = std::env::temp_dir().join(format!("horo-vid-{}-{:x}.{ext}", std::process::id(), rand::random::<u64>()));
-    std::fs::write(&tmp, bytes).ok()?;
+    // These are often decrypted E2EE videos and the temp dir can be shared
+    // (`/tmp` on Linux): only we may read the copy, and never through a
+    // file someone else planted at the name first.
+    let written = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&tmp)?.write_all(bytes)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return None;
+    }
     let thumb = extract_video_thumbnail(&tmp);
     let _ = std::fs::remove_file(&tmp);
     thumb
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MXC: &str = "mxc://uwu.gg/AbCdEf123";
+
+    fn encoded() -> String {
+        // What `encodeURIComponent` produces on the JS side.
+        MXC.replace(':', "%3A").replace('/', "%2F")
+    }
+
+    #[test]
+    fn parses_the_macos_and_linux_form() {
+        // Here `media` is the URL *host*, and the mxc is the whole path.
+        let request = parse_request(&format!("horo://media/{}", encoded())).unwrap();
+        assert_eq!(request.mxc, MXC);
+        assert_eq!(request.size, None);
+    }
+
+    #[test]
+    fn parses_the_windows_and_android_form() {
+        // Here the host is the app and `media` is a path segment.
+        let request =
+            parse_request(&format!("http://horo.localhost/media/{}", encoded())).unwrap();
+        assert_eq!(request.mxc, MXC);
+    }
+
+    #[test]
+    fn reads_thumbnail_dimensions_and_mime_hint() {
+        let request =
+            parse_request(&format!("horo://media/{}?w=64&h=48&mime=image/png", encoded()))
+                .unwrap();
+        assert_eq!(request.size, Some((64, 48)));
+        assert_eq!(request.mime_hint.as_deref(), Some("image/png"));
+    }
+
+    #[test]
+    fn ignores_degenerate_dimensions() {
+        // A zero or half-specified size means "give me the original", not a
+        // request for a 0-pixel thumbnail.
+        assert_eq!(parse_request(&format!("horo://media/{}?w=0&h=0", encoded())).unwrap().size, None);
+        assert_eq!(parse_request(&format!("horo://media/{}?w=64", encoded())).unwrap().size, None);
+    }
+
+    #[test]
+    fn rejects_anything_that_is_not_an_mxc_uri() {
+        // The WebView is untrusted input; this must not become an SSRF vector.
+        assert!(parse_request("horo://media/https%3A%2F%2Fevil.example%2Fx").is_none());
+        assert!(parse_request("horo://media/%2Fetc%2Fpasswd").is_none());
+        assert!(parse_request("horo://other/whatever").is_none());
+    }
+
+    #[test]
+    fn parses_the_probe_wkwebview_opens_video_with() {
+        // The very first thing WKWebView asks for.
+        assert_eq!(parse_range("bytes=0-1", 1000), Some(ByteRange { start: 0, end: 1 }));
+    }
+
+    #[test]
+    fn parses_open_ended_and_suffix_ranges() {
+        assert_eq!(parse_range("bytes=500-", 1000), Some(ByteRange { start: 500, end: 999 }));
+        assert_eq!(parse_range("bytes=-100", 1000), Some(ByteRange { start: 900, end: 999 }));
+    }
+
+    #[test]
+    fn clamps_an_end_past_the_content() {
+        assert_eq!(parse_range("bytes=0-99999", 1000), Some(ByteRange { start: 0, end: 999 }));
+    }
+
+    #[test]
+    fn serves_the_first_of_a_multipart_range() {
+        // Legal, but no media element asks for it; one range is a valid answer.
+        assert_eq!(parse_range("bytes=0-9,20-29", 1000), Some(ByteRange { start: 0, end: 9 }));
+    }
+
+    #[test]
+    fn rejects_unsatisfiable_and_malformed_ranges() {
+        // A start past the end would slice out of bounds — this must never
+        // reach the indexing in the protocol handler.
+        assert_eq!(parse_range("bytes=1000-1001", 1000), None);
+        assert_eq!(parse_range("bytes=900-100", 1000), None);
+        assert_eq!(parse_range("bytes=abc-def", 1000), None);
+        assert_eq!(parse_range("items=0-1", 1000), None);
+        assert_eq!(parse_range("bytes=", 1000), None);
+        assert_eq!(parse_range("", 1000), None);
+        assert_eq!(parse_range("bytes=-0", 1000), None);
+        // Nothing to serve from an empty body.
+        assert_eq!(parse_range("bytes=0-1", 0), None);
+    }
+
+    #[test]
+    fn a_full_range_stays_in_bounds() {
+        let range = parse_range("bytes=0-", 10).unwrap();
+        assert_eq!(range.len(), 10);
+        assert_eq!(range.end, 9);
+    }
+
+    #[test]
+    fn sniffs_only_formats_we_render_inline() {
+        assert_eq!(sniff_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]), Some("image/png"));
+        assert_eq!(sniff_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        // SVG can carry script, so it must never be served as a renderable image.
+        assert_eq!(sniff_mime(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"), None);
+        assert_eq!(sniff_mime(b"whatever this is"), None);
+    }
+
+    #[test]
+    fn parses_png_and_jpeg_thumbnail_dimensions() {
+        // Minimal PNG header + IHDR (320x180).
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend_from_slice(&320u32.to_be_bytes());
+        png.extend_from_slice(&180u32.to_be_bytes());
+        assert_eq!(png_dimensions(&png), Some((320, 180)));
+
+        // Minimal JPEG SOI + SOF0 (640x360).
+        let jpg = [0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x08, 0x08, 0x01, 0x68, 0x02, 0x80, 0x03];
+        assert_eq!(jpeg_dimensions(&jpg), Some((640, 360)));
+    }
 }
