@@ -718,6 +718,35 @@ impl Store {
         }
     }
 
+    /// Restart into an update that's been installed. Mid-call this leaves
+    /// the call first, the way quitting does: `relaunch` exits on the spot,
+    /// and a session left behind in the room meets the new one under the
+    /// same identity, which is how the others came to lose us after an
+    /// update. Hanging up gets a few seconds; a slow network doesn't hold up
+    /// the restart past that.
+    pub fn restart_into_update(&mut self, cx: &mut Context<Self>) {
+        fn restart_once() {
+            static RESTART: std::sync::Once = std::sync::Once::new();
+            RESTART.call_once(|| crate::updater::relaunch());
+        }
+        self.call = None;
+        let Some(live) = self.call_live.take() else {
+            crate::updater::relaunch();
+        };
+        let hang_up = Self::hang_up_task(live, cx);
+        cx.background_spawn(async move {
+            hang_up.await;
+            restart_once();
+        })
+        .detach();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            restart_once();
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn set_call_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
         self.set_call_muted_cued(muted, true, cx);
     }

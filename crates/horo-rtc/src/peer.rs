@@ -279,8 +279,8 @@ impl Peer {
     }
 
     /// Answer the remote side's offer (the subscriber connection).
-    /// `reset_mids` lists media lines whose `a=msid` owner changed so stale
-    /// `StreamRx` SSRCs from a previous participant/track are purged first.
+    /// `reset_mids` lists media lines the offer hands to a different track
+    /// than before: they're rebuilt from scratch rather than updated.
     pub async fn accept_offer(&self, sdp: &str, reset_mids: Vec<Mid>) -> Result<String> {
         self.ask(|reply| Command::AcceptOffer { sdp: sdp.into(), reset_mids, reply }).await
     }
@@ -767,16 +767,17 @@ impl Driver {
             }
             Command::AcceptOffer { sdp, reset_mids, reply } => {
                 let result = (|| {
-                    // When LiveKit recycles an existing `mid` for a new
-                    // participant/track, str0m's `accept_offer` registers the
-                    // new pre-communicated `a=ssrc:` without resetting
-                    // `Media.depayloaders` — whose `DepacketizingBuffer` then
-                    // drops every new video packet whose `seq_no <= last_processed`.
-                    // Stripping `a=ssrc` on reassigned mids leaves the old
-                    // `StreamRx` in place so the first incoming RTP packet of
-                    // the new stream hits str0m's `map_dynamic_finish`, which
-                    // both replaces the SSRC and calls `reset_depayloaders_for_rid`.
-                    let sdp = if reset_mids.is_empty() { sdp } else { strip_ssrc_for_mids(&sdp, &reset_mids) };
+                    // LiveKit recycles a `mid` for a new track (someone came
+                    // back under the same identity, say). Kept as it is, the
+                    // line's depayloader remembers the old stream's sequence
+                    // numbers and drops the new one's until it passes them;
+                    // and LiveKit's packets carry no `mid` extension, so the
+                    // new SSRC has to be the one the offer announces. Drop the
+                    // line first: str0m then builds it afresh from the offer
+                    // (new SSRC, clean depayloader, a `MediaAdded`).
+                    for mid in reset_mids {
+                        self.rtc.direct_api().remove_media(mid);
+                    }
                     let offer = SdpOffer::from_sdp_string(&sdp).map_err(|e| PeerError::Sdp(e.to_string()))?;
                     let answer = self.rtc.sdp_api().accept_offer(offer)?;
                     self.drain()?;
@@ -1040,50 +1041,9 @@ fn spawn_rfc4571_reader(
     })
 }
 
-/// Strip `a=ssrc:` and `a=ssrc-group:` lines from `m=` sections whose `a=mid:`
-/// is in `reset_mids`, so str0m maps the new SSRC dynamically via the `mid`
-/// RTP header extension and resets its `DepacketizingBuffer` for that mid.
-fn strip_ssrc_for_mids(sdp: &str, reset_mids: &[Mid]) -> String {
-    let mut out = String::with_capacity(sdp.len());
-    let mut section: Vec<&str> = Vec::new();
-    let mut section_mid: Option<&str> = None;
-    let flush = |section: &mut Vec<&str>, section_mid: &mut Option<&str>, out: &mut String| {
-        let strip = section_mid.is_some_and(|m| reset_mids.iter().any(|r| &**r == m));
-        for line in section.drain(..) {
-            if strip && (line.starts_with("a=ssrc:") || line.starts_with("a=ssrc-group:")) {
-                continue;
-            }
-            out.push_str(line);
-            out.push_str("\r\n");
-        }
-        *section_mid = None;
-    };
-    for raw in sdp.lines() {
-        let line = raw.trim_end_matches('\r');
-        if line.starts_with("m=") {
-            flush(&mut section, &mut section_mid, &mut out);
-        } else if let Some(m) = line.strip_prefix("a=mid:") {
-            section_mid = Some(m.trim());
-        }
-        section.push(line);
-    }
-    flush(&mut section, &mut section_mid, &mut out);
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn strip_ssrc_only_touches_reset_mids() {
-        let sdp = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=mid:0\r\na=ssrc:111 cname:a\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=ssrc-group:FID 222 333\r\na=ssrc:222 cname:b\r\na=ssrc:333 cname:b\r\n";
-        let out = strip_ssrc_for_mids(sdp, &[Mid::from("1")]);
-        assert!(out.contains("a=ssrc:111 cname:a"));
-        assert!(!out.contains("a=ssrc:222"));
-        assert!(!out.contains("a=ssrc-group:FID"));
-        assert!(out.contains("a=mid:1"));
-    }
 
     #[test]
     fn turn_uris_in_the_shapes_servers_hand_out() {

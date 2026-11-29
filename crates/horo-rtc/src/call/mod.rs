@@ -405,6 +405,8 @@ impl Call {
             outgoing,
             pending_republish: Vec::new(),
             pending_republish_screen_audio: false,
+            // `open_link` has just sent the microphone's offer.
+            offering: true,
             owners: HashMap::new(),
             sized: std::collections::HashSet::new(),
             events: events_tx.clone(),
@@ -536,6 +538,14 @@ impl Call {
     #[doc(hidden)]
     pub fn sever_media(&self) {
         let _ = self.commands.send(Command::Sever { signalling: false });
+    }
+
+    /// Stop dead without leaving, as a process that exits mid-call does:
+    /// the sockets close, but the server is never told we're going. For
+    /// testing what the others see when we come back under the same identity.
+    #[doc(hidden)]
+    pub fn crash(self) {
+        self.task.abort();
     }
 
     /// Leave the room and wait for the engine to finish.
@@ -700,6 +710,11 @@ struct Engine {
     /// (published one per publisher `Answer` to avoid overlapping offers).
     pending_republish: Vec<Source>,
     pending_republish_screen_audio: bool,
+    /// A publisher offer is out and its answer hasn't come: another offer
+    /// now would cross it (the server answers the first with lines the
+    /// second doesn't have, and the connection fails), so new tracks queue
+    /// in `pending_republish` until it does.
+    offering: bool,
     /// Which participant each subscriber media line belongs to (by mid).
     owners: HashMap<String, (String, String)>,
     /// Camera tracks we've told the server what size we want.
@@ -982,6 +997,7 @@ impl Engine {
         let offer = self.link.publisher.restart(publisher, true).await?;
         if let Some(sdp) = offer {
             signal.offer(sdp, 0)?;
+            self.offering = true;
         }
         self.link.signal = signal;
         self.link.signal_events = signal_events;
@@ -1002,6 +1018,7 @@ impl Engine {
         self.link.subscriber.close();
         self.link = link;
         self.turn = turn;
+        self.offering = true;
         self.publishing = false;
         self.mic_sid = None;
         self.screen_audio_mid = None;
@@ -1138,6 +1155,7 @@ impl Engine {
         })?;
         let (sdp, mid) = self.link.publisher.offer_video(&format!("{}-{cid}", self.identity), cid, layers).await?;
         self.link.signal.offer(sdp, 1)?;
+        self.offering = true;
         let out = self.outgoing(source);
         out.mid = Some(mid);
         out.keyframe.store(true, Ordering::Relaxed);
@@ -1157,6 +1175,7 @@ impl Engine {
         })?;
         let (sdp, mid) = self.link.publisher.offer_audio(&format!("{}-screen-audio", self.identity), SCREEN_AUDIO_CID).await?;
         self.link.signal.offer(sdp, 1)?;
+        self.offering = true;
         self.screen_audio_mid = Some(mid);
         Ok(())
     }
@@ -1164,7 +1183,9 @@ impl Engine {
     async fn set_screen_audio(&mut self, on: bool) -> Result<(), Trouble> {
         self.screen_audio_on.store(on, Ordering::Relaxed);
         if on && self.screen_audio_mid.is_none() {
-            if let Err(e) = self.publish_screen_audio().await {
+            if self.offering {
+                self.pending_republish_screen_audio = true;
+            } else if let Err(e) = self.publish_screen_audio().await {
                 tracing::warn!("{}: publishing screen audio: {e}", self.identity);
             }
         } else if let Some(sid) = self.screen_audio_sid.clone() {
@@ -1178,7 +1199,11 @@ impl Engine {
         let sid = self.outgoing(source).sid.clone();
         if on && mid_is_none {
             self.outgoing(source).on.store(true, Ordering::Relaxed);
-            if let Err(e) = self.publish(source).await {
+            if self.offering {
+                if !self.pending_republish.contains(&source) {
+                    self.pending_republish.push(source);
+                }
+            } else if let Err(e) = self.publish(source).await {
                 tracing::warn!("{}: publishing {source:?}: {e}", self.identity);
             }
         } else if let Some(sid) = sid {
@@ -1250,6 +1275,7 @@ impl Engine {
                 if let Err(e) = self.link.publisher.accept_answer(&answer.sdp).await {
                     return Err(Trouble::Rejoin(format!("publisher answer: {e}")));
                 }
+                self.offering = false;
                 // Any initial keyframe encoded before this Answer arrived was
                 // dropped while the track had no negotiated VP8 payload type;
                 // force a fresh keyframe now so LiveKit's DownTrack starts
@@ -1259,23 +1285,29 @@ impl Engine {
                         out.keyframe.store(true, Ordering::Relaxed);
                     }
                 }
-                // After a rejoin, republish one queued track per completed
-                // offer/answer round-trip so we never have two overlapping offers.
-                if let Some(source) = self.pending_republish.first().copied() {
-                    self.pending_republish.remove(0);
-                    if self.outgoing(source).on.load(Ordering::Relaxed)
-                        && self.outgoing(source).mid.is_none()
-                        && let Err(e) = self.publish(source).await
-                    {
-                        tracing::warn!("{}: republishing {source:?}: {e}", self.identity);
-                    }
-                } else if self.pending_republish_screen_audio {
-                    self.pending_republish_screen_audio = false;
-                    if self.screen_audio_on.load(Ordering::Relaxed)
-                        && self.screen_audio_mid.is_none()
-                        && let Err(e) = self.publish_screen_audio().await
-                    {
-                        tracing::warn!("{}: republishing screen audio: {e}", self.identity);
+                // Publish one queued track (after a rejoin, or turned on while
+                // an offer was out) per completed offer/answer round-trip, so
+                // two offers never overlap.
+                // A queued track since turned off is skipped, or nothing would
+                // be offered and no answer would come to move the rest on.
+                while !self.offering {
+                    if !self.pending_republish.is_empty() {
+                        let source = self.pending_republish.remove(0);
+                        if self.outgoing(source).on.load(Ordering::Relaxed)
+                            && self.outgoing(source).mid.is_none()
+                            && let Err(e) = self.publish(source).await
+                        {
+                            tracing::warn!("{}: publishing queued {source:?}: {e}", self.identity);
+                        }
+                    } else if std::mem::take(&mut self.pending_republish_screen_audio) {
+                        if self.screen_audio_on.load(Ordering::Relaxed)
+                            && self.screen_audio_mid.is_none()
+                            && let Err(e) = self.publish_screen_audio().await
+                        {
+                            tracing::warn!("{}: publishing queued screen audio: {e}", self.identity);
+                        }
+                    } else {
+                        break;
                     }
                 }
             }
@@ -1291,6 +1323,7 @@ impl Engine {
                         reset_mids.push(mid.clone());
                     }
                 }
+                tracing::debug!("{}: subscriber offer {}: owners {incoming:?}, reset {reset_mids:?}", self.identity, offer.id);
                 self.owners.extend(incoming);
                 let reset_mid_ids: Vec<Mid> = reset_mids.iter().map(|m| Mid::from(m.as_str())).collect();
                 let answer = match self.link.subscriber.accept_offer(&offer.sdp, reset_mid_ids).await {

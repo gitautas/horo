@@ -211,6 +211,19 @@ async fn run_call(
     at: f64,
     action: impl FnOnce(&Call, &Call),
 ) -> (Vec<f64>, Vec<(f64, CallEvent)>, Vec<(f64, CallEvent)>) {
+    run_call_with_camera(alice, bob, seconds, at, action, |_, _, _| {}).await
+}
+
+/// [`run_call`], with `each_tick` also run every 20 ms (Alice's camera, and
+/// what Bob sees of it).
+async fn run_call_with_camera(
+    alice: &mut Joined,
+    bob: &mut Joined,
+    seconds: f64,
+    at: f64,
+    action: impl FnOnce(&Call, &Call),
+    mut each_tick: impl FnMut(f64, &mut Joined, &mut Joined),
+) -> (Vec<f64>, Vec<(f64, CallEvent)>, Vec<(f64, CallEvent)>) {
     let started = Instant::now();
     let mut clock = tokio::time::interval(Duration::from_millis(20));
     let mut action = Some(action);
@@ -231,6 +244,7 @@ async fn run_call(
         sent += FRAME as u64;
         alice.microphone.push(&frame);
         bob.speaker.pull(&mut frame);
+        each_tick(now, alice, bob);
         window.extend_from_slice(&frame);
         if window.len() >= SAMPLE_RATE as usize / 10 {
             levels.push(rms(&window));
@@ -405,6 +419,95 @@ async fn a_lossy_jittery_network_keeps_the_voice() {
     assert_eq!(stats.len(), 1, "one remote track");
     let s = stats[0].1;
     assert!(s.recovered > 0, "FEC rebuilt nothing at 5% loss: {s:?}");
+    alice.call.leave().await;
+    bob.call.leave().await;
+}
+
+/// Alice's camera at about 15 fps, and `seen` the newest picture Bob has
+/// decoded of it and when.
+fn camera<'a>(picture: &'a horo_rtc::video::Frame, seen: &'a mut (u64, f64)) -> impl FnMut(f64, &mut Joined, &mut Joined) + 'a {
+    move |now, alice, bob| {
+        if ((now * 50.0) as u64).is_multiple_of(3) {
+            alice.camera.push(picture);
+        }
+        if let Some(p) = bob.screens.get("alice")
+            && p.seq != seen.0
+        {
+            *seen = (p.seq, now);
+        }
+    }
+}
+
+/// Alice's app exits mid-call without leaving (as restarting into an update
+/// did) and comes straight back under the same identity, while her old
+/// session is still in the room. The server hands her new tracks to Bob on
+/// the media lines her old ones had: Bob has to end up with one Alice he can
+/// hear and see, and keep her once the server finally drops the old session.
+#[tokio::test(flavor = "multi_thread")]
+async fn coming_back_after_dying_without_leaving() {
+    let Some(url) = server() else { return };
+    #[cfg(feature = "cli")]
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
+    let room = format!("crash-rejoin-{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let mut bob = Call::connect(&url, &token("bob", &room), options()).await.expect("bob joins");
+    let mut alice = Call::connect(&url, &token("alice", &room), options()).await.expect("alice joins");
+
+    let picture = horo_rtc::video::Frame::black(320, 180);
+
+    let mut seen = (0, f64::MAX);
+    let (levels, _, _) =
+        run_call_with_camera(&mut alice, &mut bob, 6.0, 1.0, |alice, _| alice.set_camera(true), camera(&picture, &mut seen)).await;
+    assert!(back_at(&levels, 0.0).is_some(), "bob never heard alice before she died");
+    assert!(seen.1 < 6.0, "bob never saw alice before she died");
+
+    let Joined { call, .. } = alice;
+    call.crash();
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let mut alice = Call::connect(&url, &token("alice", &room), options()).await.expect("alice comes back");
+
+    // Long enough for the server to give up on the old session too.
+    let mut seen = (seen.0, f64::MAX);
+    let (levels, alice_events, bob_events) =
+        run_call_with_camera(&mut alice, &mut bob, 40.0, 1.0, |alice, _| alice.set_camera(true), camera(&picture, &mut seen)).await;
+    report("alice died and came back", &levels, &alice_events, &bob_events);
+    let last_seen = bob_events
+        .iter()
+        .rev()
+        .find_map(|(_, e)| match e {
+            CallEvent::Participants(p) => Some(p.clone()),
+            _ => None,
+        })
+        .expect("bob never saw the participants change");
+    let alices: Vec<_> = last_seen.iter().filter(|p| p.identity == "alice").collect();
+    assert_eq!(alices.len(), 1, "bob ends up seeing alice {} times: {last_seen:?}", alices.len());
+    assert!(alices[0].camera, "bob doesn't know alice's camera is on: {last_seen:?}");
+    let back = back_at(&levels, 0.0).expect("bob never heard the new alice");
+    assert!(back < 10.0, "bob heard the new alice only at {back:.1}s");
+    let late = levels.len().saturating_sub(50);
+    assert!(levels[late..].iter().filter(|&&l| l > 0.12).count() > 40, "bob lost alice again later: {levels:?}");
+    assert!(seen.1 > 38.0, "bob's last new picture of alice was at {:.1}s of 40", seen.1);
+    alice.call.leave().await;
+    bob.call.leave().await;
+}
+
+/// The camera turned on while the microphone's offer is still out: it has to
+/// wait for the answer, not cross it (which failed the connection and forced
+/// a rejoin).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_turned_on_while_joining_waits_its_turn() {
+    let Some(url) = server() else { return };
+    let room = format!("camera-early-{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let mut bob = Call::connect(&url, &token("bob", &room), options()).await.expect("bob joins");
+    let mut alice = Call::connect(&url, &token("alice", &room), options()).await.expect("alice joins");
+    alice.call.set_camera(true);
+
+    let picture = horo_rtc::video::Frame::black(320, 180);
+    let mut seen = (0, f64::MAX);
+    let (_, alice_events, bob_events) =
+        run_call_with_camera(&mut alice, &mut bob, 8.0, f64::MAX, |_, _| {}, camera(&picture, &mut seen)).await;
+    report("camera on while joining", &[], &alice_events, &bob_events);
+    assert!(reconnected(&alice_events).is_none(), "alice had to reconnect: {alice_events:?}");
+    assert!(seen.1 > 6.0, "bob's last new picture of alice was at {:.1}s of 8", seen.1);
     alice.call.leave().await;
     bob.call.leave().await;
 }

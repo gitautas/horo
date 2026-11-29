@@ -2818,7 +2818,11 @@ pub fn update_offer(state: &crate::store::UpdateState, store: &Entity<Store>, id
         }
         UpdateState::Installing(_) => (format!("installing horo {}…", release.version), gpui_component::Disableable::disabled(button.label("installing…"), true)),
         UpdateState::Installed(_) => {
-            (format!("horo {} is installed — restart to finish", release.version), button.label("restart").on_click(|_, _, _| crate::updater::relaunch()))
+            let store = store.clone();
+            (
+                format!("horo {} is installed — restart to finish", release.version),
+                button.label("restart").on_click(move |_, _, cx| store.update(cx, |s, cx| s.restart_into_update(cx))),
+            )
         }
         _ => return None,
     })
