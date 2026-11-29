@@ -14,7 +14,7 @@ use windows::{
         Media::MediaFoundation::*,
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx},
-            Variant::VARIANT,
+            Variant::{VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4},
         },
     },
     core::{GUID, Interface},
@@ -101,13 +101,23 @@ unsafe fn activate_hardware_mft(
     Ok((mft, is_async))
 }
 
+/// A plain-data VARIANT (no BSTR or interface inside, so nothing to clear).
+fn variant(vt: VARENUM, value: VARIANT_0_0_0) -> VARIANT {
+    VARIANT {
+        Anonymous: VARIANT_0 {
+            Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 { vt, wReserved1: 0, wReserved2: 0, wReserved3: 0, Anonymous: value }),
+        },
+    }
+}
+
 unsafe fn set_codec_u32(api: &ICodecAPI, key: &GUID, val: u32) {
-    let var = VARIANT::from(val);
+    let var = variant(VT_UI4, VARIANT_0_0_0 { ulVal: val });
     let _ = unsafe { api.SetValue(key, &var) };
 }
 
 unsafe fn set_codec_bool(api: &ICodecAPI, key: &GUID, val: bool) {
-    let var = VARIANT::from(val);
+    let flag = if val { windows::Win32::Foundation::VARIANT_TRUE } else { windows::Win32::Foundation::VARIANT_FALSE };
+    let var = variant(VT_BOOL, VARIANT_0_0_0 { boolVal: flag });
     let _ = unsafe { api.SetValue(key, &var) };
 }
 
