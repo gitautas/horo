@@ -32,13 +32,13 @@ impl EventSink for ChannelHost {
 pub fn open_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("open");
+    // Not `cmd /C start`: cmd parses the URL, so an `&` in its query ends the
+    // command there and `%…%` expands. rundll32 hands it to the default
+    // browser untouched, and opens no console window.
     #[cfg(target_os = "windows")]
     let mut command = {
-        use std::os::windows::process::CommandExt;
-        // horo has no console of its own, so `cmd` would open one.
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]).creation_flags(CREATE_NO_WINDOW);
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
         c
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
