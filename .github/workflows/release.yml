@@ -24,9 +24,18 @@ env:
   TAG: ${{ github.event.workflow_run.head_branch }}
   SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
 
+# Releases share one group, and a newer one cancels an older one still
+# running: only the newest version is published, so an older release finishing
+# late can't take "latest" (and `latest.json`) back from it. A run cancelled
+# mid-way leaves its release as a draft, which no installed app sees.
+#
+# Only a run that will actually release joins that group: a tag push whose CI
+# passed. Everything else — a tag whose CI failed or was cancelled, CI on main
+# or a pull request (all skipped by `check`), manual runs — keeps a group of
+# its own, so a broken newer tag can't cancel a good release and leave none.
 concurrency:
-  group: release-${{ github.event.workflow_run.head_branch || github.ref }}
-  cancel-in-progress: false   # never kill a release run mid-upload
+  group: "release-${{ (startsWith(github.event.workflow_run.head_branch, 'v') && github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success') && 'tags' || format('{0}-{1}', github.event.workflow_run.head_branch || github.ref, github.run_id) }}"
+  cancel-in-progress: true
 
 jobs:
   check:

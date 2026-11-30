@@ -11,9 +11,13 @@ on:
 permissions:
   contents: read
 
+# A newer push supersedes the run before it. Release tags all share one group,
+# so tagging a new version cancels the CI of a release still in progress: it
+# ends cancelled, release.yml skips it, and only the newest version ships.
+# Branches and pull requests each keep a group of their own.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'push' || github.ref_type != 'tag' }}
+  group: ci-${{ github.workflow }}-${{ github.ref_type == 'tag' && 'release-tags' || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   # The voice engine on the other two desktops: it has to build and pass its
