@@ -1,24 +1,19 @@
-## What's new
+## What's new in v0.12.39
 
-### Native desktop app (GPUI)
+### Voice rooms stop showing people who already left
 
-horo is now a native Rust desktop app built with GPUI — no WebView, lower memory
-use, faster startup, and the same Matrix E2EE and UwU design system. Existing
-installs upgrade in place and keep their session, encryption keys, and settings.
+If someone's horo crashed, their laptop slept or their network dropped mid-call,
+they could stay listed in a voice room for up to four hours, and sometimes
+longer: the sidebar only refreshed a room's call list when something else
+happened in that room.
 
-### Native voice & video calls everywhere
+- Someone who leaves without hanging up now drops out of the call within ten
+  minutes, as long as they are on v0.12.39 or later.
+- The sidebar takes people off a call's list as soon as their place in the call
+  runs out, without waiting for other activity in the room.
 
-Voice and video calls now run on horo's own native MatrixRTC + LiveKit media
-engine (`str0m`, Opus, `sonora` echo cancellation/noise suppression, VP8),
-including on Linux where WebKitGTK previously couldn't place calls at all.
-
-### Polish
-
-- Floating modal settings window with sidebar navigation.
-- Collapsible right-hand room info sidebar (click `✕` to close, or click the
-  room/DM avatar in the top bar to reopen).
-- Cleaner attachment previews, video thumbnails, and auto-dismissing call
-  notices.
+People still on older versions keep their old four-hour window until they
+update, but they now disappear from your sidebar the moment it ends.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
