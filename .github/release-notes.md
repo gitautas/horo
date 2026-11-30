@@ -1,16 +1,11 @@
-## What's new in v0.12.45
+## What's new in v0.12.46
 
-### Emoji packs you make now show up
+### See where people are talking
 
-Making a new emoji pack looked like it did nothing: no error, and no new pack
-in the list. The pack was actually being created, but horo couldn't see it.
-New packs now appear as soon as you make them, and any packs you made before
-this update show up too. If you tried more than once, you may see a few
-copies to delete.
-
-Adding images to a pack in a space is also safer: horo now always works from
-the pack as it is on the server, so it can't drop images that are already in
-it.
+When someone is in a call, the space it's in now shows a small green speaker
+badge on its icon in the sidebar, so you can tell where people are talking
+without opening each space. Calls in rooms that aren't in any space show the
+badge on the horo button at the top.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
