@@ -1,23 +1,11 @@
-## What's new in v0.12.41
+## What's new in v0.12.42
 
-### Hardware video encoding is now on by default
+### A new app icon shape
 
-Your camera and screen are now sent as H.264 from your graphics card instead
-of VP8 on the CPU, wherever your computer can do that (macOS, Windows, and
-Linux with VA-API). Calls with video use much less CPU.
-
-- People who can't decode H.264 (an older horo, or a computer without H.264
-  support) no longer see a black tile: horo also sends them a VP8 copy, and
-  only makes it while they're watching.
-- The setting is on for everyone after this update, even if you had left it
-  off before. You can turn it off in **Settings → hardware video encoding**.
-
-### Less CPU for other people's video on Linux
-
-On Linux, incoming VP8 video (from Element Call in a browser, and from anyone
-without hardware encoding) is now decoded on your graphics card too, like
-H.264 since v0.12.40. If the graphics card has trouble with a stream, horo
-quietly switches that stream back to the CPU.
+horo's app icon is now a squircle, with smooth rounded corners, on macOS,
+Windows, and Linux. Before, it was a plain square on Windows and Linux and an
+ordinary rounded square on macOS. Some docks and launchers keep showing the old
+icon from their cache until you restart them or log out.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
