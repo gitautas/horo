@@ -1,19 +1,23 @@
-## What's new in v0.12.39
+## What's new in v0.12.40
 
-### Voice rooms stop showing people who already left
+### Hardware video on Linux
 
-If someone's horo crashed, their laptop slept or their network dropped mid-call,
-they could stay listed in a voice room for up to four hours, and sometimes
-longer: the sidebar only refreshed a room's call list when something else
-happened in that room.
+On Linux, horo can now encode and decode video calls on your graphics card
+(through VA-API), as it already did on macOS and Windows.
 
-- Someone who leaves without hanging up now drops out of the call within ten
-  minutes, as long as they are on v0.12.39 or later.
-- The sidebar takes people off a call's list as soon as their place in the call
-  runs out, without waiting for other activity in the room.
+- **Watching:** H.264 video from people using hardware video encoding is
+  decoded on the GPU. Before, Linux couldn't show H.264 at all and those people
+  appeared as a black tile.
+- **Sending:** turn on **Settings → hardware video encoding** to send your
+  camera and screen as H.264 from the GPU instead of VP8 on the CPU. This uses
+  much less CPU in calls. It takes effect from your next call.
+- horo checks the graphics card when it first needs video, by encoding and
+  decoding a few test pictures. If there is no VA-API driver, or the driver
+  doesn't do H.264 or fails the test, everything stays on VP8 like before.
+  Tested on Intel graphics with `intel-media-driver`.
 
-People still on older versions keep their old four-hour window until they
-update, but they now disappear from your sidebar the moment it ends.
+People on horo older than v0.12.32, or on Linux before this release, still
+can't decode H.264, so they see a black tile if you turn the setting on.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
