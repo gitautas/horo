@@ -1,15 +1,13 @@
-## What's new in v0.12.43
+## What's new in v0.12.44
 
-### Clearer update checks
+### The new icon in your Linux launcher
 
-If you check for updates in the minutes while a new version is still being
-published, horo now says so and asks you to try again shortly, instead of
-showing a "404 Not Found" error with a web address.
-
-### Settings fix
-
-In **settings → about**, the description of automatic updates now wraps next to
-its switch instead of running off the edge of the card.
+If you run horo as an AppImage and added it to your app menu with a tool like
+AppImageLauncher, Gear Lever, or your distro's installer, the menu kept
+showing the icon from the version you first installed, even after horo updated
+itself. horo now updates that icon when it starts, so you'll see the new
+squircle icon. Some panels and docks only pick it up after you restart them or
+log out.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
