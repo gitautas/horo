@@ -695,6 +695,7 @@ pub async fn bootstrap(
     let mut tasks = Vec::new();
     tasks.push(events::spawn_sync_status_task(host.clone(), core.clone()));
     tasks.push(rooms::spawn_room_list_task(host.clone(), core.clone()));
+    tasks.push(rooms::spawn_call_expiry_task(host.clone(), core.clone()));
     tasks.push(events::spawn_verification_task(host.clone(), core.clone()));
     tasks.push(presence::spawn_presence_task(host.clone(), core.clone()));
     core.tasks.lock().await.extend(tasks);

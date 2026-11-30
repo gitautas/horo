@@ -1,12 +1,12 @@
 //! Room summaries and the stream that keeps the sidebar current.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::{
     Room, RoomMemberships, RoomState,
     ruma::{
-        RoomId,
+        OwnedRoomId, RoomId,
         events::room::{member::MembershipState, power_levels::UserPowerLevel},
     },
 };
@@ -342,6 +342,52 @@ pub fn spawn_room_list_task(host: Host, core: Arc<MatrixCore>) -> JoinHandle<()>
             };
 
             crate::events::emit(&host, Event::Rooms(update));
+        }
+    })
+}
+
+/// How often call rosters are checked for memberships that ran out.
+const CALL_EXPIRY_CHECK: Duration = Duration::from_secs(15);
+
+/// Drop people from call rosters once their membership expires.
+///
+/// The room list only re-summarises a room when its state changes, and a
+/// membership running out isn't a change: a client that crashed or slept
+/// through its hang-up never sends one. Its owner stayed in the sidebar's
+/// roster until something else happened in that room, which in a quiet voice
+/// room could be days. The SDK already discounts expired memberships when
+/// asked, so this asks again every so often and pushes any room whose answer
+/// moved on from what the UI was last told.
+pub fn spawn_call_expiry_task(host: Host, core: Arc<MatrixCore>) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut every = tokio::time::interval(CALL_EXPIRY_CHECK);
+        every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            every.tick().await;
+            if core.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let stale: Vec<OwnedRoomId> = {
+                let mirror = core.rooms.lock().await;
+                mirror
+                    .rooms
+                    .iter()
+                    .filter(|summary| !summary.call_participants.is_empty() || summary.has_active_call)
+                    .filter_map(|summary| {
+                        let room = core.client.get_room(<&RoomId>::try_from(summary.id.as_str()).ok()?)?;
+                        let now_in = call_participants(&room);
+                        if now_in == summary.call_participants && room.has_active_room_call() == summary.has_active_call {
+                            return None;
+                        }
+                        let gone: Vec<&String> = summary.call_participants.iter().filter(|u| !now_in.contains(u)).collect();
+                        tracing::info!("call roster in {} ran out for {gone:?}", summary.name);
+                        Some(room.room_id().to_owned())
+                    })
+                    .collect()
+            };
+            for room_id in stale {
+                emit_room_refresh(&host, &core, &room_id).await;
+            }
         }
     })
 }

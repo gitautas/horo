@@ -16,12 +16,11 @@ use horo_rtc::call::{
     devices::{self, AudioDevices, RunningAudio},
 };
 use horo_rtc::audio::gate::GateReading;
+use horo_rtc::MEMBERSHIP_REFRESH;
 use matrix_sdk::ruma::OwnedRoomId;
 
 use crate::{backend::Backend, store::Store};
 
-/// A membership advertisement lasts four hours; refresh well inside that.
-const MEMBERSHIP_REFRESH: Duration = Duration::from_secs(60 * 60);
 
 /// What our own camera's picture is kept under, among the call's images.
 #[cfg(not(target_os = "macos"))]

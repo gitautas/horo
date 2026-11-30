@@ -42,9 +42,17 @@ use horo_core::{
 };
 
 /// How long a membership advertisement stays valid before it must be refreshed.
-/// Element Call uses four hours; we refresh well before that so a long call
-/// never blinks out of the participant list.
-const MEMBERSHIP_TTL: Duration = Duration::from_secs(4 * 60 * 60);
+///
+/// This is the longest a client that vanished without hanging up (a crash, a
+/// laptop lid, a dropped network) keeps showing in the call. Element Call can
+/// afford four hours because it also leaves a delayed "hung up" event with the
+/// homeserver (MSC4140); ours don't all support that, so the lifetime itself
+/// has to stay short.
+const MEMBERSHIP_TTL: Duration = Duration::from_secs(10 * 60);
+
+/// How often a client in a call re-publishes its membership: often enough
+/// that one failed refresh still leaves the membership standing.
+pub const MEMBERSHIP_REFRESH: Duration = Duration::from_secs(4 * 60);
 
 /// How long the other end rings for. Matches `RING_TIMEOUT_MS` in `call.ts`,
 /// so a horo on the other end and an Element one give up at the same moment.
@@ -198,32 +206,9 @@ async fn join_with_media(
             None => own_focus(core).await?,
         },
     };
-    // Every client uses the Matrix room ID as the LiveKit room name, which is
-    // what puts us all in the same SFU room.
     let alias = room_id.to_string();
 
-    let device_id = core
-        .client
-        .device_id()
-        .ok_or_else(|| Error::Other("no device id on this session".into()))?
-        .to_owned();
-
-    let content = CallMemberEventContent::new(
-        Application::Call(CallApplicationContent::new(String::new(), CallScope::Room)),
-        device_id,
-        ActiveFocus::Livekit(ActiveLivekitFocus::new()),
-        vec![Focus::Livekit(LivekitFocus::new(alias.clone(), service_url.clone()))],
-        None,
-        Some(MEMBERSHIP_TTL),
-    );
-    let mut body = serde_json::to_value(&content)?;
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert(MEDIA_CAMERA_KEY.into(), serde_json::Value::Bool(video));
-        obj.insert(MEDIA_SCREEN_KEY.into(), serde_json::Value::Bool(screen));
-    }
-
-    let key = state_key(core)?;
-    let membership = room.send_state_event_raw(CALL_MEMBER_EVENT_TYPE, key.as_ref(), body).await?;
+    let membership = publish(core, &room, &service_url, video, screen).await?;
 
     // Get the SFU token only after the membership is published: if the token
     // request fails we still want other clients to see us trying to join, and
@@ -240,7 +225,7 @@ async fn join_with_media(
     // Only once we can actually take the call: ringing someone into a call we
     // then fail to join would have them answer to an empty room.
     if starting {
-        match notify(&room, membership.event_id, video).await {
+        match notify(&room, membership, video).await {
             Ok(rang) => credentials.ringing = rang,
             // The call itself is fine; they'll see it in the room list, they
             // just won't be rung for it.
@@ -249,6 +234,41 @@ async fn join_with_media(
     }
 
     Ok(credentials)
+}
+
+/// Write our `call.member` state event, good for [`MEMBERSHIP_TTL`].
+async fn publish(
+    core: &MatrixCore,
+    room: &matrix_sdk::Room,
+    service_url: &str,
+    camera: bool,
+    screen: bool,
+) -> Result<OwnedEventId> {
+    // Every client uses the Matrix room ID as the LiveKit room name, which is
+    // what puts us all in the same SFU room.
+    let alias = room.room_id().to_string();
+    let device_id = core
+        .client
+        .device_id()
+        .ok_or_else(|| Error::Other("no device id on this session".into()))?
+        .to_owned();
+
+    let content = CallMemberEventContent::new(
+        Application::Call(CallApplicationContent::new(String::new(), CallScope::Room)),
+        device_id,
+        ActiveFocus::Livekit(ActiveLivekitFocus::new()),
+        vec![Focus::Livekit(LivekitFocus::new(alias, service_url.to_owned()))],
+        None,
+        Some(MEMBERSHIP_TTL),
+    );
+    let mut body = serde_json::to_value(&content)?;
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert(MEDIA_CAMERA_KEY.into(), serde_json::Value::Bool(camera));
+        obj.insert(MEDIA_SCREEN_KEY.into(), serde_json::Value::Bool(screen));
+    }
+
+    let key = state_key(core)?;
+    Ok(room.send_state_event_raw(CALL_MEMBER_EVENT_TYPE, key.as_ref(), body).await?.event_id)
 }
 
 fn is_voice_room(room: &matrix_sdk::Room) -> bool {
@@ -396,23 +416,21 @@ async fn own_member_content(room: &matrix_sdk::Room, state_key: &str) -> Option<
 /// Re-publish our membership so it doesn't expire mid-call.
 pub async fn refresh(core: &MatrixCore, room_id: &RoomId) -> Result<()> {
     // Checked up front so a call that emptied out while we were in it ends here,
-    // rather than `join` quietly starting a fresh one on our own SFU.
-    focus_from_existing_members(core, room_id)
+    // rather than quietly starting a fresh one on our own SFU.
+    let service_url = focus_from_existing_members(core, room_id)
         .await
         .ok_or_else(|| Error::Other("call is no longer active".into()))?;
-    let (camera, screen) = if let Ok(room) = core.room(&room_id.to_owned())
-        && let Ok(key) = state_key(core)
-        && let Some(content) = own_member_content(&room, key.as_ref()).await
-    {
-        (
+    let room = core.room(&room_id.to_owned())?;
+    let (camera, screen) = match own_member_content(&room, state_key(core)?.as_ref()).await {
+        Some(content) => (
             content.get(MEDIA_CAMERA_KEY).and_then(|v| v.as_bool()).unwrap_or(false),
             content.get(MEDIA_SCREEN_KEY).and_then(|v| v.as_bool()).unwrap_or(false),
-        )
-    } else {
-        (false, false)
+        ),
+        None => (false, false),
     };
-    // Never rings: our own membership is still there, so this isn't a new call.
-    join_with_media(core, room_id, camera, screen, None).await.map(|_| ())
+    // Only the membership: the SFU token we hold is still good, and fetching
+    // one every few minutes would be wasted round trips. Never rings either.
+    publish(core, &room, &service_url, camera, screen).await.map(|_| ())
 }
 
 /// Who is currently in the call, for the participant tiles and the room list dot.

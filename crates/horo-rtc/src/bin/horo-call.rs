@@ -36,10 +36,8 @@ use horo_rtc::call::{
     devices::{self, AudioDevices},
 };
 use horo_core::{AppState, Event, EventSink, MatrixCore, matrix::auth};
+use horo_rtc::MEMBERSHIP_REFRESH;
 use matrix_sdk::ruma::{OwnedRoomAliasId, OwnedRoomId, RoomOrAliasId};
-
-/// Re-publish the MatrixRTC membership well inside its four-hour lifetime.
-const MEMBERSHIP_REFRESH: Duration = Duration::from_secs(60 * 60);
 
 type Fallible<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
