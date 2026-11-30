@@ -1,4 +1,5 @@
-//! A slim custom title bar for Windows.
+//! A slim custom title bar for Windows, and for Linux windows the compositor
+//! won't decorate.
 //!
 //! horo opens its windows with `appears_transparent: true`. On macOS the OS
 //! still draws the native traffic lights over the transparent top area, but on
@@ -9,27 +10,43 @@
 //! `WM_NCHITTEST` to `HTCAPTION`, `HTMINBUTTON`, `HTMAXBUTTON`, and `HTCLOSE`,
 //! so native Windows behaviours — Aero Snap, double-click to maximize,
 //! right-click system menu, and Windows 11 Snap Layouts — work automatically.
+//!
+//! On Linux gpui asks for server-side decorations, but a Wayland compositor
+//! without `xdg-decoration` (GNOME's Mutter) leaves the window client-side
+//! decorated: no title bar at all. Then this bar draws one, and its parts act
+//! by hand (`start_window_move`, `minimize_window`, …), since
+//! [`WindowControlArea`] only means something to Windows. Under server-side
+//! decorations (KDE, Sway, Hyprland, X11) the window manager's bar is there and
+//! this one stays away.
 
 use gpui::{
-    AnyElement, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, Window, WindowControlArea, div, prelude::FluentBuilder, px,
+    AnyElement, Decorations, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, WindowControlArea, div, prelude::FluentBuilder, px,
 };
 use gpui_component::{Icon, IconName, Sizable, h_flex};
 
 use crate::theme::Palette;
 
-/// Height of the Windows title bar in logical pixels.
+/// Height of the title bar in logical pixels.
 pub const HEIGHT: f32 = 32.;
 
-/// Width of each Windows caption button (minimize / maximize / close).
+/// Width of each caption button (minimize / maximize / close).
 const BUTTON_WIDTH: f32 = 46.;
 
-/// Renders the custom title bar on Windows (hidden in fullscreen and on other
-/// platforms).
+/// Whether this window gets the bar: on Windows, and on a client-side
+/// decorated Linux window, and never in fullscreen.
+pub fn shown(window: &Window) -> bool {
+    let wanted = cfg!(target_os = "windows")
+        || (cfg!(target_os = "linux") && matches!(window.window_decorations(), Decorations::Client { .. }));
+    wanted && !window.is_fullscreen()
+}
+
+/// Renders the custom title bar where [`shown`] says the window needs one.
 pub fn render(title: impl Into<SharedString>, palette: &Palette, window: &Window) -> Option<AnyElement> {
-    if !cfg!(target_os = "windows") || window.is_fullscreen() {
+    if !shown(window) {
         return None;
     }
+    let linux = cfg!(target_os = "linux");
 
     let active = window.is_window_active();
     let fg = if active { palette.text_secondary } else { palette.text_tertiary };
@@ -43,7 +60,7 @@ pub fn render(title: impl Into<SharedString>, palette: &Palette, window: &Window
 
     Some(
         h_flex()
-            .id("windows-title-bar")
+            .id("title-bar")
             .flex_none()
             .w_full()
             .h(px(HEIGHT))
@@ -53,7 +70,7 @@ pub fn render(title: impl Into<SharedString>, palette: &Palette, window: &Window
             .items_center()
             .child(
                 h_flex()
-                    .id("windows-title-bar-drag")
+                    .id("title-bar-drag")
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -61,6 +78,18 @@ pub fn render(title: impl Into<SharedString>, palette: &Palette, window: &Window
                     .pr(px(8.))
                     .items_center()
                     .window_control_area(WindowControlArea::Drag)
+                    .when(linux, |bar| {
+                        bar.on_mouse_down(MouseButton::Left, |event: &gpui::MouseDownEvent, window, _| {
+                            if event.click_count >= 2 {
+                                window.zoom_window();
+                            } else {
+                                window.start_window_move();
+                            }
+                        })
+                        .on_mouse_down(MouseButton::Right, |event: &gpui::MouseDownEvent, window, _| {
+                            window.show_window_menu(event.position);
+                        })
+                    })
                     .child(
                         div()
                             .truncate()
@@ -73,7 +102,7 @@ pub fn render(title: impl Into<SharedString>, palette: &Palette, window: &Window
             )
             .child(
                 h_flex()
-                    .id("windows-window-controls")
+                    .id("window-controls")
                     .flex_none()
                     .h_full()
                     .items_center()
@@ -134,5 +163,16 @@ fn caption_button(
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         .active(move |s| s.bg(active_bg).text_color(hover_fg))
         .window_control_area(area)
+        .when(cfg!(target_os = "linux"), |button| {
+            button.on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    WindowControlArea::Close => window.remove_window(),
+                    WindowControlArea::Drag => {}
+                }
+            })
+        })
         .child(Icon::new(icon).small())
 }

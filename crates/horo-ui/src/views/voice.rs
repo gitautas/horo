@@ -1046,7 +1046,7 @@ impl gpui::Render for CallPopoutWindow {
             .map(|r| r.name.clone())
             .unwrap_or_else(|| call.room_id.clone());
         let (zoom, viewport) = (crate::theme::zoom(), window.viewport_size());
-        let title_bar_h = if cfg!(target_os = "windows") && !window.is_fullscreen() { crate::views::title_bar::HEIGHT } else { 0. };
+        let title_bar_h = if crate::views::title_bar::shown(window) { crate::views::title_bar::HEIGHT } else { 0. };
         let area = (
             (f32::from(viewport.width) / zoom - 32.).max(120.),
             ((f32::from(viewport.height) - title_bar_h) / zoom - 32. - 40. - 44. - 24.).max(120.),
