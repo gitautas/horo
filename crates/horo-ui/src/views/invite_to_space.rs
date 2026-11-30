@@ -259,7 +259,7 @@ impl Render for InviteToSpace {
                     .py(space(6.))
                     .rounded(corner(10.))
                     .when(taken.is_none(), |d| d.cursor_pointer())
-                    .when(i == self.highlight, |d| d.bg(Hsla { a: 0.07, ..gpui::white() }))
+                    .when(i == self.highlight, |d| d.bg(Hsla { a: 0.07, ..palette.text }))
                     .when(taken.is_some(), |d| d.opacity(0.55))
                     .child(face)
                     .child(

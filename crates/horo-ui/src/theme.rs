@@ -1,4 +1,4 @@
-//! The look: the WebView build's two themes (src/styles), each with four
+//! The look: the WebView build's two themes (src/styles) and a light one, each with four
 //! accents, four shades and three contrasts, as the appearance settings
 //! choose; plus the font and the message text size, and the window's zoom.
 //!
@@ -7,6 +7,8 @@
 //!   headings; compact.
 //! - classic (tokens/colors.css): the original neon rave flyer, near-black,
 //!   Nunito with Baloo 2 headings; roomier.
+//! - light: white surfaces, near-black text, horo's accents darkened; the
+//!   highest contrast, and the shade is ignored.
 //!
 //! [`Palette`] is what horo's own views draw with; [`apply`] also points
 //! gpui-component's theme at the same colours so its inputs and buttons
@@ -52,6 +54,7 @@ pub enum ThemeName {
     #[default]
     Horo,
     Classic,
+    Light,
 }
 
 /// Which ramp the primary accent comes from. The names are classic's;
@@ -88,17 +91,19 @@ pub enum Contrast {
 }
 
 impl ThemeName {
-    pub const ALL: [ThemeName; 2] = [ThemeName::Horo, ThemeName::Classic];
+    pub const ALL: [ThemeName; 3] = [ThemeName::Horo, ThemeName::Classic, ThemeName::Light];
     pub fn label(self) -> &'static str {
         match self {
             ThemeName::Horo => "horo",
             ThemeName::Classic => "classic",
+            ThemeName::Light => "light",
         }
     }
     pub fn hint(self) -> &'static str {
         match self {
             ThemeName::Horo => "grounded and compact, in the logo's colours",
             ThemeName::Classic => "the original neon rave flyer",
+            ThemeName::Light => "bright and high-contrast, for daylight",
         }
     }
 }
@@ -108,10 +113,10 @@ impl Accent {
     /// What it's called under `theme`.
     pub fn label(self, theme: ThemeName) -> &'static str {
         match (theme, self) {
-            (ThemeName::Horo, Accent::Acid) => "gold",
-            (ThemeName::Horo, Accent::Pink) => "clay",
-            (ThemeName::Horo, Accent::Violet) => "heather",
-            (ThemeName::Horo, Accent::Cyan) => "sage",
+            (ThemeName::Horo | ThemeName::Light, Accent::Acid) => "gold",
+            (ThemeName::Horo | ThemeName::Light, Accent::Pink) => "clay",
+            (ThemeName::Horo | ThemeName::Light, Accent::Violet) => "heather",
+            (ThemeName::Horo | ThemeName::Light, Accent::Cyan) => "sage",
             (ThemeName::Classic, Accent::Acid) => "acid",
             (ThemeName::Classic, Accent::Pink) => "pink",
             (ThemeName::Classic, Accent::Violet) => "violet",
@@ -182,7 +187,7 @@ pub struct Appearance {
 pub struct CustomThemeFile {
     pub name: Option<String>,
     pub description: Option<String>,
-    /// Built-in base theme to inherit unset tokens from (`"horo"` or `"classic"`).
+    /// Built-in base theme to inherit unset tokens from (`"horo"`, `"classic"` or `"light"`).
     pub base: Option<ThemeName>,
     pub colors: CustomThemeColors,
     pub fonts: CustomThemeFonts,
@@ -314,7 +319,7 @@ pub fn load_custom_theme(data_dir: &std::path::Path, id: &str) -> Option<CustomT
 
 const EXAMPLE_THEME_TOML: &str = r##"# Example custom horo theme.
 # Drop any `.toml` file into this folder and click "reload" in Settings -> Appearance.
-# Every field is optional; omitted fields inherit from `base` ("horo" or "classic").
+# Every field is optional; omitted fields inherit from `base` ("horo", "classic" or "light").
 
 name = "Catppuccin Mocha"
 description = "Soothing pastel dark theme"
@@ -446,6 +451,23 @@ fn base(theme: ThemeName) -> Base {
             scales: Scales { text: 1., heading: 1., label: 1., density: 1., radius: 1. },
             radii: [12., 16., 20.],
         },
+        ThemeName::Light => Base {
+            acid: [0x664400, 0x573A00, 0x483100],
+            pink: [0x8A2E0F, 0x76280C, 0x62210A],
+            violet: [0x5A3C82, 0x4D3470, 0x412C5F],
+            cyan: [0x225442, 0x1C4738, 0x173B2E],
+            ink: [0xFFFFFF, 0xF6F6F3, 0xEDEDE9, 0xF1F1ED, 0xDADAD6],
+            ink_500: 0x6B6F6D,
+            text: 0x0E1011,
+            border_tint: 0x000000,
+            border_mix: [10., 16., 28.],
+            text_mix: [80., 70.],
+            red: 0xB3261E,
+            amber: 0x9A5B00,
+            green: 0x1E7B34,
+            overlay: (0x000000, 0.35),
+            ..base(ThemeName::Horo)
+        },
     }
 }
 
@@ -529,7 +551,7 @@ impl Palette {
     /// The palette `appearance` chooses.
     pub fn build(appearance: &Appearance) -> Palette {
         let b = base(appearance.theme);
-        let (shade, lift) = (appearance.shade.mix(), appearance.contrast.lift());
+        let (shade, lift) = (if appearance.theme == ThemeName::Light { 0. } else { appearance.shade.mix() }, appearance.contrast.lift());
         let ink = |i: usize| darken(b.ink[i], if i == 4 { shade / 2. } else { shade });
         let accent = match appearance.accent {
             Accent::Acid => b.acid,
@@ -771,7 +793,7 @@ pub fn apply(appearance: &Appearance, data_dir: Option<&std::path::Path>, cx: &m
     write(&RADIUS_SCALE, scales.radius);
     write(&MESSAGE_SIZE, appearance.message_font_size.clamp(MESSAGE_SIZE_MIN, MESSAGE_SIZE_MAX));
 
-    Theme::change(ThemeMode::Dark, None, cx);
+    Theme::change(if effective_theme == ThemeName::Light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
     let theme = Theme::global_mut(cx);
     theme.font_family = palette.body_font.clone();
     theme.mono_font_family = palette.mono_font.clone();
@@ -847,6 +869,13 @@ mod palette_tests {
         assert!(close(p.accent, 0x4DE8FF));
         assert_eq!(p.body_font.as_ref(), ".SystemUIFont");
         assert_eq!(Palette::build(&Appearance::default()).body_font.as_ref(), "Sora Variable");
+    }
+
+    #[test]
+    fn light_ignores_shade_and_draws_dark_on_white() {
+        let p = Palette::build(&Appearance { theme: ThemeName::Light, shade: Shade::Black, ..Appearance::default() });
+        assert!(close(p.app, 0xFFFFFF) && close(p.text_on_accent, 0xFFFFFF));
+        assert!(p.text.l < p.app.l);
     }
 }
 

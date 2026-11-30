@@ -407,7 +407,7 @@ impl Explore {
                     .p(space(10.))
                     .rounded(corner(16.))
                     .cursor_pointer()
-                    .hover(|d| d.bg(Hsla { a: 0.04, ..gpui::white() }))
+                    .hover(|d| d.bg(Hsla { a: 0.04, ..palette.text }))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle(space_id.clone(), cx)))
                     .child(div().flex_none().child(face))
                     .child(

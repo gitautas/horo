@@ -1303,7 +1303,7 @@ impl Timeline {
                 .justify_center()
                 .rounded(corner(9.))
                 .cursor_pointer()
-                .hover(|b| b.bg(Hsla { a: 0.08, ..gpui::white() }))
+                .hover(|b| b.bg(Hsla { a: 0.08, ..palette.text }))
                 .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip).build(window, cx))
                 .child(icon(icon_path).size(zpx(15.)).text_color(colour))
         };
@@ -1353,7 +1353,7 @@ impl Timeline {
                         .rounded(corner(9.))
                         .cursor_pointer()
                         .text_size(text(15.))
-                        .hover(|b| b.bg(Hsla { a: 0.08, ..gpui::white() }))
+                        .hover(|b| b.bg(Hsla { a: 0.08, ..palette.text }))
                         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
                         .child(face)
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_reaction(event_id.clone(), key.clone(), cx))),
@@ -3576,7 +3576,7 @@ impl Timeline {
                     .px(space(8.))
                     .py(zpx(3.))
                     .rounded(corner(8.))
-                    .when(!event.is_highlighted && !search_hit && !is_editing, |row| row.hover(|row| row.bg(gpui::Hsla { a: 0.035, ..gpui::white() })))
+                    .when(!event.is_highlighted && !search_hit && !is_editing, |row| row.hover(|row| row.bg(gpui::Hsla { a: 0.035, ..palette.text })))
                     .when(event.is_highlighted && !search_hit && !is_editing, |row| {
                         row.border_l_2()
                             .border_color(palette.idle)

@@ -1679,7 +1679,7 @@ impl Shell {
             .rounded(corner(16.))
             .cursor_pointer()
             .when(selected, |row| {
-                row.bg(Hsla { a: 0.07, ..gpui::white() }).shadow(vec![gpui::BoxShadow {
+                row.bg(Hsla { a: 0.07, ..palette.text }).shadow(vec![gpui::BoxShadow {
                     color: accent,
                     offset: gpui::point(zpx(3.), zpx(0.)),
                     blur_radius: zpx(0.),
@@ -1687,7 +1687,7 @@ impl Shell {
                     inset: true,
                 }])
             })
-            .when(!selected, |row| row.hover(|row| row.bg(Hsla { a: 0.05, ..gpui::white() })))
+            .when(!selected, |row| row.hover(|row| row.bg(Hsla { a: 0.05, ..palette.text })))
             .child(face)
             .child(
                 v_flex()
@@ -1752,7 +1752,7 @@ impl Shell {
             .mb(zpx(2.))
             .rounded(corner(16.))
             .cursor_pointer()
-            .hover(|row| row.bg(Hsla { a: 0.05, ..gpui::white() }))
+            .hover(|row| row.bg(Hsla { a: 0.05, ..palette.text }))
             .child(face)
             .child(
                 v_flex()
