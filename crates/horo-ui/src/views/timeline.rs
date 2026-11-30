@@ -229,9 +229,20 @@ impl Timeline {
                     timeline.scrolled_up = next;
                     cx.notify();
                 }
-                // Where we are, for a restart to come back to.
-                let anchor = is_scrolled.then(|| timeline.anchor()).flatten();
-                timeline.store.update(cx, |s, _| s.scroll_anchor = anchor);
+                // Where we are, for a restart to come back to. Read once the
+                // scroll is done: this handler runs while the list holds its
+                // own state borrowed, so asking it for its position here panics.
+                if is_scrolled {
+                    let this = cx.weak_entity();
+                    cx.defer(move |cx| {
+                        let _ = this.update(cx, |timeline, cx| {
+                            let anchor = timeline.anchor();
+                            timeline.store.update(cx, |s, _| s.scroll_anchor = anchor);
+                        });
+                    });
+                } else {
+                    timeline.store.update(cx, |s, _| s.scroll_anchor = None);
+                }
                 if paginate {
                     timeline.paginate(cx);
                 }
