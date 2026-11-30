@@ -1,5 +1,8 @@
 //! horo on the desktop.
 
+#[cfg(target_os = "linux")]
+mod launcher_icon;
+
 fn main() {
     let data_dir = horo_ui::Backend::default_data_dir();
     log_panics_to(data_dir.join("panic.log"));
@@ -26,7 +29,12 @@ fn main() {
 
     // Register `horo://` and `matrix:` with the OS in the background so
     // in-app updates (and Windows/Linux installs) always handle invite links.
-    std::thread::spawn(register_url_schemes);
+    std::thread::spawn(|| {
+        register_url_schemes();
+        // An AppImage updated in place keeps its first version's launcher icon.
+        #[cfg(target_os = "linux")]
+        launcher_icon::refresh();
+    });
 
     let backend = horo_ui::Backend::new(data_dir).expect("a tokio runtime");
     let app = gpui_platform::application().with_assets(horo_ui::assets());
@@ -47,7 +55,7 @@ fn init_logging(path: &std::path::Path) {
     use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env()
-            .unwrap_or_else(|_| "warn,horo_ui=info,horo_core=info,horo_rtc=info".into())
+            .unwrap_or_else(|_| "warn,horo=info,horo_ui=info,horo_core=info,horo_rtc=info".into())
     };
     let file = path.parent().and_then(|dir| std::fs::create_dir_all(dir).ok()).and_then(|()| {
         let _ = std::fs::rename(path, path.with_file_name("horo.old.log"));

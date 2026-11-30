@@ -85,6 +85,7 @@ gpui = { package = "gpui-pre", version = "=0.3.12" }
 # Shaders compile at startup (Xcode 27 has no offline Metal compiler), and
 # font-kit is what renders text on macOS at all.
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.12", features = ["runtime_shaders", "font-kit"] }
+tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 
