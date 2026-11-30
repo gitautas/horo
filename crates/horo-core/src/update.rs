@@ -30,14 +30,21 @@ pub async fn latest_release() -> Result<Release> {
         #[serde(default)]
         notes: String,
     }
-    let manifest: Manifest = reqwest::Client::builder()
+    let response = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
         .map_err(Error::Http)?
         .get(MANIFEST)
         .send()
         .await
-        .map_err(Error::Http)?
+        .map_err(Error::Http)?;
+    // The newest release is public but its manifest isn't attached yet: it
+    // went live before the release workflow finished (published by hand), so
+    // the manifest lands once the last platform's build is done.
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(Error::Other("a new version is still being published, try again in a few minutes".into()));
+    }
+    let manifest: Manifest = response
         .error_for_status()
         .map_err(Error::Http)?
         .json()

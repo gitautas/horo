@@ -1192,9 +1192,12 @@ impl Settings {
                 h_flex()
                     .items_center()
                     .justify_between()
+                    .gap_3()
                     .pt_2()
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .text_xs()
                             .line_height(gpui::relative(1.5))
                             .text_color(palette.text_secondary)
