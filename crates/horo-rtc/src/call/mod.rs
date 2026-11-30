@@ -53,6 +53,9 @@ const SCREEN_AUDIO_CID: &str = "screen_audio";
 /// And of our camera, and our shared screen.
 const CAMERA_CID: &str = "camera";
 const SCREEN_CID: &str = "screen";
+/// The VP8 backups of an H.264 camera or screen.
+const CAMERA_BACKUP_CID: &str = "camera-vp8";
+const SCREEN_BACKUP_CID: &str = "screen-vp8";
 /// The screen size we tell the server we publish.
 const SCREEN_SIZE: (u32, u32) = (1920, 1080);
 /// The camera size we tell the server we publish (what it plans layers by).
@@ -268,6 +271,15 @@ const SPEAKING_DB: f32 = -50.0;
 const SPEAKING_HOLD: Duration = Duration::from_millis(250);
 
 /// RMS loudness of a 20 ms PCM frame in dBFS (`-127.0..=0.0`).
+/// A video track's simulcast layers as (rid, width, height): the camera at
+/// a quarter, half and the whole size; a screen as one picture.
+fn video_layers(source: Source) -> Vec<(String, u32, u32)> {
+    match source {
+        Source::Camera => CAMERA_LAYERS.iter().zip([4, 2, 1]).map(|(rid, d)| ((*rid).to_owned(), CAMERA_SIZE.0 / d, CAMERA_SIZE.1 / d)).collect(),
+        Source::Screen => Vec::new(),
+    }
+}
+
 fn frame_dbfs(frame: &[f32; FRAME]) -> f32 {
     let mean_sq = frame.iter().map(|&s| s * s).sum::<f32>() / FRAME as f32;
     let rms = mean_sq.sqrt();
@@ -341,6 +353,7 @@ async fn open_link(url: &str, token: &str, network: &Network, muted: bool) -> Re
         width: 0,
         height: 0,
         layers: Vec::new(),
+        ..Default::default()
     })?;
     let (sdp, mic_mid) = publisher.offer_audio(&format!("{identity}-mic"), MIC_CID).await?;
     signal.offer(sdp, 0)?;
@@ -376,8 +389,8 @@ impl Call {
             max_bitrate_kbps: options.media.screen_bitrate_kbps.saturating_mul(2).max(2500),
             max_fps: options.media.screen_max_fps,
         };
-        let camera = VideoFeed::new(Source::Camera, cam_profile, video_tx.clone(), outgoing[0].on.clone(), outgoing[0].keyframe.clone(), outgoing[0].codec.clone(), outgoing[0].layers_on.clone());
-        let screen = VideoFeed::new(Source::Screen, screen_profile, video_tx, outgoing[1].on.clone(), outgoing[1].keyframe.clone(), outgoing[1].codec.clone(), outgoing[1].layers_on.clone());
+        let camera = VideoFeed::new(Source::Camera, cam_profile, video_tx.clone(), outgoing[0].on.clone(), outgoing[0].keyframe.clone(), outgoing[0].codec.clone(), outgoing[0].layers_on.clone(), outgoing[0].backup_layers_on.clone());
+        let screen = VideoFeed::new(Source::Screen, screen_profile, video_tx, outgoing[1].on.clone(), outgoing[1].keyframe.clone(), outgoing[1].codec.clone(), outgoing[1].layers_on.clone(), outgoing[1].backup_layers_on.clone());
 
         let mut engine = Engine {
             url: livekit_url.to_owned(),
@@ -405,6 +418,7 @@ impl Call {
             outgoing,
             pending_republish: Vec::new(),
             pending_republish_screen_audio: false,
+            pending_backups: Vec::new(),
             // `open_link` has just sent the microphone's offer.
             offering: true,
             owners: HashMap::new(),
@@ -610,6 +624,13 @@ struct Outgoing {
     watched: bool,
     mid: Option<Mid>,
     sid: Option<String>,
+    /// The layers watched in the VP8 backup (when the track goes out as
+    /// H.264): by people who can't decode H.264.
+    backup_layers_on: Arc<AtomicU8>,
+    /// The backup's send line, once the server has asked for it.
+    backup_mid: Option<Mid>,
+    /// The backup is being (or waits to be) published.
+    backup_pending: bool,
 }
 
 impl Outgoing {
@@ -623,7 +644,24 @@ impl Outgoing {
             watched: false,
             mid: None,
             sid: None,
+            backup_layers_on: Arc::new(AtomicU8::new(0)),
+            backup_mid: None,
+            backup_pending: false,
         }
+    }
+
+    fn backup_cid(&self) -> &'static str {
+        match self.source {
+            Source::Camera => CAMERA_BACKUP_CID,
+            Source::Screen => SCREEN_BACKUP_CID,
+        }
+    }
+
+    /// Forget the backup (a new publication, or a new session).
+    fn drop_backup(&mut self) {
+        self.backup_layers_on.store(0, Ordering::Relaxed);
+        self.backup_mid = None;
+        self.backup_pending = false;
     }
 
     fn cid(&self) -> &'static str {
@@ -729,6 +767,8 @@ struct Engine {
     /// (published one per publisher `Answer` to avoid overlapping offers).
     pending_republish: Vec<Source>,
     pending_republish_screen_audio: bool,
+    /// VP8 backups the server asked for while an offer was out.
+    pending_backups: Vec<Source>,
     /// A publisher offer is out and its answer hasn't come: another offer
     /// now would cross it (the server answers the first with lines the
     /// second doesn't have, and the connection fails), so new tracks queue
@@ -792,6 +832,10 @@ impl Engine {
 
     /// Take in a join response: who we are, who's here.
     fn joined(&mut self, join: &proto::JoinResponse) {
+        if let Some(server) = &join.server_info {
+            // Backup codecs (a VP8 copy of H.264 video) need a server from 2023 on.
+            tracing::info!("{}: joined LiveKit {} ({})", self.identity, server.version, server.region);
+        }
         self.own_sid = join.participant.as_ref().map(|p| p.sid.clone()).unwrap_or_default();
         self.ping = (join.ping_interval, join.ping_timeout);
         self.participants.clear();
@@ -862,9 +906,9 @@ impl Engine {
                     Some(event) => self.on_subscriber(event),
                     None => Err(Trouble::Rejoin("subscriber gone".into())),
                 },
-                Some((source, codec, rid, rtp, packet)) = video_packets.recv() => {
+                Some((source, backup, codec, rid, rtp, packet)) = video_packets.recv() => {
                     if self.publishing
-                        && let Some(mid) = self.outgoing.iter().find(|o| o.source == source).and_then(|o| o.mid)
+                        && let Some(mid) = self.outgoing.iter().find(|o| o.source == source).and_then(|o| if backup { o.backup_mid } else { o.mid })
                     {
                         let _ = self.link.publisher.write_video(mid, codec, rid, rtp, packet);
                     }
@@ -1046,9 +1090,11 @@ impl Engine {
         self.video.reset();
         self.owners.clear();
         self.sized.clear();
+        self.pending_backups.clear();
         for out in &mut self.outgoing {
             out.mid = None;
             out.sid = None;
+            out.drop_backup();
             out.keyframe.store(true, Ordering::Relaxed);
         }
         self.joined(&join);
@@ -1162,6 +1208,13 @@ impl Engine {
             Source::Camera => (proto::TrackSource::Camera, CAMERA_SIZE, &CAMERA_LAYERS),
             Source::Screen => (proto::TrackSource::ScreenShare, SCREEN_SIZE, &[]),
         };
+        // H.264 goes out with a VP8 backup: the server asks for it (and we
+        // encode it) only while someone watching can't decode H.264.
+        let primary = video::decode_codec_tag(self.outgoing(source).codec.load(Ordering::Relaxed));
+        let codecs = match primary {
+            crate::video::VideoCodec::H264 => vec![(video::codec_name(primary).to_owned(), cid.to_owned()), ("vp8".to_owned(), String::new())],
+            crate::video::VideoCodec::Vp8 => Vec::new(),
+        };
         self.link.signal.add_track(AddTrack {
             cid: cid.into(),
             name: cid.into(),
@@ -1170,7 +1223,10 @@ impl Engine {
             muted: false,
             width: size.0,
             height: size.1,
-            layers: layers.iter().zip([4, 2, 1]).map(|(rid, d)| ((*rid).to_owned(), size.0 / d, size.1 / d)).collect(),
+            layers: video_layers(source),
+            codecs,
+            backup_policy: proto::BackupCodecPolicy::Simulcast,
+            ..Default::default()
         })?;
         let (sdp, mid) = self.link.publisher.offer_video(&format!("{}-{cid}", self.identity), cid, layers).await?;
         self.link.signal.offer(sdp, 1)?;
@@ -1178,6 +1234,38 @@ impl Engine {
         let out = self.outgoing(source);
         out.mid = Some(mid);
         out.keyframe.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Add the VP8 backup of an H.264 track the server has asked for: the
+    /// published track gains a codec, on a send line of its own.
+    async fn publish_backup(&mut self, source: Source) -> Result<()> {
+        let out = self.outgoing(source);
+        let (cid, backup_cid, sid) = (out.cid(), out.backup_cid(), out.sid.clone().unwrap_or_default());
+        let (kind, size, layers): (proto::TrackSource, (u32, u32), &[&str]) = match source {
+            Source::Camera => (proto::TrackSource::Camera, CAMERA_SIZE, &CAMERA_LAYERS),
+            Source::Screen => (proto::TrackSource::ScreenShare, SCREEN_SIZE, &[]),
+        };
+        self.link.signal.add_track(AddTrack {
+            cid: backup_cid.into(),
+            name: cid.into(),
+            kind: proto::TrackType::Video,
+            source: kind,
+            muted: false,
+            width: size.0,
+            height: size.1,
+            layers: video_layers(source),
+            codecs: vec![("vp8".to_owned(), backup_cid.to_owned())],
+            sid,
+            ..Default::default()
+        })?;
+        let (sdp, mid) = self.link.publisher.offer_video(&format!("{}-{cid}", self.identity), backup_cid, layers).await?;
+        self.link.signal.offer(sdp, 1)?;
+        self.offering = true;
+        let out = self.outgoing(source);
+        out.backup_mid = Some(mid);
+        out.keyframe.store(true, Ordering::Relaxed);
+        tracing::info!("{}: {source:?}: publishing a VP8 backup for viewers without H.264", self.identity);
         Ok(())
     }
 
@@ -1191,6 +1279,7 @@ impl Engine {
             width: 0,
             height: 0,
             layers: Vec::new(),
+            ..Default::default()
         })?;
         let (sdp, mid) = self.link.publisher.offer_audio(&format!("{}-screen-audio", self.identity), SCREEN_AUDIO_CID).await?;
         self.link.signal.offer(sdp, 1)?;
@@ -1247,7 +1336,7 @@ impl Engine {
     fn on_publisher(&mut self, event: PeerEvent) -> Result<(), Trouble> {
         match event {
             PeerEvent::KeyframeRequest { mid } => {
-                if let Some(out) = self.outgoing.iter().find(|o| o.mid == Some(mid)) {
+                if let Some(out) = self.outgoing.iter().find(|o| o.mid == Some(mid) || o.backup_mid == Some(mid)) {
                     out.keyframe.store(true, Ordering::Relaxed);
                 }
             }
@@ -1327,6 +1416,14 @@ impl Engine {
                         {
                             tracing::warn!("{}: publishing queued {source:?}: {e}", self.identity);
                         }
+                    } else if !self.pending_backups.is_empty() {
+                        let source = self.pending_backups.remove(0);
+                        if self.outgoing(source).backup_mid.is_none()
+                            && self.outgoing(source).sid.is_some()
+                            && let Err(e) = self.publish_backup(source).await
+                        {
+                            tracing::warn!("{}: publishing the queued {source:?} VP8 backup: {e}", self.identity);
+                        }
                     } else if std::mem::take(&mut self.pending_republish_screen_audio) {
                         if self.screen_audio_on.load(Ordering::Relaxed)
                             && self.screen_audio_mid.is_none()
@@ -1381,6 +1478,7 @@ impl Engine {
                 out.sid = track.map(|t| t.sid);
                 // A new publication: send everything until the server narrows it.
                 out.layers_on.store(video::ALL_LAYERS, Ordering::Relaxed);
+                out.drop_backup();
                 out.watched = false;
                 if out.on.load(Ordering::Relaxed) {
                     out.keyframe.store(true, Ordering::Relaxed);
@@ -1490,8 +1588,14 @@ impl Engine {
                         Source::Camera => CAMERA_LAYERS.len(),
                         Source::Screen => 1,
                     };
-                    let mask = video::subscribed_layers(&update, layers);
-                    out.watched |= mask != 0;
+                    let primary = video::decode_codec_tag(out.codec.load(Ordering::Relaxed));
+                    let mask = video::subscribed_layers(&update, layers, Some((primary, true)));
+                    let backup = if primary == crate::video::VideoCodec::Vp8 {
+                        0
+                    } else {
+                        video::subscribed_layers(&update, layers, Some((crate::video::VideoCodec::Vp8, false)))
+                    };
+                    out.watched |= mask | backup != 0;
                     if !out.watched {
                         // The server's first word on a new track, before it has
                         // any media to subscribe anyone to: keep sending.
@@ -1499,6 +1603,18 @@ impl Engine {
                     }
                     if out.layers_on.swap(mask, Ordering::Relaxed) != mask {
                         tracing::info!("{}: {:?} layers watched: {mask:03b}", self.identity, out.source);
+                    }
+                    if out.backup_layers_on.swap(backup, Ordering::Relaxed) != backup {
+                        tracing::info!("{}: {:?} VP8 backup layers watched: {backup:03b}", self.identity, out.source);
+                    }
+                    if backup != 0 && out.backup_mid.is_none() && !out.backup_pending {
+                        out.backup_pending = true;
+                        let source = out.source;
+                        if self.offering {
+                            self.pending_backups.push(source);
+                        } else if let Err(e) = self.publish_backup(source).await {
+                            tracing::warn!("{}: publishing the {source:?} VP8 backup: {e}", self.identity);
+                        }
                     }
                 }
             }

@@ -119,7 +119,7 @@ pub enum SignalEvent {
 }
 
 /// What to publish, as LiveKit's `AddTrackRequest` wants it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AddTrack {
     /// Our id for the track, matched against the `msid` track id in the
     /// publisher SDP and echoed back in [`SignalEvent::TrackPublished`].
@@ -134,6 +134,16 @@ pub struct AddTrack {
     /// Simulcast layers (rid, width, height), smallest first; none for a
     /// single picture.
     pub layers: Vec<(String, u32, u32)>,
+    /// The codecs this video goes out in, as (codec name, cid): the primary
+    /// first, with our cid, then a backup with an empty cid that the server
+    /// asks for (in a `SubscribedQualityUpdate`) only when someone watching
+    /// can't decode the primary. Empty: whatever the SDP negotiates.
+    pub codecs: Vec<(String, String)>,
+    /// How the server uses the backup codec.
+    pub backup_policy: proto::BackupCodecPolicy,
+    /// The published track (its server id) a backup codec is added to; empty
+    /// for a new track.
+    pub sid: String,
 }
 
 /// The handle to a live signal connection. Cheap to clone; dropping every
@@ -187,6 +197,27 @@ impl SignalClient {
     /// Ask to publish a track; the server answers with
     /// [`SignalEvent::TrackPublished`] carrying the same `cid`.
     pub fn add_track(&self, track: AddTrack) -> Result<()> {
+        let layers: Vec<proto::VideoLayer> = track
+            .layers
+            .iter()
+            .enumerate()
+            .map(|(i, (rid, width, height))| proto::VideoLayer {
+                quality: match i {
+                    0 => proto::VideoQuality::Low,
+                    1 => proto::VideoQuality::Medium,
+                    _ => proto::VideoQuality::High,
+                } as i32,
+                width: *width,
+                height: *height,
+                rid: rid.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let simulcast_codecs = track
+            .codecs
+            .iter()
+            .map(|(codec, cid)| proto::SimulcastCodec { codec: codec.clone(), cid: cid.clone(), layers: layers.clone(), ..Default::default() })
+            .collect();
         self.send(signal_request::Message::AddTrack(proto::AddTrackRequest {
             cid: track.cid,
             name: track.name,
@@ -195,22 +226,10 @@ impl SignalClient {
             muted: track.muted,
             width: track.width,
             height: track.height,
-            layers: track
-                .layers
-                .iter()
-                .enumerate()
-                .map(|(i, (rid, width, height))| proto::VideoLayer {
-                    quality: match i {
-                        0 => proto::VideoQuality::Low,
-                        1 => proto::VideoQuality::Medium,
-                        _ => proto::VideoQuality::High,
-                    } as i32,
-                    width: *width,
-                    height: *height,
-                    rid: rid.clone(),
-                    ..Default::default()
-                })
-                .collect(),
+            layers,
+            simulcast_codecs,
+            backup_codec_policy: track.backup_policy as i32,
+            sid: track.sid,
             ..Default::default()
         }))
     }

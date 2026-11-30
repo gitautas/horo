@@ -151,8 +151,11 @@ pub struct Prefs {
     /// Include system/app audio when sharing your screen (where supported).
     pub share_screen_audio: bool,
     /// Send camera and screen video as hardware H.264 instead of software
-    /// VP8 (where the GPU has an encoder). Off by default: Linux clients and
-    /// releases before 0.12.32 can't decode H.264 and would see a black tile.
+    /// VP8 (where the GPU has an encoder). On by default since 0.12.41: an
+    /// H.264 track carries a VP8 backup for viewers who can't decode H.264.
+    /// Stored under a new key, so the old opt-in setting (`hardwareVideoEncoding`,
+    /// off for nearly everyone because off was its default) doesn't carry over.
+    #[serde(rename = "hardwareVideo")]
     pub hardware_video_encoding: bool,
     /// Install new versions by themselves and restart into them while
     /// nobody's using the app (never mid-call), back where it was.
@@ -237,7 +240,7 @@ impl Default for Prefs {
             custom_status: String::new(),
             screen_quality: ScreenQuality::default(),
             share_screen_audio: true,
-            hardware_video_encoding: false,
+            hardware_video_encoding: true,
             auto_update: true,
             user_volumes: std::collections::HashMap::new(),
             user_screen_volumes: std::collections::HashMap::new(),

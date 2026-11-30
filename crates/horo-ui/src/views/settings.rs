@@ -1128,7 +1128,7 @@ impl Settings {
             .child(field(
                 palette,
                 "hardware video encoding",
-                Some("send your camera and screen as H.264 on the GPU instead of VP8 on the CPU. much lighter, but people whose horo can't decode H.264 (older than 0.12.32, or on Linux older than 0.12.40 or without a GPU that does H.264) will see a black tile."),
+                Some("send your camera and screen as H.264 on the GPU instead of VP8 on the CPU. much lighter. anyone watching who can't decode H.264 gets a VP8 copy, made only while they watch."),
             ))
             .child(
                 h_flex()

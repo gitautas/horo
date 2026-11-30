@@ -1,5 +1,6 @@
-//! H.264 on the GPU on Linux, through VA-API: [`VaapiH264Encoder`] and
-//! [`VaapiH264Decoder`].
+//! Video on the GPU on Linux, through VA-API: H.264 both ways
+//! ([`VaapiH264Encoder`], [`VaapiH264Decoder`]) and VP8 decoding
+//! ([`VaapiVp8Decoder`]; VA-API drivers rarely encode VP8).
 //!
 //! libva is loaded at runtime (`libva.so.2`, `libva-drm.so.2`), so the
 //! `.deb` and AppImage builds don't depend on it: without it, or without a
@@ -14,9 +15,12 @@ mod decoder;
 mod encoder;
 mod ffi;
 mod syntax;
+mod vp8;
+mod vp8_tables;
 
 pub use decoder::VaapiH264Decoder;
 pub use encoder::VaapiH264Encoder;
+pub use vp8::VaapiVp8Decoder;
 
 use super::{Frame, VideoDecoder, VideoEncoder};
 
@@ -28,14 +32,15 @@ fn describe(device: &ffi::Device) -> String {
     use ffi::*;
     let has = |entrypoint| [VA_PROFILE_H264_CONSTRAINED_BASELINE, VA_PROFILE_H264_MAIN, VA_PROFILE_H264_HIGH].iter().any(|&p| device.supports(p, entrypoint));
     format!(
-        "{} (VA-API {}.{}, {}): H.264 encode={}, low-power encode={}, decode={}",
+        "{} (VA-API {}.{}, {}): H.264 encode={}, low-power encode={}, decode={}; VP8 decode={}",
         device.path,
         device.version.0,
         device.version.1,
         device.vendor,
         has(VA_ENTRYPOINT_ENC_SLICE),
         has(VA_ENTRYPOINT_ENC_SLICE_LP),
-        has(VA_ENTRYPOINT_VLD)
+        has(VA_ENTRYPOINT_VLD),
+        device.supports(VA_PROFILE_VP8, VA_ENTRYPOINT_VLD)
     )
 }
 
@@ -62,6 +67,61 @@ pub fn is_available() -> bool {
     }
 }
 
+/// Whether VP8 decodes on this machine's GPU: a driver that offers it, and
+/// a few pictures from libvpx that come out exactly as libvpx decodes them.
+/// `HORO_VAAPI_VP8=0` turns it off.
+pub fn vp8_decode_available() -> bool {
+    if std::env::var("HORO_VAAPI_VP8").is_ok_and(|v| v == "0") {
+        tracing::info!("VA-API VP8 decoding turned off by HORO_VAAPI_VP8=0");
+        return false;
+    }
+    if ffi::Va::get().is_err() {
+        return false;
+    }
+    match vp8_self_test() {
+        Ok(device) => {
+            tracing::info!("VA-API VP8 decoding ready on {device}");
+            true
+        }
+        Err(e) => {
+            tracing::info!("VA-API VP8 decoding unavailable, incoming VP8 stays on libvpx: {e}");
+            false
+        }
+    }
+}
+
+fn vp8_self_test() -> Result<String, String> {
+    use crate::video::{Vp8Decoder, Vp8Encoder};
+    let mut hardware = VaapiVp8Decoder::new().map_err(|e| e.to_string())?;
+    let (w, h) = (176, 144);
+    let mut encoder = Vp8Encoder::new(w, h, 300).map_err(|e| e.to_string())?;
+    let mut software = Vp8Decoder::new().map_err(|e| e.to_string())?;
+    let mut compared = 0;
+    for i in 0..3u32 {
+        for packet in encoder.encode(&test_picture(w, h, i), i64::from(i) * 33, i == 0).map_err(|e| e.to_string())? {
+            let ours = hardware.decode(&packet.data).map_err(|e| e.to_string())?;
+            let theirs = software.decode(&packet.data).map_err(|e| e.to_string())?;
+            if ours != theirs {
+                return Err(format!("picture {i} decodes differently from libvpx"));
+            }
+            compared += usize::from(ours.is_some());
+        }
+    }
+    if compared == 0 {
+        return Err("no pictures came back".into());
+    }
+    Ok(hardware.device_path().to_owned())
+}
+
+/// A ramp that moves with `i`.
+fn test_picture(w: u32, h: u32, i: u32) -> Frame {
+    let mut frame = Frame::black(w, h);
+    for (n, y) in frame.data[..(w * h) as usize].iter_mut().enumerate() {
+        *y = ((n as u32 % w + i * 8) * 255 / w) as u8;
+    }
+    frame
+}
+
 /// Encode a few small pictures and decode them again.
 fn self_test() -> Result<String, String> {
     let (w, h) = (176, 144);
@@ -69,11 +129,7 @@ fn self_test() -> Result<String, String> {
     let mut decoder = VaapiH264Decoder::new().map_err(|e| e.to_string())?;
     let mut decoded = 0;
     for i in 0..3u32 {
-        let mut frame = Frame::black(w, h);
-        for (n, y) in frame.data[..(w * h) as usize].iter_mut().enumerate() {
-            *y = ((n as u32 % w + i * 8) * 255 / w) as u8;
-        }
-        for packet in encoder.encode(&frame, i64::from(i) * 33, i == 0).map_err(|e| e.to_string())? {
+        for packet in encoder.encode(&test_picture(w, h, i), i64::from(i) * 33, i == 0).map_err(|e| e.to_string())? {
             if let Some(out) = decoder.decode(&packet.data).map_err(|e| e.to_string())? {
                 if (out.width, out.height) != (w, h) {
                     return Err(format!("decoded {}x{} from {w}x{h}", out.width, out.height));
@@ -147,6 +203,70 @@ mod tests {
             let expected: Vec<&str> = expected.lines().collect();
             assert_eq!(hashes, expected, "{name}: decoded pictures differ from FFmpeg's");
         }
+    }
+
+    /// IVF frames: a 32-byte file header, then each frame after a 12-byte one.
+    fn ivf_frames(data: &[u8]) -> Vec<&[u8]> {
+        let mut frames = Vec::new();
+        let mut at = 32;
+        while at + 12 <= data.len() {
+            let size = u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+            frames.push(&data[at + 12..at + 12 + size]);
+            at += 12 + size;
+        }
+        frames
+    }
+
+    /// VP8 decoding is exact too. libvpx streams: real-time mode at an odd
+    /// size (202x122) with error-resilient partitions, noise sensitivity and
+    /// screen-content mode; and good-quality mode with static thresholds.
+    #[test]
+    fn decodes_vp8_reference_streams_exactly() {
+        if VaapiVp8Decoder::new().is_err() {
+            eprintln!("no VA-API VP8 decoder here; skipped");
+            return;
+        }
+        type Stream<'a> = (&'a str, &'a [u8], &'a str, (u32, u32));
+        let streams: [Stream; 2] = [
+            ("realtime", include_bytes!("testdata/vp8_realtime.ivf"), include_str!("testdata/vp8_realtime.md5"), (202, 122)),
+            ("quality", include_bytes!("testdata/vp8_quality.ivf"), include_str!("testdata/vp8_quality.md5"), (200, 120)),
+        ];
+        for (name, stream, expected, size) in streams {
+            let mut decoder = VaapiVp8Decoder::new().unwrap();
+            let mut hashes = Vec::new();
+            for frame in ivf_frames(stream) {
+                if let Some(picture) = decoder.decode(frame).unwrap_or_else(|e| panic!("{name}: {e}")) {
+                    assert_eq!((picture.width, picture.height), size, "{name}");
+                    hashes.push(format!("{:x}", Md5::digest(&picture.data)));
+                }
+            }
+            let expected: Vec<&str> = expected.lines().collect();
+            assert_eq!(hashes, expected, "{name}: decoded pictures differ from FFmpeg's");
+        }
+    }
+
+    /// What horo's own VP8 encoder sends decodes on the GPU exactly as libvpx
+    /// decodes it, keyframes on request included.
+    #[test]
+    fn horo_vp8_decodes_like_libvpx() {
+        use crate::video::{Vp8Decoder, Vp8Encoder};
+        let Ok(mut hardware) = VaapiVp8Decoder::new() else {
+            eprintln!("no VA-API VP8 decoder here; skipped");
+            return;
+        };
+        let (w, h) = (330, 190);
+        let mut encoder = Vp8Encoder::new(w, h, 500).unwrap();
+        let mut software = Vp8Decoder::new().unwrap();
+        let mut compared = 0;
+        for i in 0..40u32 {
+            for packet in encoder.encode(&test_picture(w, h, i), i64::from(i) * 33, i % 15 == 0).unwrap() {
+                let ours = hardware.decode(&packet.data).unwrap();
+                let theirs = software.decode(&packet.data).unwrap();
+                assert!(ours == theirs, "picture {i} differs from libvpx");
+                compared += usize::from(ours.is_some());
+            }
+        }
+        assert!(compared >= 38, "only {compared} pictures compared");
     }
 
     #[test]

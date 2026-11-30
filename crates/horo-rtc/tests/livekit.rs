@@ -138,6 +138,7 @@ async fn publishing_a_track_is_acknowledged() {
             width: 0,
             height: 0,
             layers: Vec::new(),
+            ..Default::default()
         })
         .unwrap();
 

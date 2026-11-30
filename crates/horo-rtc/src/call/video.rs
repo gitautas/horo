@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use crate::{
     Mid,
     livekit::proto,
-    video::{Frame, VideoCodec, VideoEncoder, create_decoder, create_encoder},
+    video::{Frame, VideoCodec, VideoEncoder, create_decoder, create_encoder, create_software_decoder},
 };
 
 pub(super) fn encode_codec_tag(codec: VideoCodec) -> u8 {
@@ -70,9 +70,9 @@ pub enum Source {
     Screen,
 }
 
-/// What a feed hands the engine: which track, which codec, which simulcast
-/// layer, the RTP time and one encoded frame.
-pub(super) type VideoPacket = (Source, VideoCodec, Option<&'static str>, u64, Vec<u8>);
+/// What a feed hands the engine: which track (and whether its VP8 backup),
+/// which codec, which simulcast layer, the RTP time and one encoded frame.
+pub(super) type VideoPacket = (Source, bool, VideoCodec, Option<&'static str>, u64, Vec<u8>);
 
 /// Where someone's shared screen is kept in [`Screens`], apart from their
 /// camera (which is under their identity).
@@ -197,21 +197,57 @@ pub struct VideoFeed {
     layers_on: Arc<AtomicU8>,
     /// `layers_on` as of the last picture, to key a layer that comes back.
     prev_layers: u8,
+    /// The layers watched in the VP8 backup of an H.264 track (by people
+    /// who can't decode H.264): encoded again in VP8, on encoders of their own.
+    backup_layers_on: Arc<AtomicU8>,
+    backup_encoders: Vec<Option<Box<dyn VideoEncoder>>>,
+    backup_rates: Vec<RateWindow>,
+    prev_backup_layers: u8,
 }
 
 /// Every layer on: before the server has said who watches what.
 pub(super) const ALL_LAYERS: u8 = 0b111;
 
+/// A codec by the name LiveKit gives it ("vp8", "h264", "video/H264").
+pub(super) fn codec_named(name: &str) -> Option<VideoCodec> {
+    let name = name.rsplit('/').next().unwrap_or(name);
+    if name.eq_ignore_ascii_case("h264") {
+        Some(VideoCodec::H264)
+    } else if name.eq_ignore_ascii_case("vp8") {
+        Some(VideoCodec::Vp8)
+    } else {
+        None
+    }
+}
+
+/// LiveKit's name for a codec.
+pub(super) fn codec_name(codec: VideoCodec) -> &'static str {
+    match codec {
+        VideoCodec::H264 => "h264",
+        VideoCodec::Vp8 => "vp8",
+    }
+}
+
 /// The layers of a `layers`-layer track that someone is subscribed to, as
 /// bits (smallest first), from LiveKit's `SubscribedQualityUpdate`. LOW,
 /// MEDIUM and HIGH are layers 0, 1 and 2 as we published them; a track with
 /// fewer layers serves the higher qualities from its largest.
-pub(super) fn subscribed_layers(update: &proto::SubscribedQualityUpdate, layers: usize) -> u8 {
+///
+/// With `codec`, only what's watched in that codec counts (a track sent in a
+/// primary codec and a backup has a set of layers in each); a server that
+/// names no codecs is taken to mean `primary`.
+pub(super) fn subscribed_layers(update: &proto::SubscribedQualityUpdate, layers: usize, codec: Option<(VideoCodec, bool)>) -> u8 {
     let top = layers.clamp(1, 8) - 1;
     #[allow(deprecated)]
     let legacy = update.subscribed_qualities.iter();
-    let qualities: Vec<&proto::SubscribedQuality> =
-        if update.subscribed_codecs.is_empty() { legacy.collect() } else { update.subscribed_codecs.iter().flat_map(|c| &c.qualities).collect() };
+    let qualities: Vec<&proto::SubscribedQuality> = match codec {
+        _ if update.subscribed_codecs.is_empty() => match codec {
+            Some((_, false)) => Vec::new(),
+            _ => legacy.collect(),
+        },
+        None => update.subscribed_codecs.iter().flat_map(|c| &c.qualities).collect(),
+        Some((codec, _)) => update.subscribed_codecs.iter().filter(|c| codec_named(&c.codec) == Some(codec)).flat_map(|c| &c.qualities).collect(),
+    };
     qualities
         .into_iter()
         .filter(|q| q.enabled)
@@ -225,6 +261,7 @@ pub(super) fn subscribed_layers(update: &proto::SubscribedQualityUpdate, layers:
 }
 
 impl VideoFeed {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         source: Source,
         profile: VideoProfile,
@@ -233,6 +270,7 @@ impl VideoFeed {
         keyframe: Arc<AtomicBool>,
         codec: Arc<AtomicU8>,
         layers_on: Arc<AtomicU8>,
+        backup_layers_on: Arc<AtomicU8>,
     ) -> VideoFeed {
         let layers = match source {
             Source::Camera => super::CAMERA_LAYERS.len(),
@@ -253,6 +291,10 @@ impl VideoFeed {
             keyframe,
             layers_on,
             prev_layers: 0,
+            backup_layers_on,
+            backup_encoders: (0..layers).map(|_| None).collect(),
+            backup_rates: (0..layers).map(|_| RateWindow::new(now)).collect(),
+            prev_backup_layers: 0,
         }
     }
 
@@ -262,14 +304,16 @@ impl VideoFeed {
         let active = self.on.load(Ordering::Relaxed);
         let negotiated_codec = decode_codec_tag(self.codec.load(Ordering::Relaxed));
         let mut layers = Vec::new();
-        for (i, slot) in self.encoders.iter().enumerate() {
+        let sets = self.encoders.iter().zip(&self.rates).chain(self.backup_encoders.iter().zip(&self.backup_rates));
+        for (n, (slot, rate)) in sets.enumerate() {
+            let i = n % self.encoders.len();
             let Some(enc) = slot else { continue };
             let (width, height) = enc.size();
             let rid = match self.source {
                 Source::Camera => super::CAMERA_LAYERS.get(i).copied(),
                 Source::Screen => None,
             };
-            let (fps, actual_bitrate_kbps) = self.rates[i].rates(now);
+            let (fps, actual_bitrate_kbps) = rate.rates(now);
             layers.push(EncoderLayerStats {
                 rid,
                 codec: enc.codec(),
@@ -280,8 +324,8 @@ impl VideoFeed {
                 target_bitrate_kbps: self.bitrate(width, height),
                 actual_bitrate_kbps,
                 fps,
-                frames_encoded: self.rates[i].total_frames,
-                keyframes: self.rates[i].total_keyframes,
+                frames_encoded: rate.total_frames,
+                keyframes: rate.total_keyframes,
             });
         }
         VideoFeedStats { source: self.source, active, negotiated_codec, profile: self.profile, layers }
@@ -312,14 +356,20 @@ impl VideoFeed {
         self.last = Some(now);
         let elapsed = now.duration_since(self.started);
         let rtp = (elapsed.as_micros() * 9 / 100) as u64;
+        let all = (1u8 << self.encoders.len()) - 1;
+        let desired_codec = decode_codec_tag(self.codec.load(Ordering::Relaxed));
         // Only the layers someone watches; with none, nothing at all.
-        let mask = self.layers_on.load(Ordering::Relaxed) & ((1u8 << self.encoders.len()) - 1);
-        let resumed = mask & !self.prev_layers != 0;
+        let mask = self.layers_on.load(Ordering::Relaxed) & all;
+        // A VP8 backup only exists beside another codec.
+        let backup_mask = if desired_codec == VideoCodec::Vp8 { 0 } else { self.backup_layers_on.load(Ordering::Relaxed) & all };
+        let resumed = mask & !self.prev_layers != 0 || backup_mask & !self.prev_backup_layers != 0;
         self.prev_layers = mask;
-        if mask == 0 {
+        self.prev_backup_layers = backup_mask;
+        let wanted = mask | backup_mask;
+        if wanted == 0 {
             return;
         }
-        let on = |i: usize| mask & (1 << i) != 0;
+        let on = |i: usize| wanted & (1 << i) != 0;
         // The pictures for each watched layer, smallest first, with their
         // index and rid. The quarter is made from the half.
         let half;
@@ -344,77 +394,97 @@ impl VideoFeed {
         };
         // All layers key together: a viewer switched between them needs one,
         // and so does one that starts watching a layer that was paused.
-        let desired_codec = decode_codec_tag(self.codec.load(Ordering::Relaxed));
         let periodic_key = self.last_keyframe.is_none_or(|at| now.duration_since(at) >= MAX_KEYFRAME_INTERVAL);
-        let mut keyframe = self.keyframe.swap(false, Ordering::Relaxed) || resumed || pictures.iter().any(|&(i, ..)| self.encoders[i].is_none()) || periodic_key;
-        for &(i, layer, rid) in &pictures {
-            if self.encoders[i]
-                .as_ref()
-                .is_none_or(|e| e.size() != (layer.width, layer.height) || e.codec() != desired_codec)
-            {
-                let bitrate = self.bitrate(layer.width, layer.height);
-                let created = create_encoder(desired_codec, layer.width, layer.height, bitrate).or_else(|e| {
-                    if desired_codec != VideoCodec::Vp8 {
-                        tracing::warn!("{:?} ({rid:?}): {e}; falling back to VP8", self.source);
-                        create_encoder(VideoCodec::Vp8, layer.width, layer.height, bitrate)
-                    } else {
-                        Err(e)
-                    }
-                });
-                match created {
-                    Ok(encoder) => {
-                        tracing::info!(
-                            "{:?} ({rid:?}): {} {}x{} @ {bitrate} kbps via {} (hardware={})",
-                            self.source,
-                            encoder.codec(),
-                            layer.width,
-                            layer.height,
-                            encoder.backend_name(),
-                            encoder.is_hardware()
-                        );
-                        self.encoders[i] = Some(encoder);
-                    }
-                    Err(e) => {
-                        tracing::warn!("{:?} ({rid:?}): {e}", self.source);
-                        continue;
-                    }
-                }
-                keyframe = true;
-            }
-        }
+        let missing = |encoders: &[Option<Box<dyn VideoEncoder>>], mask: u8| pictures.iter().any(|&(i, ..)| mask & (1 << i) != 0 && encoders[i].is_none());
+        let mut keyframe = self.keyframe.swap(false, Ordering::Relaxed) || resumed || missing(&self.encoders, mask) || missing(&self.backup_encoders, backup_mask) || periodic_key;
+        let bitrates: Vec<u32> = (0..self.encoders.len()).map(|i| pictures.iter().find(|p| p.0 == i).map_or(0, |p| self.bitrate(p.1.width, p.1.height))).collect();
+        keyframe |= prepare_encoders(self.source, &mut self.encoders, &pictures, mask, desired_codec, &bitrates);
+        keyframe |= prepare_encoders(self.source, &mut self.backup_encoders, &pictures, backup_mask, VideoCodec::Vp8, &bitrates);
         // Encode the layers side by side, each single-threaded: libvpx's own
         // row threads spin on small pictures, separate layers never wait on
         // each other. The largest layer runs here, the rest on scoped threads.
         let at_ms = elapsed.as_millis() as i64;
-        let mut slots: Vec<_> = self.encoders.iter_mut().map(Option::as_mut).collect();
-        let mut jobs: Vec<_> = pictures.iter().filter_map(|&(i, layer, _)| Some((i, slots[i].take()?, layer))).collect();
+        let mut jobs = Vec::new();
+        for (backup, encoders, mask) in [(false, &mut self.encoders, mask), (true, &mut self.backup_encoders, backup_mask)] {
+            for (i, slot) in encoders.iter_mut().enumerate() {
+                if mask & (1 << i) == 0 {
+                    continue;
+                }
+                if let (Some(encoder), Some(&(_, layer, rid))) = (slot.as_mut(), pictures.iter().find(|p| p.0 == i)) {
+                    jobs.push((backup, i, rid, encoder, layer));
+                }
+            }
+        }
         let results = std::thread::scope(|scope| {
             let last = jobs.pop();
             let spawned: Vec<_> = jobs
                 .into_iter()
-                .map(|(i, encoder, layer)| scope.spawn(move || (i, encoder.codec(), encoder.encode(layer, at_ms, keyframe))))
+                .map(|(backup, i, rid, encoder, layer)| scope.spawn(move || (backup, i, rid, encoder.codec(), encoder.encode(layer, at_ms, keyframe))))
                 .collect();
-            let mine = last.map(|(i, encoder, layer)| (i, encoder.codec(), encoder.encode(layer, at_ms, keyframe)));
+            let mine = last.map(|(backup, i, rid, encoder, layer)| (backup, i, rid, encoder.codec(), encoder.encode(layer, at_ms, keyframe)));
             let mut out: Vec<_> = spawned.into_iter().filter_map(|h| h.join().ok()).collect();
             out.extend(mine);
             out
         });
-        for (i, codec, result) in results {
-            let rid = pictures.iter().find(|p| p.0 == i).and_then(|p| p.2);
+        for (backup, i, rid, codec, result) in results {
             match result {
                 Ok(packets) => {
+                    let rates = if backup { &mut self.backup_rates } else { &mut self.rates };
                     for packet in packets {
-                        self.rates[i].record(now, packet.data.len(), packet.keyframe);
-                        let _ = self.packets.send((self.source, codec, rid, rtp, packet.data));
+                        rates[i].record(now, packet.data.len(), packet.keyframe);
+                        let _ = self.packets.send((self.source, backup, codec, rid, rtp, packet.data));
                     }
                 }
-                Err(e) => tracing::warn!("{:?} ({rid:?}): {e}", self.source),
+                Err(e) => tracing::warn!("{:?} ({rid:?}{}): {e}", self.source, if backup { ", backup" } else { "" }),
             }
         }
         if keyframe {
             self.last_keyframe = Some(now);
         }
     }
+}
+
+/// Make sure each layer in `mask` has an encoder for `codec` at its
+/// picture's size (falling back to VP8 if `codec` can't be had). Returns
+/// whether any encoder is new, so the frame has to be a keyframe.
+fn prepare_encoders(source: Source, encoders: &mut [Option<Box<dyn VideoEncoder>>], pictures: &[(usize, &Frame, Option<&'static str>)], mask: u8, codec: VideoCodec, bitrates: &[u32]) -> bool {
+    let mut fresh = false;
+    for &(i, layer, rid) in pictures {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        if encoders[i].as_ref().is_some_and(|e| e.size() == (layer.width, layer.height) && e.codec() == codec) {
+            continue;
+        }
+        let bitrate = bitrates[i];
+        let created = create_encoder(codec, layer.width, layer.height, bitrate).or_else(|e| {
+            if codec != VideoCodec::Vp8 {
+                tracing::warn!("{source:?} ({rid:?}): {e}; falling back to VP8");
+                create_encoder(VideoCodec::Vp8, layer.width, layer.height, bitrate)
+            } else {
+                Err(e)
+            }
+        });
+        match created {
+            Ok(encoder) => {
+                tracing::info!(
+                    "{source:?} ({rid:?}): {} {}x{} @ {bitrate} kbps via {} (hardware={})",
+                    encoder.codec(),
+                    layer.width,
+                    layer.height,
+                    encoder.backend_name(),
+                    encoder.is_hardware()
+                );
+                encoders[i] = Some(encoder);
+                fresh = true;
+            }
+            Err(e) => {
+                tracing::warn!("{source:?} ({rid:?}): {e}");
+                encoders[i] = None;
+            }
+        }
+    }
+    fresh
 }
 
 /// The least time between two keyframe requests on one track: a sender
@@ -424,6 +494,10 @@ const KEYFRAME_EVERY: Duration = Duration::from_millis(500);
 /// Wall-clock ceiling between outgoing keyframes so slow encoders (< 30 fps)
 /// still let new viewers lock on quickly instead of waiting for `kf_max_dist`.
 const MAX_KEYFRAME_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Hardware decode failures in a row after which a track moves to a
+/// software decoder (where its codec has one).
+const HARDWARE_GIVE_UP: u32 = 8;
 
 /// A decoded picture, numbered so a view can tell a new one from the one
 /// it already drew.
@@ -614,8 +688,14 @@ fn spawn_decoder(mid: Mid, codec: VideoCodec, identity: String, screens: Screens
             let mut size = (0, 0);
             let mut rate = RateWindow::new(Instant::now());
             let mut decode_errors = 0u64;
+            // Hardware failures in a row with nothing decoded in between.
+            let mut failing = 0u32;
             while let Ok(data) = rx.recv() {
-                match decoder.decode(&data) {
+                let result = decoder.decode(&data);
+                if result.is_ok() {
+                    failing = 0;
+                }
+                match result {
                     Ok(Some(frame)) => {
                         let now = Instant::now();
                         rate.record(now, data.len(), false);
@@ -645,6 +725,17 @@ fn spawn_decoder(mid: Mid, codec: VideoCodec, identity: String, screens: Screens
                     Err(e) => {
                         decode_errors += 1;
                         tracing::debug!("{identity}: {e}");
+                        failing += 1;
+                        // A GPU that keeps failing a stream (a driver bug, a
+                        // feature it lacks) hands it to software for good.
+                        if decoder.is_hardware()
+                            && failing >= HARDWARE_GIVE_UP
+                            && let Some(software) = create_software_decoder(codec)
+                        {
+                            tracing::warn!("{identity}: {} {codec} failed {failing} times in a row ({e}); decoding with {} instead", decoder.backend_name(), software.backend_name());
+                            decoder = software;
+                            failing = 0;
+                        }
                         let _ = broken.send(mid);
                     }
                 }
@@ -676,17 +767,23 @@ mod tests {
     fn watched_qualities_become_layer_bits() {
         use proto::VideoQuality::{High, Low, Medium};
         let nobody = quality_update(&[("vp8", &[(Low, false), (Medium, false), (High, false)])]);
-        assert_eq!(subscribed_layers(&nobody, 3), 0);
+        assert_eq!(subscribed_layers(&nobody, 3, None), 0);
         let small = quality_update(&[("vp8", &[(Low, true), (Medium, false), (High, false)])]);
-        assert_eq!(subscribed_layers(&small, 3), 0b001);
+        assert_eq!(subscribed_layers(&small, 3, None), 0b001);
         let big_and_small = quality_update(&[("vp8", &[(Low, true), (Medium, false), (High, true)])]);
-        assert_eq!(subscribed_layers(&big_and_small, 3), 0b101);
+        assert_eq!(subscribed_layers(&big_and_small, 3, None), 0b101);
         // Codecs are merged: we send one, whichever the server names.
         let split = quality_update(&[("h264", &[(Medium, true)]), ("vp8", &[(High, true)])]);
-        assert_eq!(subscribed_layers(&split, 3), 0b110);
+        assert_eq!(subscribed_layers(&split, 3, None), 0b110);
         // A single-layer track (a screen) serves every quality from layer 0.
-        assert_eq!(subscribed_layers(&small, 1), 0b1);
-        assert_eq!(subscribed_layers(&nobody, 1), 0);
+        assert_eq!(subscribed_layers(&small, 1, None), 0b1);
+        assert_eq!(subscribed_layers(&nobody, 1, None), 0);
+        // Per codec: H.264 is ours, VP8 the backup.
+        assert_eq!(subscribed_layers(&split, 3, Some((VideoCodec::H264, true))), 0b010);
+        assert_eq!(subscribed_layers(&split, 3, Some((VideoCodec::Vp8, false))), 0b100);
+        let mime = quality_update(&[("video/H264", &[(Low, true)])]);
+        assert_eq!(subscribed_layers(&mime, 3, Some((VideoCodec::H264, true))), 0b001);
+        assert_eq!(subscribed_layers(&mime, 3, Some((VideoCodec::Vp8, false))), 0);
     }
 
     #[test]
@@ -696,7 +793,10 @@ mod tests {
             subscribed_qualities: vec![proto::SubscribedQuality { quality: proto::VideoQuality::Medium as i32, enabled: true }],
             ..Default::default()
         };
-        assert_eq!(subscribed_layers(&update, 3), 0b010);
+        assert_eq!(subscribed_layers(&update, 3, None), 0b010);
+        // Bare qualities are the primary codec's; a backup gets none.
+        assert_eq!(subscribed_layers(&update, 3, Some((VideoCodec::H264, true))), 0b010);
+        assert_eq!(subscribed_layers(&update, 3, Some((VideoCodec::Vp8, false))), 0);
     }
 
     #[test]

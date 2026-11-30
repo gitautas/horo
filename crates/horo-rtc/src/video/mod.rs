@@ -1,6 +1,7 @@
 //! Video codecs: hardware-accelerated H.264 where the OS provides it
 //! (VideoToolbox on macOS/iOS, Media Foundation on Windows, VA-API on Linux),
-//! with software VP8 (libvpx) as universal fallback.
+//! with software VP8 (libvpx) as universal fallback. On Linux incoming VP8
+//! is decoded on the GPU too where VA-API can.
 //!
 //! - [`Frame`]: a picture as 8-bit I420 (a full-size Y plane, then U and V
 //!   at half size), the common interchange format across capture, codecs,
@@ -280,11 +281,11 @@ pub fn set_h264_sending_preferred(on: bool) {
 
 /// Whether we send H.264 (where the SFU takes it) rather than VP8.
 ///
-/// Opt-in for now (the hardware encoding setting, or `HORO_VIDEO_ENCODER=h264`): LiveKit forwards a track in
-/// the codec it was sent in, and horo without hardware H.264 (a Linux
-/// machine without VA-API H.264, and every release before VA-API support)
-/// can only decode VP8, so an H.264 sender would be a black tile to them.
-/// Receiving H.264 is always on where the hardware decodes it.
+/// Set by the app's hardware video encoding setting (on by default), or
+/// `HORO_VIDEO_ENCODER=h264`. An H.264 track is published with a VP8 backup
+/// that the server asks for (and we encode) only while someone watching
+/// can't decode H.264, so nobody gets a black tile. Receiving H.264 is
+/// always on where the hardware decodes it.
 pub fn h264_sending_enabled() -> bool {
     h264_sending_requested() && hardware_h264_available()
 }
@@ -303,12 +304,43 @@ pub fn create_encoder(codec: VideoCodec, width: u32, height: u32, bitrate_kbps: 
     }
 }
 
-/// Create a decoder for `codec` (hardware-accelerated for H.264, software
-/// libvpx for VP8).
+/// Create a decoder for `codec`: hardware for H.264; for VP8 hardware where
+/// the GPU decodes it (Linux, VA-API), else libvpx.
 pub fn create_decoder(codec: VideoCodec) -> Result<Box<dyn VideoDecoder>> {
     match codec {
-        VideoCodec::Vp8 => Ok(Box::new(Vp8Decoder::new()?)),
+        VideoCodec::Vp8 => {
+            #[cfg(target_os = "linux")]
+            if hardware_vp8_decode_available() {
+                match vaapi::VaapiVp8Decoder::new() {
+                    Ok(decoder) => return Ok(Box::new(decoder)),
+                    Err(e) => tracing::warn!("{e}; decoding VP8 with libvpx"),
+                }
+            }
+            Ok(Box::new(Vp8Decoder::new()?))
+        }
         VideoCodec::H264 => create_h264_decoder(),
+    }
+}
+
+/// A software decoder for `codec`, where there is one: what a track falls
+/// back to when its hardware decoder keeps failing.
+pub fn create_software_decoder(codec: VideoCodec) -> Option<Box<dyn VideoDecoder>> {
+    match codec {
+        VideoCodec::Vp8 => Vp8Decoder::new().ok().map(|d| Box::new(d) as Box<dyn VideoDecoder>),
+        VideoCodec::H264 => None,
+    }
+}
+
+/// Whether incoming VP8 is decoded on the GPU (probed once).
+pub fn hardware_vp8_decode_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static AVAILABLE: OnceLock<bool> = OnceLock::new();
+        *AVAILABLE.get_or_init(vaapi::vp8_decode_available)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
     }
 }
 

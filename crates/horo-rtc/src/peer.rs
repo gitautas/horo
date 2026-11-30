@@ -106,6 +106,9 @@ pub struct PeerConfig {
     pub turn_address_override: Option<IpAddr>,
     /// A bad network, simulated on everything this peer receives. For tests.
     pub impairment: Option<Impairment>,
+    /// `Some(false)`: no H.264 on this connection whatever the hardware does
+    /// (VP8 only, like a client without an H.264 decoder). For tests.
+    pub h264: Option<bool>,
 }
 
 /// A simulated bad network: like Linux's `netem`, but in-process and the
@@ -159,6 +162,7 @@ impl PeerConfig {
             tls_roots: None,
             turn_address_override: None,
             impairment: None,
+            h264: None,
         }
     }
 }
@@ -232,9 +236,10 @@ impl Peer {
         // codec as the track's.
         // Read once: the codec order is fixed here, so a setting changed
         // mid-call takes effect from the next connection.
-        let send_h264 = crate::video::h264_sending_enabled();
+        let h264_allowed = config.h264 != Some(false);
+        let send_h264 = h264_allowed && crate::video::h264_sending_enabled();
         let mut builder = Rtc::builder().set_reordering_size_audio(0).clear_codecs().enable_opus(true, false);
-        builder = if !crate::video::hardware_h264_available() {
+        builder = if !h264_allowed || !crate::video::hardware_h264_available() {
             builder.enable_vp8(true)
         } else if send_h264 {
             builder.enable_h264(true).enable_vp8(true)

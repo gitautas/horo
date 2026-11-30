@@ -130,6 +130,10 @@ required-features = ["media"]
 name = "engine"
 required-features = ["media"]
 
+[[test]]
+name = "codecs"
+required-features = ["media"]
+
 [build-dependencies]
 pkg-config = "0.3"
 # Finds MSBuild on Windows.
