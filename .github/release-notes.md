@@ -1,13 +1,16 @@
-## What's new in v0.12.44
+## What's new in v0.12.45
 
-### The new icon in your Linux launcher
+### Emoji packs you make now show up
 
-If you run horo as an AppImage and added it to your app menu with a tool like
-AppImageLauncher, Gear Lever, or your distro's installer, the menu kept
-showing the icon from the version you first installed, even after horo updated
-itself. horo now updates that icon when it starts, so you'll see the new
-squircle icon. Some panels and docks only pick it up after you restart them or
-log out.
+Making a new emoji pack looked like it did nothing: no error, and no new pack
+in the list. The pack was actually being created, but horo couldn't see it.
+New packs now appear as soon as you make them, and any packs you made before
+this update show up too. If you tried more than once, you may see a few
+copies to delete.
+
+Adding images to a pack in a space is also safer: horo now always works from
+the pack as it is on the server, so it can't drop images that are already in
+it.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
