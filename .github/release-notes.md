@@ -1,11 +1,10 @@
-## What's new in v0.12.46
+## What's new in v0.12.47
 
-### See where people are talking
+### No more console window on Windows
 
-When someone is in a call, the space it's in now shows a small green speaker
-badge on its icon in the sidebar, so you can tell where people are talking
-without opening each space. Calls in rooms that aren't in any space show the
-badge on the horo button at the top.
+horo on Windows no longer opens a terminal window that stays open next to
+the app. Updates still install on their own, and opening links or posting
+videos doesn't flash a console window either.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
