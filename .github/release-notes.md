@@ -1,23 +1,23 @@
-## What's new in v0.12.40
+## What's new in v0.12.41
 
-### Hardware video on Linux
+### Hardware video encoding is now on by default
 
-On Linux, horo can now encode and decode video calls on your graphics card
-(through VA-API), as it already did on macOS and Windows.
+Your camera and screen are now sent as H.264 from your graphics card instead
+of VP8 on the CPU, wherever your computer can do that (macOS, Windows, and
+Linux with VA-API). Calls with video use much less CPU.
 
-- **Watching:** H.264 video from people using hardware video encoding is
-  decoded on the GPU. Before, Linux couldn't show H.264 at all and those people
-  appeared as a black tile.
-- **Sending:** turn on **Settings → hardware video encoding** to send your
-  camera and screen as H.264 from the GPU instead of VP8 on the CPU. This uses
-  much less CPU in calls. It takes effect from your next call.
-- horo checks the graphics card when it first needs video, by encoding and
-  decoding a few test pictures. If there is no VA-API driver, or the driver
-  doesn't do H.264 or fails the test, everything stays on VP8 like before.
-  Tested on Intel graphics with `intel-media-driver`.
+- People who can't decode H.264 (an older horo, or a computer without H.264
+  support) no longer see a black tile: horo also sends them a VP8 copy, and
+  only makes it while they're watching.
+- The setting is on for everyone after this update, even if you had left it
+  off before. You can turn it off in **Settings → hardware video encoding**.
 
-People on horo older than v0.12.32, or on Linux before this release, still
-can't decode H.264, so they see a black tile if you turn the setting on.
+### Less CPU for other people's video on Linux
+
+On Linux, incoming VP8 video (from Element Call in a browser, and from anyone
+without hardware encoding) is now decoded on your graphics card too, like
+H.264 since v0.12.40. If the graphics card has trouble with a stream, horo
+quietly switches that stream back to the CPU.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
