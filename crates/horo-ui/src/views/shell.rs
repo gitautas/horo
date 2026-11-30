@@ -1328,10 +1328,15 @@ impl Shell {
         let saved_order = store.prefs.space_order.clone();
         spaces.sort_by_key(|s| saved_order.iter().position(|id| id == &s.id).unwrap_or(usize::MAX));
 
-        let home_badge: u64 = rooms::filter(&store.rooms, &View { spaces: &spaces, ..Default::default() })
-            .into_iter()
-            .map(|r| r.notification_count)
-            .sum();
+        let home_rooms = rooms::filter(&store.rooms, &View { spaces: &spaces, ..Default::default() });
+        let home_badge: u64 = home_rooms.iter().map(|r| r.notification_count).sum();
+        let home_call = home_rooms.iter().any(|r| r.has_active_call);
+        // Spaces with a call going in one of their rooms: people are talking there.
+        let calling: HashSet<String> = spaces
+            .iter()
+            .filter(|s| rooms::in_space(&store.rooms, &store.spaces, &s.id).iter().any(|r| r.has_active_call))
+            .map(|s| s.id.clone())
+            .collect();
         let home_active = open.is_none();
         let home = rail_pill(
             home_active,
@@ -1363,6 +1368,7 @@ impl Shell {
                         .child(img(logo()).w(zpx(34.)).h(zpx(34. * 295.9 / 830.3)).flex_none()),
                 )
                 .when(home_badge > 0, |d| d.child(unread_badge(home_badge, palette)))
+                .when(home_call, |d| d.child(call_badge(palette)))
                 .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.open_space(None, cx)))),
         );
         let mut tiles = Vec::new();
@@ -1370,6 +1376,7 @@ impl Shell {
             let id = space.id.clone();
             let badge = space.notification_count;
             let active = open.as_deref() == Some(&space.id);
+            let call = calling.contains(&space.id);
             let tile = rail_pill(
                 active,
                 badge > 0,
@@ -1381,6 +1388,7 @@ impl Shell {
                     active,
                     accent_for(&space.id),
                     badge,
+                    call,
                     palette,
                     cx,
                 )
@@ -2976,6 +2984,7 @@ fn space_tile(
     active: bool,
     accent: Hsla,
     badge: u64,
+    call: bool,
     palette: &Palette,
     cx: &mut gpui::App,
 ) -> gpui::Stateful<gpui::Div> {
@@ -3029,6 +3038,25 @@ fn space_tile(
         .cursor_pointer()
         .child(tile)
         .when(badge > 0, |d| d.child(unread_badge(badge, palette)))
+        .when(call, |d| d.child(call_badge(palette)))
+}
+
+/// A rail tile's "people are talking here" mark: some room in it has a
+/// call going, so the corner gets the room list's green call dot, larger.
+fn call_badge(palette: &Palette) -> impl IntoElement {
+    div()
+        .absolute()
+        .right(zpx(-4.))
+        .bottom(zpx(-4.))
+        .size(zpx(20.))
+        .rounded_full()
+        .bg(palette.online)
+        .border_2()
+        .border_color(palette.card)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(voice::icon("icons/volume-2.svg").size(zpx(11.)).text_color(palette.app))
 }
 
 /// What kind of room this is, in the avatar's corner: `#` for text, a
