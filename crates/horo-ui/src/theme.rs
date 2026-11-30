@@ -113,14 +113,15 @@ impl Accent {
     /// What it's called under `theme`.
     pub fn label(self, theme: ThemeName) -> &'static str {
         match (theme, self) {
-            (ThemeName::Horo | ThemeName::Light, Accent::Acid) => "gold",
-            (ThemeName::Horo | ThemeName::Light, Accent::Pink) => "clay",
-            (ThemeName::Horo | ThemeName::Light, Accent::Violet) => "heather",
-            (ThemeName::Horo | ThemeName::Light, Accent::Cyan) => "sage",
+            (ThemeName::Horo, Accent::Acid) => "gold",
+            (ThemeName::Horo, Accent::Pink) => "clay",
+            (ThemeName::Horo, Accent::Violet) => "heather",
+            (ThemeName::Horo, Accent::Cyan) => "sage",
             (ThemeName::Classic, Accent::Acid) => "acid",
             (ThemeName::Classic, Accent::Pink) => "pink",
             (ThemeName::Classic, Accent::Violet) => "violet",
             (ThemeName::Classic, Accent::Cyan) => "cyan",
+            (ThemeName::Light, _) => self.label(ThemeName::Horo),
         }
     }
 }
@@ -831,6 +832,10 @@ pub fn apply(appearance: &Appearance, data_dir: Option<&std::path::Path>, cx: &m
     c.list_active = palette.raised;
     c.scrollbar_thumb = palette.border_strong;
     c.overlay = palette.overlay;
+    if effective_theme == ThemeName::Light {
+        c.button_danger_foreground = palette.danger;
+        theme.tokens.accent = Hsla { a: 0.06, ..palette.text }.into();
+    }
     cx.set_global(palette);
 }
 
