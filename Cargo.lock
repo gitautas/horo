@@ -3974,9 +3974,11 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tracing",
+ "tracing-subscriber",
  "url",
  "windows-capture 2.0.1",
  "x11rb",
+ "zune-jpeg 0.5.15",
 ]
 
 [[package]]

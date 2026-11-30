@@ -14,6 +14,8 @@ use std::{
 #[test]
 #[ignore = "needs PipeWire and a camera"]
 fn every_camera_delivers_pictures() {
+    // Which format, size and rate each camera agreed to: RUST_LOG=info.
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
     let cameras = horo_ui::camera::cameras();
     assert!(!cameras.is_empty(), "no cameras found");
     for camera in cameras {

@@ -69,9 +69,16 @@ ashpd = { version = "0.13", default-features = false, features = ["async-io", "s
 futures-lite = "2"
 # Global Push-to-Talk key state on X11 when horo is not focused.
 x11rb = { version = "0.13", default-features = false }
+# The MJPEG most webcams send 720p and up in (see src/pw_video.rs): the
+# decoder `image` already builds, which can hand back YCbCr untouched.
+zune-jpeg = "0.5"
 
 # Webcam capture (Media Foundation) and screen sharing (Windows.Graphics.Capture)
 # on Windows (pure Rust bindings).
 [target.'cfg(target_os = "windows")'.dependencies]
 nokhwa = { version = "0.10", features = ["input-msmf"] }
 windows-capture = "2"
+
+[dev-dependencies]
+# The hardware tests show what each device agreed to (RUST_LOG=info).
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

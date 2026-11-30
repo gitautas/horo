@@ -5,8 +5,9 @@
 //! video range (16–235) receivers expect, whatever raw format the source
 //! offered.
 //!
-//! Only raw formats are asked for: a camera that only does MJPEG or H.264
-//! at some size is offered at the sizes it does raw.
+//! A camera is also taken in MJPEG, decoded here: most USB webcams send
+//! 720p and up at full frame rate only that way (raw YUYV over USB 2 drops
+//! to 10 pictures a second at 720p, 5 at 1080p).
 
 use std::{
     os::fd::OwnedFd,
@@ -32,8 +33,10 @@ pub enum Source {
 pub type OnFrame = Box<dyn FnMut(Frame) + Send>;
 
 /// The fastest we take pictures: a call sends 30 a second at most, so a
-/// 60 Hz screen's other half would only be converted to be dropped.
-const MIN_INTERVAL: Duration = Duration::from_millis(30);
+/// 60 Hz screen's other half would only be converted to be dropped. Well
+/// under a 30 Hz camera's 33 ms, so its pictures arriving a little early
+/// aren't dropped too.
+const MIN_INTERVAL: Duration = Duration::from_millis(25);
 
 /// A capture running. Dropping it stops it.
 pub struct Capture {
@@ -76,9 +79,17 @@ pub fn start(source: Source, max: (u32, u32), on_frame: OnFrame) -> Result<Captu
     }
 }
 
+/// What the stream carries, once agreed.
+#[derive(Clone, Copy)]
+enum Format {
+    Raw(VideoFormat),
+    Mjpeg,
+}
+
 /// What the stream's callbacks share.
 struct State {
-    format: spa::param::video::VideoInfoRaw,
+    format: Format,
+    size: (usize, usize),
     max: (u32, u32),
     on_frame: OnFrame,
     /// Told once the stream runs (or fails first).
@@ -114,7 +125,7 @@ fn run(source: Source, max: (u32, u32), on_frame: OnFrame, quit: pw::channel::Re
     }
     let stream = pw::stream::StreamRc::new(core, "horo", props).map_err(|e| fail("couldn't open a stream", e))?;
 
-    let state = State { format: Default::default(), max, on_frame, ready: Some(ready), last: None, warned: false };
+    let state = State { format: Format::Raw(VideoFormat::Unknown), size: (0, 0), max, on_frame, ready: Some(ready), last: None, warned: false };
     let quitter = mainloop.clone();
     let _listener = stream
         .add_local_listener_with_user_data(state)
@@ -139,13 +150,33 @@ fn run(source: Source, max: (u32, u32), on_frame: OnFrame, quit: pw::channel::Re
                 return;
             }
             let Ok((kind, subtype)) = spa::param::format_utils::parse_format(param) else { return };
-            if kind != spa::param::format::MediaType::Video || subtype != spa::param::format::MediaSubtype::Raw {
+            if kind != spa::param::format::MediaType::Video {
                 return;
             }
-            if state.format.parse(param).is_ok() {
-                let size = state.format.size();
-                tracing::info!("video capture: {:?} {}x{}", state.format.format(), size.width, size.height);
-            }
+            let (format, size, rate) = if subtype == spa::param::format::MediaSubtype::Raw {
+                let mut info = spa::param::video::VideoInfoRaw::default();
+                if info.parse(param).is_err() {
+                    return;
+                }
+                (Format::Raw(info.format()), info.size(), info.framerate())
+            } else if subtype == spa::param::format::MediaSubtype::Mjpg {
+                // SAFETY: `param` is a valid pod for the call, and the info
+                // is plain data it fills in.
+                let mut info: spa::sys::spa_video_info_mjpg = unsafe { std::mem::zeroed() };
+                if unsafe { spa::sys::spa_format_video_mjpg_parse(param.as_raw_ptr(), &mut info) } < 0 {
+                    return;
+                }
+                (Format::Mjpeg, info.size, info.framerate)
+            } else {
+                return;
+            };
+            state.format = format;
+            state.size = (size.width as usize, size.height as usize);
+            let label = match format {
+                Format::Raw(f) => format!("{f:?}"),
+                Format::Mjpeg => "MJPEG".into(),
+            };
+            tracing::info!("video capture: {label} {}x{} at {}/{}", size.width, size.height, rate.num, rate.denom);
             // Which buffers we can read: mapped memory, which the source
             // allocates. Left unsaid, a V4L2 camera is handed buffers it
             // can't use and the stream fails ("error use input buffers").
@@ -162,8 +193,7 @@ fn run(source: Source, max: (u32, u32), on_frame: OnFrame, quit: pw::channel::Re
             if state.last.is_some_and(|at| now.duration_since(at) < MIN_INTERVAL) {
                 return;
             }
-            let size = state.format.size();
-            let (w, h) = (size.width as usize, size.height as usize);
+            let (w, h) = state.size;
             if w == 0 || h == 0 {
                 return;
             }
@@ -178,10 +208,18 @@ fn run(source: Source, max: (u32, u32), on_frame: OnFrame, quit: pw::channel::Re
                     Some(Plane { bytes: bytes.get(offset..end)?, stride })
                 })
                 .collect();
-            let Some(frame) = convert(state.format.format(), &planes, w, h, state.max) else {
+            let frame = match state.format {
+                Format::Raw(format) => convert(format, &planes, w, h, state.max),
+                Format::Mjpeg => planes.first().and_then(|p| decode_jpeg(p.bytes, state.max)),
+            };
+            let Some(frame) = frame else {
                 if !state.warned {
                     state.warned = true;
-                    tracing::warn!("video capture: couldn't read a {:?} picture ({} planes)", state.format.format(), planes.len());
+                    let label = match state.format {
+                        Format::Raw(f) => format!("{f:?}"),
+                        Format::Mjpeg => "MJPEG".into(),
+                    };
+                    tracing::warn!("video capture: couldn't read a {label} picture ({} planes)", planes.len());
                 }
                 return;
             };
@@ -191,25 +229,25 @@ fn run(source: Source, max: (u32, u32), on_frame: OnFrame, quit: pw::channel::Re
         .register()
         .map_err(|e| fail("couldn't listen to the stream", e))?;
 
-    // A camera is asked for no more than `max`; prefer >= 640×360 first so
-    // PipeWire doesn't fall back to 160×120 when a 4:3 webcam doesn't list
-    // exact 1280×720, then fall back to smaller sizes if needed. A screen
-    // comes at its own size (the portal won't scale it) and is shrunk on convert.
+    // PipeWire takes, for the first of these that fits, the first of the
+    // camera's own modes that fits it, and a camera lists its modes in no
+    // useful order. So they go from best to worst: `max` at full frame rate
+    // (raw, which needs no decoding, then MJPEG, which most webcams need
+    // for it), then at least 640×360 at full frame rate (a 4:3 webcam with
+    // no 1280×720), then anything up to `max` however slow. A screen comes
+    // at its own size (the portal won't scale it) and is shrunk on convert.
     let default = spa::utils::Rectangle { width: max.0, height: max.1 };
+    let rect = |width, height| spa::utils::Rectangle { width, height };
     let format_bytes: Vec<Vec<u8>> = if role == "Camera" {
-        let vga = spa::utils::Rectangle { width: 640, height: 480 };
-        vec![
-            format_pod(formats, spa::utils::Rectangle { width: 640, height: 360 }, default, default),
-            format_pod(formats, spa::utils::Rectangle { width: 320, height: 240 }, vga, default),
-            format_pod(formats, spa::utils::Rectangle { width: 1, height: 1 }, vga, default),
-        ]
+        let vga = rect(640, 480);
+        let mut pods = Vec::new();
+        for (min, def, smooth) in [(default, default, true), (rect(640, 360), default, true), (rect(320, 240), vga, true), (rect(1, 1), vga, false)] {
+            pods.push(format_pod(Some(formats), min, def, default, smooth));
+            pods.push(format_pod(None, min, def, default, smooth));
+        }
+        pods
     } else {
-        vec![format_pod(
-            formats,
-            spa::utils::Rectangle { width: 1, height: 1 },
-            default,
-            spa::utils::Rectangle { width: 8192, height: 8192 },
-        )]
+        vec![format_pod(Some(formats), rect(1, 1), default, rect(8192, 8192), false)]
     };
     let mut params: Vec<&spa::pod::Pod> = format_bytes
         .iter()
@@ -236,12 +274,13 @@ enum Target {
     Node(u32),
 }
 
-/// What a camera is asked for, best first: the 4:2:0 ones need no
-/// conversion but the range.
+/// What a camera is asked for raw, best first: the 4:2:0 ones need no
+/// conversion but the range. GRAY8 is what an IR (face unlock) camera has.
 const CAMERA_FORMATS: &[VideoFormat] = &[
     VideoFormat::NV12,
     VideoFormat::I420,
     VideoFormat::YUY2,
+    VideoFormat::GRAY8,
     VideoFormat::BGRx,
     VideoFormat::RGBx,
     VideoFormat::BGRA,
@@ -262,13 +301,15 @@ const SCREEN_FORMATS: &[VideoFormat] = &[
     VideoFormat::I420,
 ];
 
-/// The EnumFormat parameter: raw video in one of `formats`, `min..=max` in
-/// size (preferring `default`), about 30 pictures a second.
+/// The EnumFormat parameter: raw video in one of `formats` (MJPEG when
+/// `None`), `min..=max` in size (preferring `default`), about 30 pictures a
+/// second; with `smooth`, no fewer than 24.
 fn format_pod(
-    formats: &[VideoFormat],
+    formats: Option<&[VideoFormat]>,
     min: spa::utils::Rectangle,
     default: spa::utils::Rectangle,
     max: spa::utils::Rectangle,
+    smooth: bool,
 ) -> Vec<u8> {
     use spa::{
         param::format::{FormatProperties, MediaSubtype, MediaType},
@@ -277,19 +318,22 @@ fn format_pod(
     };
     let id = |value: u32| Value::Id(Id(value));
     let property = |key: FormatProperties, value: Value| Property { key: key.as_raw(), flags: PropertyFlags::empty(), value };
-    let object = Object {
-        type_: SpaTypes::ObjectParamFormat.as_raw(),
-        id: spa::param::ParamType::EnumFormat.as_raw(),
-        properties: vec![
-            property(FormatProperties::MediaType, id(MediaType::Video.as_raw())),
-            property(FormatProperties::MediaSubtype, id(MediaSubtype::Raw.as_raw())),
-            property(
+    let mut properties = vec![property(FormatProperties::MediaType, id(MediaType::Video.as_raw()))];
+    match formats {
+        Some(formats) => {
+            properties.push(property(FormatProperties::MediaSubtype, id(MediaSubtype::Raw.as_raw())));
+            properties.push(property(
                 FormatProperties::VideoFormat,
                 Value::Choice(ChoiceValue::Id(Choice(
                     ChoiceFlags::empty(),
                     ChoiceEnum::Enum { default: Id(formats[0].as_raw()), alternatives: formats.iter().map(|f| Id(f.as_raw())).collect() },
                 ))),
-            ),
+            ));
+        }
+        None => properties.push(property(FormatProperties::MediaSubtype, id(MediaSubtype::Mjpg.as_raw()))),
+    }
+    let slowest = if smooth { Fraction { num: 24, denom: 1 } } else { Fraction { num: 0, denom: 1 } };
+    properties.extend([
             property(
                 FormatProperties::VideoSize,
                 Value::Choice(ChoiceValue::Rectangle(Choice(
@@ -301,11 +345,11 @@ fn format_pod(
                 FormatProperties::VideoFramerate,
                 Value::Choice(ChoiceValue::Fraction(Choice(
                     ChoiceFlags::empty(),
-                    ChoiceEnum::Range { default: Fraction { num: 30, denom: 1 }, min: Fraction { num: 0, denom: 1 }, max: Fraction { num: 60, denom: 1 } },
+                    ChoiceEnum::Range { default: Fraction { num: 30, denom: 1 }, min: slowest, max: Fraction { num: 60, denom: 1 } },
                 ))),
             ),
-        ],
-    };
+    ]);
+    let object = Object { type_: SpaTypes::ObjectParamFormat.as_raw(), id: spa::param::ParamType::EnumFormat.as_raw(), properties };
     PodSerializer::serialize(std::io::Cursor::new(Vec::new()), &Value::Object(object)).map(|(cursor, _)| cursor.into_inner()).unwrap_or_default()
 }
 
@@ -399,6 +443,18 @@ pub fn convert(format: VideoFormat, planes: &[Plane<'_>], w: usize, h: usize, ma
                     }
                 }
             }
+            VideoFormat::GRAY8 => {
+                let first = planes.first()?;
+                let stride = if first.stride == 0 { w } else { first.stride };
+                for (row, &sy) in ys.iter().enumerate() {
+                    let line = first.bytes.get(sy * stride..sy * stride + w)?;
+                    for (col, &sx) in xs.iter().enumerate() {
+                        y[row * ow + col] = 16 + (u32::from(line[sx]) * 219 / 255) as u8;
+                    }
+                }
+                u.fill(128);
+                v.fill(128);
+            }
             VideoFormat::YUY2 => {
                 let first = planes.first()?;
                 let stride = if first.stride == 0 { w * 2 } else { first.stride };
@@ -455,6 +511,46 @@ pub fn convert(format: VideoFormat, planes: &[Plane<'_>], w: usize, h: usize, ma
                     }
                 }
             }
+        }
+    }
+    Some(out)
+}
+
+/// An MJPEG picture as an I420 frame, scaled down to fit `max`. Decoded
+/// straight to YCbCr (no trip through RGB); a webcam's JPEGs are full
+/// range, as JFIF has them, so they're squeezed into the video range.
+pub fn decode_jpeg(jpeg: &[u8], max: (u32, u32)) -> Option<Frame> {
+    use zune_jpeg::{
+        JpegDecoder,
+        zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions},
+    };
+    let options = DecoderOptions::default().jpeg_set_out_colorspace(ColorSpace::YCbCr);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(jpeg), options);
+    let px = decoder.decode().ok()?;
+    let (w, h) = decoder.dimensions()?;
+    let (w, h) = (w as usize, h as usize);
+    if w == 0 || h == 0 || decoder.output_colorspace()? != ColorSpace::YCbCr || px.len() < w * h * 3 {
+        return None;
+    }
+    let (ow, oh) = fit((w, h), max);
+    let (ocw, och) = (ow.div_ceil(2), oh.div_ceil(2));
+    let mut out = Frame::black(ow as u32, oh as u32);
+    let (y, rest) = out.data.split_at_mut(ow * oh);
+    let (u, v) = rest.split_at_mut(ocw * och);
+    let luma = |v: u8| 16 + (u32::from(v) * 219 / 255) as u8;
+    let chroma = |v: u8| (128 + (i32::from(v) - 128) * 224 / 255) as u8;
+    for row in 0..oh {
+        let sy = row * h / oh;
+        for col in 0..ow {
+            y[row * ow + col] = luma(px[(sy * w + col * w / ow) * 3]);
+        }
+    }
+    for row in 0..och {
+        let sy = (row * 2 * h / oh).min(h - 1);
+        for col in 0..ocw {
+            let at = (sy * w + (col * 2 * w / ow).min(w - 1)) * 3;
+            u[row * ocw + col] = chroma(px[at + 1]);
+            v[row * ocw + col] = chroma(px[at + 2]);
         }
     }
     Some(out)
@@ -595,6 +691,24 @@ mod tests {
             crate::picture::render(&frame, true).unwrap();
         }
         println!("I420 720p to BGRA: {:?} each", start.elapsed() / 20);
+    }
+
+    #[test]
+    fn mjpeg_becomes_video_range_i420() {
+        // A webcam's JPEG: full-range white over black, halves side by side.
+        let (w, h) = (32u32, 16u32);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| if i % w < w / 2 { [255u8; 3] } else { [0u8; 3] }).collect();
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95).encode(&px, w, h, image::ExtendedColorType::Rgb8).unwrap();
+        let frame = decode_jpeg(&jpeg, (1280, 720)).unwrap();
+        assert_eq!((frame.width, frame.height), (32, 16));
+        assert!((233..=235).contains(&frame.y()[0]), "white at {}", frame.y()[0]);
+        assert!((16..=18).contains(&frame.y()[31]), "black at {}", frame.y()[31]);
+        assert!(frame.u().iter().chain(frame.v()).all(|&c| (124..=132).contains(&c)));
+        // Bigger than `max`: shrunk, still even.
+        let frame = decode_jpeg(&jpeg, (16, 16)).unwrap();
+        assert_eq!((frame.width, frame.height), (16, 8));
+        assert!(decode_jpeg(b"not a jpeg", (1280, 720)).is_none());
     }
 
     #[test]
