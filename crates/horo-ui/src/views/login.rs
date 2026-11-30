@@ -530,7 +530,7 @@ impl Render for Login {
                 .border_1()
                 .border_color(palette.border_subtle)
                 .shadow_lg()
-                .child(img(crate::views::shell::logo()).w(zpx(40. * 830.3 / 295.9)).h(zpx(40.)))
+                .child(img(crate::views::shell::logo(&palette)).w(zpx(40. * 830.3 / 295.9)).h(zpx(40.)))
                 .child(div().mt(zpx(10.)).text_size(text(13.5)).text_color(palette.text_secondary).child("a cute matrix client~"))
                 .child(
                     v_flex()

@@ -1365,7 +1365,7 @@ impl Shell {
                                     .hover(|d| d.border_color(palette.accent))
                             }
                         })
-                        .child(img(logo()).w(zpx(34.)).h(zpx(34. * 295.9 / 830.3)).flex_none()),
+                        .child(img(logo(palette)).w(zpx(34.)).h(zpx(34. * 295.9 / 830.3)).flex_none()),
                 )
                 .when(home_badge > 0, |d| d.child(unread_badge(home_badge, palette)))
                 .when(home_call, |d| d.child(call_badge(palette)))
@@ -1687,7 +1687,7 @@ impl Shell {
             .rounded(corner(16.))
             .cursor_pointer()
             .when(selected, |row| {
-                row.bg(Hsla { a: 0.07, ..gpui::white() }).shadow(vec![gpui::BoxShadow {
+                row.bg(Hsla { a: 0.07, ..palette.text }).shadow(vec![gpui::BoxShadow {
                     color: accent,
                     offset: gpui::point(zpx(3.), zpx(0.)),
                     blur_radius: zpx(0.),
@@ -1695,7 +1695,7 @@ impl Shell {
                     inset: true,
                 }])
             })
-            .when(!selected, |row| row.hover(|row| row.bg(Hsla { a: 0.05, ..gpui::white() })))
+            .when(!selected, |row| row.hover(|row| row.bg(Hsla { a: 0.05, ..palette.text })))
             .child(face)
             .child(
                 v_flex()
@@ -1760,7 +1760,7 @@ impl Shell {
             .mb(zpx(2.))
             .rounded(corner(16.))
             .cursor_pointer()
-            .hover(|row| row.bg(Hsla { a: 0.05, ..gpui::white() }))
+            .hover(|row| row.bg(Hsla { a: 0.05, ..palette.text }))
             .child(face)
             .child(
                 v_flex()
@@ -2900,9 +2900,10 @@ pub fn resize_handle(pane: Pane, palette: &Palette) -> impl IntoElement {
     }
 }
 
-pub(crate) fn logo() -> std::sync::Arc<gpui::Image> {
-    static LOGO: std::sync::OnceLock<std::sync::Arc<gpui::Image>> = std::sync::OnceLock::new();
-    LOGO.get_or_init(|| std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, crate::LOGO.to_vec()))).clone()
+pub(crate) fn logo(palette: &Palette) -> std::sync::Arc<gpui::Image> {
+    static LOGO: [std::sync::OnceLock<std::sync::Arc<gpui::Image>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
+    let light = palette.text.l < palette.app.l;
+    LOGO[light as usize].get_or_init(|| std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, if light { String::from_utf8_lossy(crate::LOGO).replace("#fbecdc", "#0e1011").replace("#f2ba25", "#664400").into_bytes() } else { crate::LOGO.to_vec() }))).clone()
 }
 
 /// A tile in the rail: a space's picture, or its initials on its accent

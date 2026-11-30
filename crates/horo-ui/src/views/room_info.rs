@@ -356,7 +356,7 @@ impl RoomInfo {
             .py(space(8.))
             .rounded(corner(14.))
             .cursor_pointer()
-            .hover(|d| d.bg(Hsla { a: 0.05, ..gpui::white() }))
+            .hover(|d| d.bg(Hsla { a: 0.05, ..palette.text }))
             .on_click(open)
             .child(face)
             .child(
@@ -594,7 +594,7 @@ impl Render for RoomInfo {
                 .cursor_pointer()
                 .text_size(text(12.))
                 .text_color(palette.text_secondary)
-                .hover(|d| d.bg(Hsla { a: 0.05, ..gpui::white() }))
+                .hover(|d| d.bg(Hsla { a: 0.05, ..palette.text }))
                 .child(format!("show {} more", hidden.min(PAGE)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.shown += PAGE;

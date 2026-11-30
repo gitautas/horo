@@ -255,7 +255,7 @@ impl EmojiPicker {
                             .rounded(corner(8.))
                             .cursor_pointer()
                             .text_size(text(20.))
-                            .hover(|d| d.bg(Hsla { a: 0.08, ..gpui::white() }))
+                            .hover(|d| d.bg(Hsla { a: 0.08, ..palette.text }))
                             .child(shown)
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                 if *hovered {
@@ -335,7 +335,7 @@ impl Render for EmojiPicker {
                     .justify_center()
                     .rounded(corner(8.))
                     .cursor_pointer()
-                    .hover(|d| d.bg(Hsla { a: 0.07, ..gpui::white() }))
+                    .hover(|d| d.bg(Hsla { a: 0.07, ..palette.text }))
                     .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(title.clone()).build(window, cx))
                     .child(icon(path).size(zpx(14.)).text_color(palette.text_tertiary))
                     .on_click(cx.listener(move |this, _, _, cx| this.jump_to(row, cx))),

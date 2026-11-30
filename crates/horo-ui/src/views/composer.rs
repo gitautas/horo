@@ -1103,8 +1103,8 @@ impl Render for Composer {
                         .py(space(5.))
                         .rounded(corner(11.))
                         .cursor_pointer()
-                        .when(on, |d| d.bg(gpui::Hsla { a: 0.08, ..gpui::white() }))
-                        .hover(|d| d.bg(gpui::Hsla { a: 0.08, ..gpui::white() }))
+                        .when(on, |d| d.bg(gpui::Hsla { a: 0.08, ..palette.text }))
+                        .hover(|d| d.bg(gpui::Hsla { a: 0.08, ..palette.text }))
                         .child(picture)
                         .child(label.truncate().text_size(text(12.)).text_color(if on { palette.text } else { palette.text_secondary }))
                         .children(detail.map(|id| {

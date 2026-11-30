@@ -1946,7 +1946,7 @@ impl Render for SpaceSettings {
                 .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
                 .bg(if active { palette.raised } else { gpui::transparent_black() })
                 .text_color(if active { palette.text } else { palette.text_secondary })
-                .when(!active, |d| d.hover(|d| d.bg(Hsla { a: 0.05, ..gpui::white() }).text_color(palette.text)))
+                .when(!active, |d| d.hover(|d| d.bg(Hsla { a: 0.05, ..palette.text }).text_color(palette.text)))
                 .child(title)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.section = section;
