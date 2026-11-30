@@ -61,9 +61,9 @@ objc2-screen-capture-kit = { version = "0.3", features = ["block2", "dispatch2",
 # ScreenCast hands over. ashpd on async-io, as gpui's Linux backend has it
 # (its tokio and async-io features can't both be on).
 [target.'cfg(target_os = "linux")'.dependencies]
-# 0.8 supports PipeWire 1.0+ (Ubuntu 24.04) through 1.6+ (Arch); 0.9 requires
-# libpipewire >= 1.2 headers which Ubuntu 24.04 CI runners do not ship.
-pipewire = "0.8"
+# Builds against PipeWire 1.0 (Ubuntu 24.04) through 1.6+ (Arch). 0.8 can't
+# build with clang 23: its bindgen 0.69 makes `spa_pod_builder` opaque.
+pipewire = "0.10"
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast"] }
 # Closing a portal session when sharing stops, from wherever that happens.
 futures-lite = "2"

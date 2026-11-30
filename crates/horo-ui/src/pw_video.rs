@@ -91,15 +91,15 @@ struct State {
 fn run(source: Source, max: (u32, u32), on_frame: OnFrame, quit: pw::channel::Receiver<()>, ready: mpsc::Sender<Result<(), String>>) -> Result<(), String> {
     pw::init();
     let fail = |what: &str, e: pw::Error| format!("{what}: {e}");
-    let mainloop = pw::main_loop::MainLoop::new(None).map_err(|e| fail("PipeWire", e))?;
-    let context = pw::context::Context::new(&mainloop).map_err(|e| fail("PipeWire", e))?;
+    let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(|e| fail("PipeWire", e))?;
+    let context = pw::context::ContextRc::new(&mainloop, None).map_err(|e| fail("PipeWire", e))?;
     let (core, role, target, formats) = match source {
         Source::Camera(name) => {
-            let core = context.connect(None).map_err(|e| fail("couldn't reach PipeWire", e))?;
+            let core = context.connect_rc(None).map_err(|e| fail("couldn't reach PipeWire", e))?;
             (core, "Camera", name.map(Target::Name), CAMERA_FORMATS)
         }
         Source::Screen { remote, node } => {
-            let core = context.connect_fd(remote, None).map_err(|e| fail("couldn't reach the shared screen", e))?;
+            let core = context.connect_fd_rc(remote, None).map_err(|e| fail("couldn't reach the shared screen", e))?;
             (core, "Screen", Some(Target::Node(node)), SCREEN_FORMATS)
         }
     };
@@ -112,7 +112,7 @@ fn run(source: Source, max: (u32, u32), on_frame: OnFrame, quit: pw::channel::Re
     if let Some(Target::Name(name)) = &target {
         props.insert("target.object", name.as_str());
     }
-    let stream = pw::stream::Stream::new(&core, "horo", props).map_err(|e| fail("couldn't open a stream", e))?;
+    let stream = pw::stream::StreamRc::new(core, "horo", props).map_err(|e| fail("couldn't open a stream", e))?;
 
     let state = State { format: Default::default(), max, on_frame, ready: Some(ready), last: None, warned: false };
     let quitter = mainloop.clone();
@@ -492,9 +492,9 @@ pub fn cameras() -> Result<Vec<CameraNode>, String> {
     use std::{cell::RefCell, rc::Rc};
     pw::init();
     let fail = |e: pw::Error| format!("PipeWire: {e}");
-    let mainloop = pw::main_loop::MainLoop::new(None).map_err(fail)?;
-    let context = pw::context::Context::new(&mainloop).map_err(fail)?;
-    let core = context.connect(None).map_err(fail)?;
+    let mainloop = pw::main_loop::MainLoopRc::new(None).map_err(fail)?;
+    let context = pw::context::ContextRc::new(&mainloop, None).map_err(fail)?;
+    let core = context.connect_rc(None).map_err(fail)?;
     let registry = core.get_registry().map_err(fail)?;
     let found = Rc::new(RefCell::new(Vec::new()));
     let _registry = registry
