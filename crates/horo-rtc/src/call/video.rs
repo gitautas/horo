@@ -364,11 +364,12 @@ impl VideoFeed {
                 match created {
                     Ok(encoder) => {
                         tracing::info!(
-                            "{:?} ({rid:?}): {} {}x{} @ {bitrate} kbps (hardware={})",
+                            "{:?} ({rid:?}): {} {}x{} @ {bitrate} kbps via {} (hardware={})",
                             self.source,
                             encoder.codec(),
                             layer.width,
                             layer.height,
+                            encoder.backend_name(),
                             encoder.is_hardware()
                         );
                         self.encoders[i] = Some(encoder);
@@ -621,7 +622,7 @@ fn spawn_decoder(mid: Mid, codec: VideoCodec, identity: String, screens: Screens
                         // Which layer the server sends shows as a size change.
                         if size != (frame.width, frame.height) {
                             size = (frame.width, frame.height);
-                            tracing::info!("{identity}: receiving {}x{} ({codec}, hardware={})", size.0, size.1, decoder.is_hardware());
+                            tracing::info!("{identity}: receiving {}x{} ({codec} via {}, hardware={})", size.0, size.1, decoder.backend_name(), decoder.is_hardware());
                         }
                         let (fps, _) = rate.rates(now);
                         screens.set_decoder_stats(

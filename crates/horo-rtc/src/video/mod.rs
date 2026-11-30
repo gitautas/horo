@@ -281,10 +281,10 @@ pub fn set_h264_sending_preferred(on: bool) {
 /// Whether we send H.264 (where the SFU takes it) rather than VP8.
 ///
 /// Opt-in for now (the hardware encoding setting, or `HORO_VIDEO_ENCODER=h264`): LiveKit forwards a track in
-/// the codec it was sent in, and horo on Linux (no VA-API encoder or decoder
-/// yet) and every release before this one can only decode VP8, so an H.264
-/// sender would be a black tile to them. Receiving H.264 is always on where
-/// the hardware decodes it.
+/// the codec it was sent in, and horo without hardware H.264 (a Linux
+/// machine without VA-API H.264, and every release before VA-API support)
+/// can only decode VP8, so an H.264 sender would be a black tile to them.
+/// Receiving H.264 is always on where the hardware decodes it.
 pub fn h264_sending_enabled() -> bool {
     h264_sending_requested() && hardware_h264_available()
 }
