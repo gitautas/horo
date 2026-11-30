@@ -1,11 +1,15 @@
-## What's new in v0.12.42
+## What's new in v0.12.43
 
-### A new app icon shape
+### Clearer update checks
 
-horo's app icon is now a squircle, with smooth rounded corners, on macOS,
-Windows, and Linux. Before, it was a plain square on Windows and Linux and an
-ordinary rounded square on macOS. Some docks and launchers keep showing the old
-icon from their cache until you restart them or log out.
+If you check for updates in the minutes while a new version is still being
+published, horo now says so and asks you to try again shortly, instead of
+showing a "404 Not Found" error with a web address.
+
+### Settings fix
+
+In **settings → about**, the description of automatic updates now wraps next to
+its switch instead of running off the edge of the card.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
