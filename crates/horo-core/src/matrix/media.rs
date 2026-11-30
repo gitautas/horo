@@ -444,6 +444,13 @@ fn try_ffmpeg_thumbnail(path: &std::path::Path) -> Option<VideoThumbnail> {
         let mut found_bin = false;
         for seek in [Some("0.5"), None] {
             let mut cmd = Command::new(bin);
+            // horo has no console of its own on Windows, so ffmpeg would open one.
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
             cmd.arg("-v").arg("error");
             if let Some(t) = seek {
                 cmd.arg("-ss").arg(t);

@@ -1,5 +1,11 @@
 //! horo on the desktop.
 
+// A GUI app on Windows, so no console window sits open beside it. Dev builds
+// keep the console for their log; release builds log to `horo.log` only.
+// Updating needs no console: the NSIS installer is started through a hidden
+// PowerShell and starts horo again itself.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 #[cfg(target_os = "linux")]
 mod launcher_icon;
 

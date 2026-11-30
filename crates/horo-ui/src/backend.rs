@@ -34,8 +34,11 @@ pub fn open_url(url: &str) -> Result<(), String> {
     let mut command = std::process::Command::new("open");
     #[cfg(target_os = "windows")]
     let mut command = {
+        use std::os::windows::process::CommandExt;
+        // horo has no console of its own, so `cmd` would open one.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]);
+        c.args(["/C", "start", ""]).creation_flags(CREATE_NO_WINDOW);
         c
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
