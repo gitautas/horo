@@ -26,6 +26,7 @@
 
 use std::collections::BTreeMap;
 
+use futures_util::{StreamExt, stream};
 use matrix_sdk::{
     deserialized_responses::RawAnySyncOrStrippedState,
     ruma::{RoomId, events::StateEventType},
@@ -63,6 +64,9 @@ pub const PACK_ROOMS_LEGACY: &str = "im.ponies.emote_rooms";
 /// It keeps the pre-rename `uwum` name: it is stored on the server, and changing
 /// it would hide every pack room created before the rename.
 pub const PACK_ROOM_TYPE: &str = "gg.veil.uwum.image_pack";
+
+/// How many rooms' packs are asked of the server at once.
+const FETCH_CONCURRENCY: usize = 8;
 
 // ---------------------------------------------------------------------------
 // the wire format
@@ -314,27 +318,19 @@ pub async fn room_packs(
         return Ok(Vec::new());
     };
 
+    let events = match pack_events_from_server(core, room_id).await {
+        Some(events) => events,
+        None => pack_events_from_store(&room).await?,
+    };
+
     // Insertion order is the reading order, so the stable name is seen first and
     // `or_insert` leaves it in place.
     let mut merged: BTreeMap<String, ImagePackContent> = BTreeMap::new();
 
     for event_type in [ROOM_PACK, ROOM_PACK_LEGACY] {
-        let events = room.get_state_events(StateEventType::from(event_type)).await?;
-
-        for event in events {
-            // Read the raw JSON rather than a typed event: ruma has no type for
-            // either name, and the state key and content are both right there. A
-            // pack whose key we can't read has no stable identity, so it's
+        for value in events.iter().filter(|v| v.get("type").and_then(|t| t.as_str()) == Some(event_type)) {
+            // A pack whose key we can't read has no stable identity, so it's
             // skipped rather than guessed at.
-            let value = match &event {
-                RawAnySyncOrStrippedState::Sync(raw) => {
-                    raw.deserialize_as_unchecked::<serde_json::Value>()
-                }
-                RawAnySyncOrStrippedState::Stripped(raw) => {
-                    raw.deserialize_as_unchecked::<serde_json::Value>()
-                }
-            };
-            let Ok(value) = value else { continue };
             let Some(state_key) = value.get("state_key").and_then(|k| k.as_str()) else {
                 continue;
             };
@@ -363,6 +359,56 @@ pub async fn room_packs(
     }
 
     Ok(merged.into_iter().collect())
+}
+
+/// A room's pack events, straight from the homeserver.
+///
+/// Sliding Sync's `RoomListService` asks for a fixed `required_state` set that
+/// has no pack events in it, so the local store never receives them: a pack
+/// read only from there is a pack that doesn't exist. Packs have arbitrary
+/// state keys, so there's no asking for them one by one — this takes the
+/// room's whole state and keeps the pack events. `None` when the server can't
+/// be reached, so the caller can fall back to whatever the store has.
+async fn pack_events_from_server(core: &MatrixCore, room_id: &RoomId) -> Option<Vec<serde_json::Value>> {
+    use matrix_sdk::ruma::api::client::state::get_state_events;
+
+    let request = get_state_events::v3::Request::new(room_id.to_owned());
+    match core.client.send(request).await {
+        Ok(response) => Some(
+            response
+                .room_state
+                .into_iter()
+                .filter_map(|raw| {
+                    let kind = raw.get_field::<String>("type").ok().flatten()?;
+                    [ROOM_PACK, ROOM_PACK_LEGACY].contains(&kind.as_str()).then_some(raw)
+                })
+                // Raw JSON rather than a typed event: ruma has no type for
+                // either name, and the state key and content are right there.
+                .filter_map(|raw| raw.deserialize_as_unchecked::<serde_json::Value>().ok())
+                .collect(),
+        ),
+        Err(e) => {
+            tracing::debug!("couldn't fetch packs in {room_id} from the server, falling back to cache: {e}");
+            None
+        }
+    }
+}
+
+/// A room's pack events as the local store has them — for when we're offline.
+async fn pack_events_from_store(room: &matrix_sdk::Room) -> Result<Vec<serde_json::Value>> {
+    let mut out = Vec::new();
+    for event_type in [ROOM_PACK, ROOM_PACK_LEGACY] {
+        for event in room.get_state_events(StateEventType::from(event_type)).await? {
+            let value = match &event {
+                RawAnySyncOrStrippedState::Sync(raw) => raw.deserialize_as_unchecked::<serde_json::Value>(),
+                RawAnySyncOrStrippedState::Stripped(raw) => raw.deserialize_as_unchecked::<serde_json::Value>(),
+            };
+            if let Ok(value) = value {
+                out.push(value);
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Classify a room for pack display: personal storage room, space, or regular room.
@@ -540,13 +586,24 @@ pub async fn all(core: &MatrixCore) -> Result<Vec<ImagePackDto>> {
         out.push(to_dto(pack, PackSource::User, None, None, None, true, true));
     }
 
-    for room in core.client.joined_rooms() {
+    // Every room's packs come from the server now, one request each, so they're
+    // asked for together rather than one after another.
+    let rooms: Vec<_> = stream::iter(core.client.joined_rooms())
+        .map(|room| async move {
+            let can_edit = can_edit_packs(core, room.room_id()).await;
+            let packs = room_packs(core, room.room_id()).await;
+            (room, can_edit, packs)
+        })
+        .buffered(FETCH_CONCURRENCY)
+        .collect()
+        .await;
+
+    for (room, can_edit, packs) in rooms {
         let room_id = room.room_id().to_string();
         let source = room_source(&room);
         let room_name = (source != PackSource::Personal).then(|| room_display_name(&room));
-        let can_edit = can_edit_packs(core, room.room_id()).await;
 
-        for (state_key, pack) in room_packs(core, room.room_id()).await? {
+        for (state_key, pack) in packs? {
             let everywhere = enabled
                 .rooms
                 .get(&room_id)
