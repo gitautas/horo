@@ -8,7 +8,7 @@
 //! - classic (tokens/colors.css): the original neon rave flyer, near-black,
 //!   Nunito with Baloo 2 headings; roomier.
 //! - light: white surfaces, near-black text, horo's accents darkened; the
-//!   highest contrast, and the shade is ignored.
+//!   highest contrast, and the shade only greys the surfaces a little.
 //!
 //! [`Palette`] is what horo's own views draw with; [`apply`] also points
 //! gpui-component's theme at the same colours so its inputs and buttons
@@ -136,13 +136,18 @@ impl Shade {
             Shade::Black => "near black",
         }
     }
-    /// The share of black mixed into the surfaces (tokens/tone.css).
-    fn mix(self) -> f32 {
-        match self {
-            Shade::Dim => 0.,
-            Shade::Dark => 0.18,
-            Shade::Deep => 0.38,
-            Shade::Black => 0.70,
+    /// The share of black mixed into the surfaces (tokens/tone.css). Light
+    /// takes much smaller steps, white to a soft grey, so its text keeps
+    /// its contrast.
+    fn mix(self, theme: ThemeName) -> f32 {
+        match (theme == ThemeName::Light, self) {
+            (_, Shade::Dim) => 0.,
+            (false, Shade::Dark) => 0.18,
+            (false, Shade::Deep) => 0.38,
+            (false, Shade::Black) => 0.70,
+            (true, Shade::Dark) => 0.025,
+            (true, Shade::Deep) => 0.05,
+            (true, Shade::Black) => 0.08,
         }
     }
 }
@@ -552,7 +557,7 @@ impl Palette {
     /// The palette `appearance` chooses.
     pub fn build(appearance: &Appearance) -> Palette {
         let b = base(appearance.theme);
-        let (shade, lift) = (if appearance.theme == ThemeName::Light { 0. } else { appearance.shade.mix() }, appearance.contrast.lift());
+        let (shade, lift) = (appearance.shade.mix(appearance.theme), appearance.contrast.lift());
         let ink = |i: usize| darken(b.ink[i], if i == 4 { shade / 2. } else { shade });
         let accent = match appearance.accent {
             Accent::Acid => b.acid,
@@ -574,7 +579,8 @@ impl Palette {
             text,
             text_secondary: mix(text, b.text_mix[0] + lift),
             text_tertiary: mix(text, b.text_mix[1] + lift),
-            text_on_accent: ink(0),
+            // Light's accents are dark: their text stays white, unshaded.
+            text_on_accent: if appearance.theme == ThemeName::Light { hex(b.ink[0]) } else { ink(0) },
             accent: hex(accent[0]),
             accent_hover: hex(accent[1]),
             accent_press: hex(accent[2]),
@@ -877,10 +883,12 @@ mod palette_tests {
     }
 
     #[test]
-    fn light_ignores_shade_and_draws_dark_on_white() {
-        let p = Palette::build(&Appearance { theme: ThemeName::Light, shade: Shade::Black, ..Appearance::default() });
-        assert!(close(p.app, 0xFFFFFF) && close(p.text_on_accent, 0xFFFFFF));
-        assert!(p.text.l < p.app.l);
+    fn light_draws_dark_on_white_and_shade_greys_it_a_little() {
+        let light = |shade| Palette::build(&Appearance { theme: ThemeName::Light, shade, ..Appearance::default() });
+        let (dim, black) = (light(Shade::Dim), light(Shade::Black));
+        assert!(close(dim.app, 0xFFFFFF) && close(black.text_on_accent, 0xFFFFFF));
+        assert!(black.app.l < dim.app.l && black.app.l > 0.85);
+        assert!(black.text.l < black.app.l);
     }
 }
 
