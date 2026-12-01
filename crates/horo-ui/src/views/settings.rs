@@ -1241,11 +1241,12 @@ impl Settings {
                 .child(words)
         };
 
-        let themes = h_flex().gap_2().children(ThemeName::ALL.into_iter().enumerate().map(|(i, t)| {
+        let themes = h_flex().flex_wrap().items_stretch().gap_2().children(ThemeName::ALL.into_iter().enumerate().map(|(i, t)| {
             let on = prefs.custom_theme.is_none() && prefs.theme == t;
             v_flex()
                 .id(("theme", i))
                 .flex_1()
+                .min_w(zpx(150.))
                 .gap_1()
                 .p(space(12.))
                 .rounded(corner(14.))
