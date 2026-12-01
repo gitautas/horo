@@ -1,4 +1,5 @@
 pub mod auth;
+pub mod categories;
 pub mod core;
 pub mod directory;
 pub mod media;

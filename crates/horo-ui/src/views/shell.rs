@@ -15,7 +15,7 @@ use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc};
 
 use horo_core::{
     dto::{NotifyMode, RoomSummary, SyncState},
-    matrix::{MatrixCore, directory::{self, PublicRoom}, rooms as core_rooms},
+    matrix::{MatrixCore, categories::Edit, directory::{self, PublicRoom}, rooms as core_rooms},
 };
 
 use matrix_sdk::ruma::OwnedRoomId;
@@ -29,7 +29,7 @@ use crate::{
     rooms::{self, Filter, View},
     store::{Phase, SettingsSection, Store, Tone},
     theme::{Palette, corner, heading, label, space, text},
-    views::{menu, avatar::{accent_for, avatar, initials, presence_dot, with_presence}, composer::Composer, profile::{ProfileCard, same_target}, quick_switcher::{self, QuickSwitcher}, room_info::{OpenRoomSettings, RoomInfo}, room_settings::RoomSettings, space_settings::{self, SpaceSection, SpaceSettings}, invite_pane::InvitePane, invite_to_space::InviteToSpace, leave_space::LeaveSpace, explore::{Explore, Closed}, create_room::CreateRoom,
+    views::{menu, avatar::{accent_for, avatar, initials, presence_dot, with_presence}, composer::Composer, profile::{ProfileCard, same_target}, quick_switcher::{self, QuickSwitcher}, room_info::{OpenRoomSettings, RoomInfo}, room_settings::RoomSettings, space_settings::{self, SpaceSection, SpaceSettings}, invite_pane::InvitePane, invite_to_space::InviteToSpace, leave_space::LeaveSpace, category_dialog::CategoryDialog, explore::{Explore, Closed}, create_room::CreateRoom,
         settings::Settings, timeline::{Timeline, TimelineAction}, verification, lightbox, voice},
 };
 
@@ -51,6 +51,10 @@ pub struct Shell {
     room_menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     /// Whether the room whose menu is open may be deleted by this account.
     room_menu_can_delete: Option<(String, bool)>,
+    /// A category heading's right-click menu: its space, its id, and where.
+    category_menu: Option<(String, String, gpui::Point<gpui::Pixels>)>,
+    /// Naming a new category, or renaming one.
+    category_dialog: Option<Entity<CategoryDialog>>,
     invite_to_space: Option<Entity<InviteToSpace>>,
     space_settings: Option<Entity<SpaceSettings>>,
     leave_space: Option<Entity<LeaveSpace>>,
@@ -122,7 +126,7 @@ impl Shell {
             }
         })
         .detach();
-        let mut shell = Shell { store, timeline: None, info: None, explore: None, create: None, room_settings: None, invite: None, space_menu: None, room_menu: None, room_menu_can_delete: None, invite_to_space: None, space_settings: None, leave_space: None, browse: None, settings: None, quick_switcher: None, status_menu: None, status_input, profile: None, focus, search, filter: Filter::All, filters_open: false, space_hierarchy: None, joining: HashSet::new(), inbox_open: false, inbox_tab: InboxTab::Unreads, shortcuts_open: false };
+        let mut shell = Shell { store, timeline: None, info: None, explore: None, create: None, room_settings: None, invite: None, space_menu: None, room_menu: None, room_menu_can_delete: None, category_menu: None, category_dialog: None, invite_to_space: None, space_settings: None, leave_space: None, browse: None, settings: None, quick_switcher: None, status_menu: None, status_input, profile: None, focus, search, filter: Filter::All, filters_open: false, space_hierarchy: None, joining: HashSet::new(), inbox_open: false, inbox_tab: InboxTab::Unreads, shortcuts_open: false };
         shell.follow_room(window, cx);
         shell.follow_space(cx);
         shell.follow_settings(window, cx);
@@ -361,6 +365,82 @@ impl Shell {
         .detach();
         self.leave_space = Some(dialog);
         cx.notify();
+    }
+
+    /// Name a new category (`rename: None`) or rename one, as (id, name).
+    fn open_category_dialog(&mut self, space_id: String, rename: Option<(String, String)>, window: &mut Window, cx: &mut Context<Self>) {
+        self.space_menu = None;
+        self.category_menu = None;
+        let store = self.store.clone();
+        let dialog = cx.new(|cx| match rename {
+            Some((id, name)) => CategoryDialog::rename(store, space_id, id, name, window, cx),
+            None => CategoryDialog::create(store, space_id, window, cx),
+        });
+        cx.subscribe(&dialog, |this, _, _: &Closed, cx| {
+            this.category_dialog = None;
+            cx.notify();
+        })
+        .detach();
+        self.category_dialog = Some(dialog);
+        cx.notify();
+    }
+
+    /// Make a room straight into a category of the open space.
+    fn open_create_in_category(&mut self, category: String, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let create = cx.new(|cx| CreateRoom::new_in_category(store, category, window, cx));
+        cx.subscribe(&create, |this, _, _: &Closed, cx| {
+            this.create = None;
+            cx.notify();
+        })
+        .detach();
+        self.create = Some(create);
+        cx.notify();
+    }
+
+    /// A category heading's right-click menu: rename, move, delete.
+    fn category_menu(&self, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (space_id, id, at) = self.category_menu.clone()?;
+        let (name, position, count) = {
+            let cats = self.store.read(cx).categories_for(&space_id);
+            let position = cats.iter().position(|c| c.id == id)?;
+            (cats[position].name.clone(), position, cats.len())
+        };
+        let close = |this: &mut Shell, cx: &mut Context<Shell>| {
+            this.category_menu = None;
+            cx.notify();
+        };
+        let edit = move |this: &mut Shell, edit: Edit, cx: &mut Context<Shell>| {
+            this.category_menu = None;
+            let sid = space_id.clone();
+            this.store.update(cx, |s, cx| s.edit_categories(&sid, edit, cx));
+            cx.notify();
+        };
+        let mut list = menu::frame("category-menu", palette)
+            .on_mouse_down_out(cx.listener(move |this, _, _, cx| close(this, cx)))
+            .child(menu::caption(name.clone(), palette));
+        let (sid, cid) = (self.category_menu.as_ref()?.0.clone(), id.clone());
+        list = list.child(menu::item("cm-rename", "rename…", true, None, palette).on_click(cx.listener(move |this, _, window, cx| {
+            this.open_category_dialog(sid.clone(), Some((cid.clone(), name.clone())), window, cx)
+        })));
+        for (key, words, by, enabled) in [("cm-up", "move up", -1isize, position > 0), ("cm-down", "move down", 1, position + 1 < count)] {
+            let (edit, cid) = (edit.clone(), id.clone());
+            list = list.child(menu::item(key, words, enabled, None, palette).on_click(cx.listener(move |this, _, _, cx| {
+                if enabled {
+                    edit(this, Edit::Shift { id: cid.clone(), by }, cx);
+                }
+            })));
+        }
+        list = list.child(menu::separator(palette));
+        let cid = id.clone();
+        list = list.child(
+            v_flex()
+                .child(menu::item("cm-delete", "delete category", true, None, palette).text_color(palette.danger).on_click(cx.listener(move |this, _, _, cx| {
+                    edit(this, Edit::Delete { id: cid.clone() }, cx)
+                })))
+                .child(div().px(space(12.)).pb(space(4.)).text_size(text(11.)).text_color(palette.text_tertiary).child("its rooms stay, back on top of the list")),
+        );
+        Some(menu::place(at, list))
     }
 
     fn open_browse(&mut self, space_id: String, name: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -944,6 +1024,18 @@ impl Shell {
         menu = menu.child(item("sm-roles".into(), "roles…".into(), true, None).on_click(cx.listener(move |this, _, window, cx| {
             this.open_space_settings(sid.clone(), sname.clone(), SpaceSection::Roles, window, cx)
         })));
+        // Shown until the permission is known not to be there: a space that
+        // hasn't been opened yet hasn't been asked.
+        let may_categorise = {
+            let store = self.store.read(cx);
+            store.categories.get(&id).is_none_or(|c| c.can_edit)
+        };
+        if may_categorise {
+            let sid = id.clone();
+            menu = menu.child(item("sm-category".into(), "create category…".into(), true, None).on_click(cx.listener(move |this, _, window, cx| {
+                this.open_category_dialog(sid.clone(), None, window, cx)
+            })));
+        }
         let sid = id.clone();
         menu = menu.child(
             v_flex()
@@ -1113,6 +1205,33 @@ impl Shell {
                     )));
                 }
             }
+            // Filing it under a category of the open space, for those who may.
+            let filing = {
+                let store = self.store.read(cx);
+                store
+                    .current_space()
+                    .filter(|sp| !room.is_direct && rooms::is_in_space(&room, sp) && store.can_edit_categories(&sp.id))
+                    .map(|sp| (sp.id.clone(), store.categories_for(&sp.id).to_vec()))
+                    .filter(|(_, cats)| !cats.is_empty())
+            };
+            if let Some((sid, cats)) = filing {
+                list = list.child(menu::separator(palette));
+                list = list.child(menu::caption("category", palette));
+                let current = horo_core::matrix::categories::category_of(&cats, &id).map(|c| c.id.clone());
+                let choices = cats.iter().map(|c| (Some(c.id.clone()), c.name.clone())).chain([(None, "none".to_owned())]);
+                for (ix, (choice, words)) in choices.enumerate() {
+                    let (sid, rid, on) = (sid.clone(), id.clone(), current == choice);
+                    list = list.child(menu::item(SharedString::from(format!("rm-cat-{ix}")), words, true, Some(on), palette).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            close(this, cx);
+                            if !on {
+                                let edit = Edit::Assign { room: rid.clone(), category: choice.clone() };
+                                this.store.update(cx, |s, cx| s.edit_categories(&sid, edit, cx));
+                            }
+                        },
+                    )));
+                }
+            }
             list = list.child(menu::separator(palette));
             let rid = id.clone();
             let settings_words = if room.is_direct { "chat settings" } else { "edit room" };
@@ -1264,7 +1383,9 @@ impl Shell {
             let search = self.search.read(cx).value().to_string();
             let hide_muted = open_space.as_ref().is_some_and(|s| store.prefs.hide_muted_in_spaces.contains(&s.id));
             let visible = rooms::filter(&store.rooms, &View { space: open_space.as_ref(), spaces: &store.spaces, filter: self.filter, search: &search, hide_muted });
-            let flat: Vec<&RoomSummary> = rooms::group(visible, &order).into_iter().flat_map(|(_, rs)| rs).collect();
+            let layout = open_space.as_ref().map(|s| store.layout_for(&s.id).clone()).unwrap_or_default();
+            let sections = rooms::group(visible, &order).into_iter().map(|(s, r)| (s, r, Vec::new())).collect();
+            let flat: Vec<&RoomSummary> = rooms::arrange(sections, &layout, open_space.is_some(), false).into_iter().flat_map(|g| g.rooms).collect();
             if flat.is_empty() {
                 None
             } else {
@@ -1794,56 +1915,262 @@ impl Shell {
             .as_ref()
             .and_then(|s| self.space_hierarchy.as_ref().filter(|(id, _, _)| id == &s.id).map(|(_, _, h)| h.as_slice()))
             .unwrap_or(&[]);
-        let (unjoined_text, unjoined_voice) = match &open_space {
+        let unjoined = match &open_space {
             Some(space) => rooms::unjoined_in_space(space, hierarchy, &rooms, self.filter, &search),
-            None => (Vec::new(), Vec::new()),
+            None => Vec::new(),
         };
 
-        // Fold unjoined channels into the matching sections (rooms before voice),
-        // matching `withUnjoined` in src/store/index.ts.
-        let mut groups: Vec<(rooms::Section, Vec<&RoomSummary>, Vec<&PublicRoom>)> =
+        // Fold unjoined channels into the rooms section, as `withUnjoined`
+        // in src/store/index.ts.
+        let mut sections: Vec<(rooms::Section, Vec<&RoomSummary>, Vec<&PublicRoom>)> =
             joined_groups.into_iter().map(|(s, r)| (s, r, Vec::new())).collect();
-        for (section, extra) in [(rooms::Section::Rooms, unjoined_text), (rooms::Section::Voice, unjoined_voice)] {
-            if extra.is_empty() {
-                continue;
-            }
-            if let Some(existing) = groups.iter_mut().find(|(s, _, _)| *s == section) {
-                existing.2 = extra;
-            } else if section == rooms::Section::Rooms
-                && let Some(at) = groups.iter().position(|(s, _, _)| *s == rooms::Section::Voice)
-            {
-                groups.insert(at, (section, Vec::new(), extra));
-            } else {
-                groups.push((section, Vec::new(), extra));
+        if !unjoined.is_empty() {
+            match sections.iter_mut().find(|(s, _, _)| *s == rooms::Section::Rooms) {
+                Some(existing) => existing.2 = unjoined,
+                None => sections.push((rooms::Section::Rooms, Vec::new(), unjoined)),
             }
         }
 
+        let (layout, can_categorise, collapsed) = {
+            let store = self.store.read(cx);
+            match &open_space {
+                Some(sp) => (store.layout_for(&sp.id).clone(), store.can_edit_categories(&sp.id), store.prefs.collapsed_categories.clone()),
+                None => (Default::default(), false, Vec::new()),
+            }
+        };
+        let browsing = search.trim().is_empty() && self.filter == Filter::All;
+        let groups = rooms::arrange(sections, &layout, open_space.is_some(), browsing);
+        let space_id = open_space.as_ref().map(|s| s.id.clone()).unwrap_or_default();
+        // Rooms move by dragging only while the whole list is showing: a
+        // drop into a filtered list would have to guess where hidden rooms go.
+        let can_drag = can_categorise && browsing;
+
         let mut list = v_flex().id("room-list").flex_1().min_h_0().overflow_y_scroll().px(space(10.)).pb(space(16.));
-        for (section, rooms, unjoined) in &groups {
-            list = list.child(
-                h_flex()
+        for group in &groups {
+            let category = group.category().map(str::to_owned);
+            let fold_key = category.as_ref().map(|c| format!("{space_id}/{c}"));
+            // Searching opens every category: a match hidden in a fold isn't found.
+            let folded = browsing && fold_key.as_ref().is_some_and(|k| collapsed.contains(k));
+            let droppable = can_drag && group.kind != rooms::GroupKind::Fixed;
+            let order = group.ids();
+            // The whole run is a drop target too, for a drop that lands
+            // between rows, on the "empty" line, or below the last room: the
+            // room goes to the end. Rows and headings take theirs first.
+            let mut section = v_flex().id(SharedString::from(format!("room-group-{}", category.as_deref().unwrap_or(group.title.as_deref().unwrap_or("loose")))));
+            if droppable {
+                let (sid, cat, order) = (space_id.clone(), category.clone(), order.clone());
+                section = section
+                    .rounded(corner(12.))
+                    .drag_over::<DraggedRoom>(|style, _, _, cx| style.bg(Hsla { a: 0.04, ..cx.global::<Palette>().text }))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedRoom, _, cx| {
+                        let mut order: Vec<String> = order.iter().filter(|id| **id != dragged.id).cloned().collect();
+                        order.push(dragged.id.clone());
+                        let edit = Edit::Place { room: dragged.id.clone(), category: cat.clone(), order };
+                        this.store.update(cx, |s, cx| s.edit_categories(&sid, edit, cx));
+                    }));
+            }
+            if let Some(title) = &group.title {
+                let heading = h_flex()
                     .gap(space(8.))
                     .px(space(8.))
                     .pt(space(14.))
                     .pb(space(6.))
+                    .border_t_2()
+                    .border_color(gpui::transparent_black())
                     .font_family(palette.heading_font.clone())
                     .text_size(label(9.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(palette.text_tertiary)
-                    .child(section.title(open_space.is_some()))
-                    .child(div().flex_1().h(zpx(1.)).bg(palette.border_subtle))
-                    .child((rooms.len() + unjoined.len()).to_string()),
-            );
-            for room in rooms {
+                    .text_color(palette.text_tertiary);
+                let count = (group.rooms.len() + group.unjoined.len()).to_string();
+                let heading = match (&category, fold_key.clone()) {
+                    (Some(category), Some(key)) => {
+                        let (sid, cid) = (space_id.clone(), category.clone());
+                        heading
+                            .id(SharedString::from(format!("category-{category}")))
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(palette.text_secondary))
+                            .child(div().w(zpx(8.)).child(if folded { "›" } else { "⌄" }))
+                            .child(title.clone())
+                            .child(div().flex_1().h(zpx(1.)).bg(palette.border_subtle))
+                            .child(count)
+                            .when(can_categorise, |h| {
+                                let cid = category.clone();
+                                h.child(
+                                    div()
+                                        .id(SharedString::from(format!("category-add-{category}")))
+                                        .px(space(2.))
+                                        .text_size(text(13.))
+                                        .hover(|d| d.text_color(palette.accent))
+                                        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("make a room here").build(window, cx))
+                                        .child("+")
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_create_in_category(cid.clone(), window, cx)
+                                        })),
+                                )
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let key = key.clone();
+                                this.store.update(cx, |s, cx| {
+                                    s.update_prefs(
+                                        |p| {
+                                            if p.collapsed_categories.contains(&key) {
+                                                p.collapsed_categories.retain(|k| *k != key);
+                                            } else {
+                                                p.collapsed_categories.push(key);
+                                            }
+                                        },
+                                        cx,
+                                    )
+                                });
+                            }))
+                            .when(can_categorise, |h| {
+                                let (sid, cid) = (sid.clone(), cid.clone());
+                                h.on_mouse_down(
+                                    gpui::MouseButton::Right,
+                                    cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                        this.space_menu = None;
+                                        this.room_menu = None;
+                                        this.category_menu = Some((sid.clone(), cid.clone(), event.position));
+                                        cx.notify();
+                                    }),
+                                )
+                            })
+                            // Drag a heading onto another to move the category
+                            // above it; drop a room on one to put it first there.
+                            .when(can_drag, |h| {
+                                let (sid, cid, before) = (sid.clone(), cid.clone(), category.clone());
+                                let (sid2, cid2) = (sid.clone(), cid.clone());
+                                let order = order.clone();
+                                h.on_drag(DraggedCategory(category.clone()), drag_pill(title.clone(), palette))
+                                    // A category lands above this one: the line on top.
+                                    .drag_over::<DraggedCategory>(|style, _, _, cx| style.border_color(cx.global::<Palette>().accent))
+                                    // A room lands first inside it: the line under the
+                                    // heading, where it will go, not above it, where it
+                                    // reads as "after the room before".
+                                    .drag_over::<DraggedRoom>(|style, _, _, cx| style.border_t_0().border_b_2().border_color(cx.global::<Palette>().accent))
+                                    .on_drop(cx.listener(move |this, dragged: &DraggedCategory, _, cx| {
+                                        let edit = Edit::MoveCategory { id: dragged.0.clone(), before: Some(before.clone()) };
+                                        this.store.update(cx, |s, cx| s.edit_categories(&sid, edit, cx));
+                                    }))
+                                    .on_drop(cx.listener(move |this, dragged: &DraggedRoom, _, cx| {
+                                        let mut order: Vec<String> = order.iter().filter(|id| **id != dragged.id).cloned().collect();
+                                        order.insert(0, dragged.id.clone());
+                                        let edit = Edit::Place { room: dragged.id.clone(), category: Some(cid2.clone()), order };
+                                        this.store.update(cx, |s, cx| s.edit_categories(&sid2, edit, cx));
+                                    }))
+                            })
+                            .into_any_element()
+                    }
+                    _ => heading.child(title.clone()).child(div().flex_1().h(zpx(1.)).bg(palette.border_subtle)).child(count).into_any_element(),
+                };
+                section = section.child(heading);
+            }
+            // Every row of a space's room list can be dragged, and dropping
+            // a room on a row puts it just above that one, in its category.
+            let row = |list: gpui::Stateful<gpui::Div>, ix: usize, id: &str, name: &str, element: AnyElement, cx: &mut Context<Self>| {
+                if !droppable {
+                    return list.child(element);
+                }
+                let (sid, cat, target) = (space_id.clone(), category.clone(), id.to_owned());
+                let order = order.clone();
+                list.child(
+                    div()
+                        .id(SharedString::from(format!("room-slot-{}-{ix}", category.as_deref().unwrap_or("loose"))))
+                        .border_t_2()
+                        .border_color(gpui::transparent_black())
+                        .on_drag(DraggedRoom { id: id.to_owned() }, drag_pill(name.to_owned(), palette))
+                        .drag_over::<DraggedRoom>(|style, _, _, cx| style.border_color(cx.global::<Palette>().accent))
+                        .on_drop(cx.listener(move |this, dragged: &DraggedRoom, _, cx| {
+                            if dragged.id == target {
+                                return;
+                            }
+                            let mut order: Vec<String> = order.iter().filter(|id| **id != dragged.id).cloned().collect();
+                            let at = order.iter().position(|id| *id == target).unwrap_or(order.len());
+                            order.insert(at, dragged.id.clone());
+                            let edit = Edit::Place { room: dragged.id.clone(), category: cat.clone(), order };
+                            this.store.update(cx, |s, cx| s.edit_categories(&sid, edit, cx));
+                        }))
+                        .child(element),
+                )
+            };
+            for (ix, room) in group.rooms.iter().enumerate() {
                 let is_selected = selected.as_deref() == Some(room.id.as_str());
-                list = list.child(self.room_row(room, is_selected, palette, cx));
+                // A folded category still shows the open room, unread ones,
+                // and any with someone in its call, as Discord does.
+                if folded && !is_selected && !room.has_unread && !(room.is_video_room && room.has_active_call) {
+                    continue;
+                }
+                let mut element = v_flex().child(self.room_row(room, is_selected, palette, cx));
                 if room.is_video_room {
-                    list = list.children(voice::roster(room, &self.store, palette, cx));
+                    element = element.children(voice::roster(room, &self.store, palette, cx));
+                }
+                section = row(section, ix, &room.id, &room.name, element.into_any_element(), cx);
+            }
+            if !folded {
+                for (ix, room) in group.unjoined.iter().enumerate() {
+                    let name = room.name.clone().or_else(|| room.alias.clone()).unwrap_or_else(|| "a room".into());
+                    let element = self.unjoined_row(room, palette, cx).into_any_element();
+                    section = row(section, group.rooms.len() + ix, &room.id, &name, element, cx);
                 }
             }
-            for room in unjoined {
-                list = list.child(self.unjoined_row(room, palette, cx));
+            // The end of the run: dropping here puts a room last in it. For the
+            // rooms in no category this is the gap above the first heading.
+            if droppable && (!group.rooms.is_empty() || !group.unjoined.is_empty()) {
+                let (sid, cat, order) = (space_id.clone(), category.clone(), order.clone());
+                section = section.child(
+                    div()
+                        .id(SharedString::from(format!("room-group-end-{}", category.as_deref().unwrap_or("loose"))))
+                        .h(zpx(10.))
+                        .border_t_2()
+                        .border_color(gpui::transparent_black())
+                        .drag_over::<DraggedRoom>(|style, _, _, cx| style.border_color(cx.global::<Palette>().accent))
+                        .on_drop(cx.listener(move |this, dragged: &DraggedRoom, _, cx| {
+                            let mut order: Vec<String> = order.iter().filter(|id| **id != dragged.id).cloned().collect();
+                            order.push(dragged.id.clone());
+                            let edit = Edit::Place { room: dragged.id.clone(), category: cat.clone(), order };
+                            this.store.update(cx, |s, cx| s.edit_categories(&sid, edit, cx));
+                        })),
+                );
             }
+            if !folded && category.is_some() && group.rooms.is_empty() && group.unjoined.is_empty() {
+                section = section.child(div().px(space(10.)).py(space(10.)).text_size(text(11.5)).text_color(palette.text_tertiary).child(if can_categorise {
+                    "empty — drag rooms here, or use +"
+                } else {
+                    "nothing here yet"
+                }));
+            }
+            list = list.child(section);
+        }
+        // Below the last room: a drop here takes a room out of its category,
+        // to the bottom of the uncategorised ones.
+        if can_drag && !layout.categories.is_empty() {
+            let sid = space_id.clone();
+            let order = groups.iter().find(|g| g.kind == rooms::GroupKind::Loose).map(|g| g.ids()).unwrap_or_default();
+            list = list.child(
+                div()
+                    .id("room-list-uncategorise")
+                    .mt(space(8.))
+                    .py(space(10.))
+                    .rounded(corner(10.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(gpui::transparent_black())
+                    .text_center()
+                    .text_size(text(11.))
+                    .text_color(gpui::transparent_black())
+                    .child("drop here to take it out of its category")
+                    .drag_over::<DraggedRoom>(|style, _, _, cx| {
+                        let palette = cx.global::<Palette>();
+                        style.border_color(palette.accent).text_color(palette.text_tertiary)
+                    })
+                    .on_drop(cx.listener(move |this, dragged: &DraggedRoom, _, cx| {
+                        let mut order: Vec<String> = order.iter().filter(|id| **id != dragged.id).cloned().collect();
+                        order.push(dragged.id.clone());
+                        let edit = Edit::Place { room: dragged.id.clone(), category: None, order };
+                        this.store.update(cx, |s, cx| s.edit_categories(&sid, edit, cx));
+                    })),
+            );
         }
         if groups.is_empty() {
             let synced = matches!(self.store.read(cx).sync, Some(SyncState::Running));
@@ -2483,6 +2810,7 @@ impl Render for Shell {
                 if event.keystroke.key == "escape" {
                     let closed_local = this.space_menu.take().is_some()
                         | this.room_menu.take().is_some()
+                        | this.category_menu.take().is_some()
                         | std::mem::take(&mut this.inbox_open)
                         | std::mem::take(&mut this.shortcuts_open);
                     let closed_call = this.store.read(cx).call_participant_menu.is_some()
@@ -2650,9 +2978,11 @@ impl Render for Shell {
             .children(self.invite_to_space.clone())
             .children(self.space_settings.clone())
             .children(self.leave_space.clone())
+            .children(self.category_dialog.clone())
             .children(self.browse.clone())
             .children(self.space_menu(&palette, cx))
             .children(self.room_menu(&palette, cx))
+            .children(self.category_menu(&palette, cx))
             .children(self.inbox_popover(&palette, cx))
             .children(self.status_popover(&palette, cx))
             .children(self.profile.clone())
@@ -2910,6 +3240,23 @@ pub(crate) fn logo(palette: &Palette) -> std::sync::Arc<gpui::Image> {
 /// when it's the open one (on the raised surface otherwise).
 #[allow(clippy::too_many_arguments)]
 struct DraggedSpace(String);
+
+/// A room being dragged within its space's list.
+struct DraggedRoom {
+    id: String,
+}
+
+/// A category heading being dragged, by id.
+struct DraggedCategory(String);
+
+/// The pill that follows the pointer while a room or category is dragged.
+fn drag_pill<T: 'static>(label: String, palette: &Palette) -> impl Fn(&T, gpui::Point<gpui::Pixels>, &mut Window, &mut gpui::App) -> Entity<DragPill> + 'static {
+    let (bg, border, fg) = (palette.raised, palette.accent, palette.text);
+    move |_, _, _, cx| {
+        let label = label.clone();
+        cx.new(move |_| DragPill { label, bg, border, fg })
+    }
+}
 
 struct DragPill {
     label: String,

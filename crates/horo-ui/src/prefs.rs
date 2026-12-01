@@ -138,6 +138,8 @@ pub struct Prefs {
     pub recent_reactions: Vec<String>,
     /// Spaces whose muted rooms are left out of the list, by id.
     pub hide_muted_in_spaces: Vec<String>,
+    /// Collapsed sidebar categories, as `space_id/category_id`.
+    pub collapsed_categories: Vec<String>,
     /// Custom left-rail order of space IDs (Discord-style server ordering).
     pub space_order: Vec<String>,
     /// Show OpenGraph link preview cards under pasted URLs.
@@ -234,6 +236,7 @@ impl Default for Prefs {
             skin_tone: 0,
             recent_reactions: ["💜", "😹", "🥺", "✨", "👀", "🔥"].map(String::from).to_vec(),
             hide_muted_in_spaces: Vec::new(),
+            collapsed_categories: Vec::new(),
             space_order: Vec::new(),
             link_previews: true,
             user_notes: std::collections::HashMap::new(),

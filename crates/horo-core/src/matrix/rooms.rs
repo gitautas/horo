@@ -683,6 +683,10 @@ pub struct NewRoom {
     /// Alias localpart for a public room — `movies`, not `#movies:server`.
     #[serde(default)]
     pub alias: Option<String>,
+    /// The alias was made up from the name, not typed: if it's taken, take
+    /// the first free `alias-2`, `alias-3`… rather than failing.
+    #[serde(default)]
+    pub alias_flexible: bool,
     #[serde(default)]
     pub encrypted: bool,
     #[serde(default)]
@@ -690,6 +694,9 @@ pub struct NewRoom {
     /// The space to file it under, if one was open when the user hit create.
     #[serde(default)]
     pub parent_space: Option<String>,
+    /// The parent space's category (`im.horo.categories`) to file it under.
+    #[serde(default)]
+    pub category: Option<String>,
     /// A voice room: a call you join by opening it, with chat alongside.
     #[serde(default)]
     pub voice: bool,
@@ -769,6 +776,11 @@ pub async fn create(core: &MatrixCore, new: NewRoom) -> Result<NewRoomResult> {
         .alias
         .map(|a| a.trim().trim_start_matches('#').split(':').next().unwrap_or("").to_owned())
         .filter(|a| !a.is_empty());
+    if new.alias_flexible
+        && let Some(base) = request.room_alias_name.take()
+    {
+        request.room_alias_name = Some(free_alias(core, &base).await);
+    }
 
     for user in &new.invite {
         request.invite.push(matrix_sdk::ruma::UserId::parse(user)?);
@@ -828,13 +840,45 @@ pub async fn create(core: &MatrixCore, new: NewRoom) -> Result<NewRoomResult> {
     let room_id = room.room_id().to_owned();
 
     let space_warning = match new.parent_space {
-        Some(space_id) => add_to_space(core, &space_id, &room_id).await.err().map(|e| {
-            format!("made the room, but couldn't add it to that space — {e}")
-        }),
+        Some(space_id) => match add_to_space(core, &space_id, &room_id).await {
+            Err(e) => Some(format!("made the room, but couldn't add it to that space — {e}")),
+            Ok(()) => match new.category {
+                Some(category) => {
+                    let edit = super::categories::Edit::Assign { room: room_id.to_string(), category: Some(category) };
+                    match super::categories::edit(core, &RoomId::parse(&space_id)?, edit).await {
+                        Ok(_) => None,
+                        Err(e) => Some(format!("made the room, but couldn't put it in that category — {e}")),
+                    }
+                }
+                None => None,
+            },
+        },
         None => None,
     };
 
     Ok(NewRoomResult { room_id: room_id.to_string(), space_warning })
+}
+
+/// `base`, or the first of `base-2`, `base-3`… nobody holds on our server.
+/// When the server can't say, `base`: the create then fails as it would have.
+async fn free_alias(core: &MatrixCore, base: &str) -> String {
+    use matrix_sdk::ruma::{OwnedRoomAliasId, api::error::ErrorKind};
+
+    let Ok(own) = core.own_user_id() else { return base.to_owned() };
+    for candidate in alias_candidates(base).take(20) {
+        let Ok(alias) = OwnedRoomAliasId::try_from(format!("#{candidate}:{}", own.server_name())) else { return base.to_owned() };
+        match core.client.resolve_room_alias(&alias).await {
+            Ok(_) => continue,
+            Err(e) if matches!(e.client_api_error_kind(), Some(ErrorKind::NotFound)) => return candidate,
+            Err(_) => return base.to_owned(),
+        }
+    }
+    base.to_owned()
+}
+
+/// `movies`, `movies-2`, `movies-3`, …
+fn alias_candidates(base: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(base.to_owned()).chain((2..).map(move |n| format!("{base}-{n}")))
 }
 
 /// Join rules that let in whoever is in `space`, and nobody else uninvited.
@@ -1739,6 +1783,11 @@ mod room_type_tests {
     fn a_room_type_we_dont_know_is_still_shown() {
         assert!(!is_utility_room_type(Some("com.example.something")));
         assert!(!is_call_room_type(Some("com.example.something")));
+    }
+
+    #[test]
+    fn taken_aliases_get_a_number() {
+        assert_eq!(alias_candidates("meow").take(3).collect::<Vec<_>>(), ["meow", "meow-2", "meow-3"]);
     }
 
     #[test]

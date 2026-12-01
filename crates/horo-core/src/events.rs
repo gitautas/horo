@@ -42,6 +42,10 @@ pub enum Event {
     /// A Matrix message announced a newer horo release (`im.horo.release`);
     /// the UI should immediately re-check the signed GitHub release manifest.
     ReleaseAvailable { version: String },
+    /// A space gained, lost or changed a room (`m.space.child`). Nothing in
+    /// the room list moves for that, so without this a room someone else
+    /// adds to a space wouldn't show until something unrelated happened.
+    SpaceChanged { space_id: String },
 }
 
 /// What the core needs from the app around it.
@@ -89,6 +93,22 @@ pub fn register_release_listener(host: Host, client: &matrix_sdk::Client) {
             if crate::update::is_newer(version, env!("CARGO_PKG_VERSION")) {
                 emit(&host, Event::ReleaseAvailable { version: version.to_owned() });
             }
+        }
+    });
+}
+
+/// Tell the UI when a space's rooms change, whoever changed them, so a
+/// room made in a space shows up for everyone in it straight away.
+pub fn register_space_listener(host: Host, client: &matrix_sdk::Client) {
+    use matrix_sdk::{
+        Room,
+        ruma::events::{SyncStateEvent, space::child::SpaceChildEventContent},
+    };
+
+    client.add_event_handler(move |_: SyncStateEvent<SpaceChildEventContent>, room: Room| {
+        let host = host.clone();
+        async move {
+            emit(&host, Event::SpaceChanged { space_id: room.room_id().to_string() });
         }
     });
 }

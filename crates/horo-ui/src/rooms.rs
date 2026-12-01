@@ -4,7 +4,7 @@
 
 use horo_core::{
     dto::{RoomMembership, RoomSummary, SpaceSummary},
-    matrix::directory::PublicRoom,
+    matrix::{categories::Layout, directory::PublicRoom},
 };
 
 /// The list's quick filter.
@@ -133,8 +133,9 @@ pub fn stamp(timestamp_ms: u64, now: chrono::DateTime<chrono::Local>) -> String 
 pub enum Section {
     Invites,
     DirectMessages,
+    /// Text and voice rooms together: where each goes is the space's
+    /// order and its categories, not its kind.
     Rooms,
-    Voice,
 }
 
 impl Section {
@@ -144,30 +145,122 @@ impl Section {
             (Section::DirectMessages, _) => "direct messages",
             (Section::Rooms, true) => "rooms",
             (Section::Rooms, false) => "group chats",
-            (Section::Voice, true) => "voice rooms",
-            (Section::Voice, false) => "voice",
         }
     }
 }
 
-/// Invites first (a question waiting on you), then people, then rooms and
-/// voice rooms. DMs keep `filter`'s newest-first order; rooms are places and
-/// stay put: in the space's own order (`order`), then by name.
+/// Invites first (a question waiting on you), then people, then rooms,
+/// text and voice alike. DMs keep `filter`'s newest-first order; rooms are
+/// places and stay put: in the space's own order (`order`), then by name.
 pub fn group<'r>(rooms: Vec<&'r RoomSummary>, order: &[String]) -> Vec<(Section, Vec<&'r RoomSummary>)> {
     let (invites, joined): (Vec<_>, Vec<_>) = rooms.into_iter().partition(|r| r.membership == RoomMembership::Invited);
     let (dms, mut channels): (Vec<_>, Vec<_>) = joined.into_iter().partition(|r| r.is_direct);
     let position = |r: &RoomSummary| order.iter().position(|id| *id == r.id).unwrap_or(usize::MAX);
     channels.sort_by(|a, b| position(a).cmp(&position(b)).then_with(|| a.name.cmp(&b.name)));
-    let (voice, text): (Vec<_>, Vec<_>) = channels.into_iter().partition(|r| r.is_video_room);
 
-    [(Section::Invites, invites), (Section::DirectMessages, dms), (Section::Rooms, text), (Section::Voice, voice)]
+    [(Section::Invites, invites), (Section::DirectMessages, dms), (Section::Rooms, channels)]
         .into_iter()
         .filter(|(_, rooms)| !rooms.is_empty())
         .collect()
 }
 
+/// What a run of the sidebar is, which decides what can be dropped on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupKind {
+    /// Invites, DMs, or a list outside any space: fixed.
+    Fixed,
+    /// A space's rooms in no category; their order is the layout's `loose`.
+    Loose,
+    Category(String),
+}
+
+/// One run of the sidebar under one heading.
+#[derive(Debug)]
+pub struct Group<'r, 'h> {
+    /// `None` for a categorised space's loose rooms, which sit on top
+    /// with no heading, as in Discord.
+    pub title: Option<String>,
+    pub kind: GroupKind,
+    pub rooms: Vec<&'r RoomSummary>,
+    pub unjoined: Vec<&'h PublicRoom>,
+}
+
+impl Group<'_, '_> {
+    /// The category id, for a category.
+    pub fn category(&self) -> Option<&str> {
+        match &self.kind {
+            GroupKind::Category(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Every room in it, as listed: joined, then the ones to join.
+    pub fn ids(&self) -> Vec<String> {
+        self.rooms.iter().map(|r| r.id.clone()).chain(self.unjoined.iter().map(|r| r.id.clone())).collect()
+    }
+}
+
+/// Lay [`group`]'s sections out for a space (`in_space`) under its layout.
+/// Invites and DMs keep their sections. The rooms in no category come
+/// first, in `loose`'s order and then the space's, headed "rooms" only
+/// while there are no categories; each category follows with its rooms in
+/// its own order. Empty categories show only when `show_empty` (not while
+/// searching or filtering), so a fresh one has somewhere to drop into.
+/// Outside a space the sections stay as they are.
+pub fn arrange<'r, 'h>(
+    sections: Vec<(Section, Vec<&'r RoomSummary>, Vec<&'h PublicRoom>)>,
+    layout: &Layout,
+    in_space: bool,
+    show_empty: bool,
+) -> Vec<Group<'r, 'h>> {
+    if !in_space {
+        return sections
+            .into_iter()
+            .map(|(section, rooms, unjoined)| Group { title: Some(section.title(false).to_owned()), kind: GroupKind::Fixed, rooms, unjoined })
+            .collect();
+    }
+    let categories = &layout.categories;
+    let mut out = Vec::new();
+    let (mut rooms, mut unjoined) = (Vec::new(), Vec::new());
+    for (section, r, u) in sections {
+        match section {
+            Section::Invites | Section::DirectMessages => {
+                out.push(Group { title: Some(section.title(true).to_owned()), kind: GroupKind::Fixed, rooms: r, unjoined: u })
+            }
+            Section::Rooms => {
+                rooms.extend(r);
+                unjoined.extend(u);
+            }
+        }
+    }
+    // A room filed twice (two people editing at once) shows under the
+    // first category only.
+    let home = |id: &str| categories.iter().find(|c| c.rooms.iter().any(|r| r == id)).map(|c| c.id.as_str());
+    let in_order = |list: &[String], id: &str| list.iter().position(|r| r == id).unwrap_or(usize::MAX);
+
+    let mut loose: Vec<&RoomSummary> = rooms.iter().copied().filter(|r| home(&r.id).is_none()).collect();
+    loose.sort_by_key(|r| in_order(&layout.loose, &r.id));
+    let mut loose_unjoined: Vec<&PublicRoom> = unjoined.iter().copied().filter(|r| home(&r.id).is_none()).collect();
+    loose_unjoined.sort_by_key(|r| in_order(&layout.loose, &r.id));
+    if !loose.is_empty() || !loose_unjoined.is_empty() {
+        let title = categories.is_empty().then(|| Section::Rooms.title(true).to_owned());
+        out.push(Group { title, kind: GroupKind::Loose, rooms: loose, unjoined: loose_unjoined });
+    }
+    for category in categories {
+        let mut mine: Vec<&RoomSummary> = rooms.iter().copied().filter(|r| home(&r.id) == Some(category.id.as_str())).collect();
+        mine.sort_by_key(|r| in_order(&category.rooms, &r.id));
+        let mut theirs: Vec<&PublicRoom> = unjoined.iter().copied().filter(|r| home(&r.id) == Some(category.id.as_str())).collect();
+        theirs.sort_by_key(|r| in_order(&category.rooms, &r.id));
+        if mine.is_empty() && theirs.is_empty() && !show_empty {
+            continue;
+        }
+        out.push(Group { title: Some(category.name.clone()), kind: GroupKind::Category(category.id.clone()), rooms: mine, unjoined: theirs });
+    }
+    out
+}
+
 /// Public or restricted rooms in `space` from its hierarchy that we haven't
-/// joined yet, split into text and voice rooms, in the space's own order.
+/// joined yet, text and voice together, in the space's own order.
 /// Only shown when `filter == Filter::All`: filters like "unread" or "muted"
 /// don't apply to rooms we aren't in.
 pub fn unjoined_in_space<'a>(
@@ -176,9 +269,9 @@ pub fn unjoined_in_space<'a>(
     rooms: &[RoomSummary],
     filter: Filter,
     search: &str,
-) -> (Vec<&'a PublicRoom>, Vec<&'a PublicRoom>) {
+) -> Vec<&'a PublicRoom> {
     if filter != Filter::All {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     let needle = search.trim().to_lowercase();
     let mut visible: Vec<&PublicRoom> = hierarchy
@@ -199,8 +292,7 @@ pub fn unjoined_in_space<'a>(
             .then_with(|| a.name.as_deref().unwrap_or_default().to_lowercase().cmp(&b.name.as_deref().unwrap_or_default().to_lowercase()))
             .then_with(|| a.id.cmp(&b.id))
     });
-    let (voice, text): (Vec<_>, Vec<_>) = visible.into_iter().partition(|r| r.is_voice);
-    (text, voice)
+    visible
 }
 
 #[cfg(test)]
@@ -320,8 +412,7 @@ mod tests {
             vec![
                 (Section::Invites, vec!["!i".into()]),
                 (Section::DirectMessages, vec!["!d".into()]),
-                (Section::Rooms, vec!["!z".into(), "!a".into()]),
-                (Section::Voice, vec!["!v".into()]),
+                (Section::Rooms, vec!["!z".into(), "!a".into(), "!v".into()]),
             ]
         );
     }
@@ -362,12 +453,59 @@ mod tests {
             pub_room("!stale", "removed from space", false, "public", 2),
         ];
         let joined = vec![room("!joined", "already in")];
-        let (text, voice) = unjoined_in_space(&s, &hierarchy, &joined, Filter::All, "");
-        assert_eq!(text.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["!b", "!a"]);
-        assert_eq!(voice.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["!v"]);
-        assert!(unjoined_in_space(&s, &hierarchy, &joined, Filter::Unread, "").0.is_empty());
-        let (filtered, _) = unjoined_in_space(&s, &hierarchy, &joined, Filter::All, "alp");
+        let all = unjoined_in_space(&s, &hierarchy, &joined, Filter::All, "");
+        assert_eq!(all.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["!b", "!a", "!v"]);
+        assert!(unjoined_in_space(&s, &hierarchy, &joined, Filter::Unread, "").is_empty());
+        let filtered = unjoined_in_space(&s, &hierarchy, &joined, Filter::All, "alp");
         assert_eq!(filtered.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), vec!["!a"]);
+    }
+
+    fn cat(id: &str, rooms: &[&str]) -> horo_core::matrix::categories::CategoryDto {
+        horo_core::matrix::categories::CategoryDto { id: id.into(), name: id.into(), rooms: rooms.iter().map(|r| (*r).into()).collect() }
+    }
+
+    #[test]
+    fn without_categories_a_space_has_one_rooms_section_in_loose_order() {
+        let (a, b, c) = (room("!a", "a"), room("!b", "b"), room("!c", "c"));
+        let layout = Layout { categories: vec![], loose: vec!["!c".into()] };
+        let groups = arrange(vec![(Section::Rooms, vec![&a, &b, &c], vec![])], &layout, true, true);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].title.as_deref(), Some("rooms"));
+        assert_eq!(groups[0].kind, GroupKind::Loose);
+        assert_eq!(groups[0].ids(), ["!c", "!a", "!b"]);
+    }
+
+    #[test]
+    fn outside_a_space_the_sections_stay_fixed() {
+        let a = room("!a", "a");
+        let groups = arrange(vec![(Section::Rooms, vec![&a], vec![])], &Layout::default(), false, true);
+        assert_eq!((groups[0].title.as_deref(), &groups[0].kind), (Some("group chats"), &GroupKind::Fixed));
+    }
+
+    #[test]
+    fn categories_hold_their_rooms_in_their_order_and_loose_rooms_go_on_top() {
+        let (a, b, c) = (room("!a", "a"), room("!b", "b"), room("!c", "c"));
+        let mut v = room("!v", "v");
+        v.is_video_room = true;
+        let layout = Layout { categories: vec![cat("chat", &["!c", "!v", "!a"]), cat("empty", &["!gone"])], loose: vec![] };
+        let groups = arrange(vec![(Section::Rooms, vec![&a, &b, &c, &v], vec![])], &layout, true, true);
+        assert_eq!(groups.len(), 3);
+        assert_eq!((groups[0].title.as_deref(), groups[0].ids()), (None, vec!["!b".to_owned()]));
+        assert_eq!(groups[1].ids(), ["!c", "!v", "!a"]);
+        assert_eq!(groups[2].category(), Some("empty"));
+        assert!(groups[2].rooms.is_empty());
+
+        let groups = arrange(vec![(Section::Rooms, vec![&a, &b, &c, &v], vec![])], &layout, true, false);
+        assert_eq!(groups.len(), 2, "empty categories hide while searching");
+    }
+
+    #[test]
+    fn a_room_filed_twice_shows_once() {
+        let a = room("!a", "a");
+        let layout = Layout { categories: vec![cat("x", &["!a"]), cat("y", &["!a"])], loose: vec![] };
+        let groups = arrange(vec![(Section::Rooms, vec![&a], vec![])], &layout, true, false);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].category(), Some("x"));
     }
 
     #[test]

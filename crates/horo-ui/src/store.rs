@@ -140,6 +140,8 @@ pub struct Store {
     /// Custom Discord-style roles (`im.horo.roles`), keyed by space ID.
     pub roles: HashMap<String, Vec<horo_core::matrix::roles::RoleDto>>,
     roles_asked: HashSet<String>,
+    /// Channel categories (`im.horo.categories`), keyed by space ID.
+    pub categories: HashMap<String, horo_core::matrix::categories::SpaceCategories>,
     /// Custom Space profiles (`im.horo.space_profile`), keyed by space ID.
     pub space_profiles: HashMap<String, horo_core::matrix::spaces::SpaceProfileDto>,
     space_profiles_asked: HashSet<String>,
@@ -425,6 +427,7 @@ impl Store {
             incoming: None,
             roles: HashMap::new(),
             roles_asked: HashSet::new(),
+            categories: HashMap::new(),
             space_profiles: HashMap::new(),
             space_profiles_asked: HashSet::new(),
             profile_card_cache: HashMap::new(),
@@ -521,6 +524,9 @@ impl Store {
                 cx.emit(update);
                 return;
             }
+            // Throttled like the room list's own refresh: the first sync
+            // brings every space's children at once.
+            Event::SpaceChanged { .. } => self.refresh_spaces(cx),
             Event::ReleaseAvailable { version } => {
                 if !matches!(self.update, UpdateState::Installing(_) | UpdateState::Installed(_))
                     && self.update.release().is_none_or(|r| r.version != version)
@@ -860,6 +866,7 @@ impl Store {
         if let Some(sid) = space.as_deref() {
             self.load_roles(sid, true, cx);
             self.load_space_profile(sid, true, cx);
+            self.load_categories(sid, cx);
         }
         self.space = space.clone();
         // When entering a space while viewing a room outside it (e.g. clicking
@@ -881,12 +888,14 @@ impl Store {
                     hide_muted: false,
                 };
                 let visible = crate::rooms::filter(&self.rooms, &view);
-                let groups = crate::rooms::group(visible, &sp.children);
+                let sections = crate::rooms::group(visible, &sp.children).into_iter().map(|(s, r)| (s, r, Vec::new())).collect();
+                let groups = crate::rooms::arrange(sections, self.layout_for(sid), true, false);
+                // The first room under a heading that isn't invites or DMs.
                 let top = groups
                     .iter()
-                    .find(|(sec, _)| *sec == crate::rooms::Section::Rooms)
+                    .find(|g| g.kind != crate::rooms::GroupKind::Fixed)
                     .or_else(|| groups.first())
-                    .and_then(|(_, list)| list.first())
+                    .and_then(|g| g.rooms.first())
                     .map(|r| r.id.clone());
                 if let Some(room_id) = top {
                     self.open_room(room_id, cx);
@@ -989,6 +998,86 @@ impl Store {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    /// A space's categories; empty until loaded, or when it has none.
+    pub fn categories_for(&self, space_id: &str) -> &[horo_core::matrix::categories::CategoryDto] {
+        &self.layout_for(space_id).categories
+    }
+
+    /// A space's categories and the order of its other rooms.
+    pub fn layout_for(&self, space_id: &str) -> &horo_core::matrix::categories::Layout {
+        static EMPTY: horo_core::matrix::categories::Layout = horo_core::matrix::categories::Layout { categories: Vec::new(), loose: Vec::new() };
+        self.categories.get(space_id).map_or(&EMPTY, |c| &c.layout)
+    }
+
+    /// Whether this account may change the space's categories.
+    pub fn can_edit_categories(&self, space_id: &str) -> bool {
+        self.categories.get(space_id).is_some_and(|c| c.can_edit)
+    }
+
+    /// Fetch `im.horo.categories` for `space_id` from the server.
+    pub fn load_categories(&mut self, space_id: &str, cx: &mut Context<Self>) {
+        let Ok(space) = matrix_sdk::ruma::OwnedRoomId::try_from(space_id) else { return };
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let state = backend.state.clone();
+            async move { horo_core::matrix::categories::get(&*state.core().await?, &space).await }
+        });
+        let wanted = space_id.to_owned();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(categories)) = task.await {
+                let _ = this.update(cx, |s, cx| {
+                    s.categories.insert(wanted, categories);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Change a space's categories: the sidebar moves at once, the server
+    /// has the last word, and a failure puts back what it had.
+    pub fn edit_categories(&mut self, space_id: &str, edit: horo_core::matrix::categories::Edit, cx: &mut Context<Self>) {
+        let Ok(space) = matrix_sdk::ruma::OwnedRoomId::try_from(space_id) else { return };
+        let before = self.categories.get(space_id).cloned();
+        if let Some(entry) = self.categories.get_mut(space_id) {
+            edit.apply(&mut entry.layout);
+        }
+        cx.notify();
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let state = backend.state.clone();
+            async move { horo_core::matrix::categories::edit(&*state.core().await?, &space, edit).await }
+        });
+        let wanted = space_id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let outcome = match task.await {
+                Ok(Ok(layout)) => Ok(layout),
+                Ok(Err(e)) => Err(e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = this.update(cx, |s, cx| {
+                match outcome {
+                    Ok(layout) => {
+                        // The write went through, so whatever was cached about
+                        // permission, this account may edit them.
+                        let entry = s.categories.entry(wanted).or_default();
+                        entry.layout = layout;
+                        entry.can_edit = true;
+                    }
+                    Err(e) => {
+                        match before {
+                            Some(before) => s.categories.insert(wanted, before),
+                            None => s.categories.remove(&wanted),
+                        };
+                        s.show_banner(Tone::Error, format!("couldn't change the categories — {e}"), cx);
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

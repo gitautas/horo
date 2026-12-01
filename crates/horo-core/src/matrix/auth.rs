@@ -690,6 +690,7 @@ pub async fn bootstrap(
     });
 
     events::register_release_listener(host.clone(), &core.client);
+    events::register_space_listener(host.clone(), &core.client);
     sync_service.start().await;
 
     let mut tasks = Vec::new();

@@ -39,6 +39,8 @@ enum CreateKind {
     Text,
     Voice,
     Space,
+    /// A heading in the open space's sidebar (`im.horo.categories`), not a room.
+    Category,
 }
 
 pub struct CreateRoom {
@@ -56,6 +58,11 @@ pub struct CreateRoom {
     // later in a way that protects what came before, or turned off at all.
     encrypted: bool,
     add_to_space: bool,
+    /// The open space's category to file it under (from a category's `+`).
+    category: Option<String>,
+    /// The address as we last filled it in from the name. Once the field
+    /// holds anything else, the person chose it and it's left alone.
+    alias_auto: String,
     address: Entity<InputState>,
 }
 
@@ -68,6 +75,13 @@ impl CreateRoom {
 
     pub fn new_space(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> CreateRoom {
         Self::with_kind(store, CreateKind::Space, Mode::Create, window, cx)
+    }
+
+    /// From a category heading's `+`: a room in the open space, filed there.
+    pub fn new_in_category(store: Entity<Store>, category: String, window: &mut Window, cx: &mut Context<Self>) -> CreateRoom {
+        let mut create = Self::with_kind(store, CreateKind::Text, Mode::Create, window, cx);
+        create.category = Some(category);
+        create
     }
 
     pub fn new_join(store: Entity<Store>, window: &mut Window, cx: &mut Context<Self>) -> CreateRoom {
@@ -91,6 +105,20 @@ impl CreateRoom {
             }
         })
         .detach();
+        // The address follows the name, as a slug, until it's edited.
+        cx.subscribe_in(&name, window, |this: &mut CreateRoom, name, event: &InputEvent, window, cx| {
+            if !matches!(event, InputEvent::Change) {
+                return;
+            }
+            let current = this.alias.read(cx).value().to_string();
+            if current != this.alias_auto {
+                return;
+            }
+            let slug = slug(&name.read(cx).value());
+            this.alias_auto = slug.clone();
+            this.alias.update(cx, |s, cx| s.set_value(slug, window, cx));
+        })
+        .detach();
         if mode == Mode::Join {
             address.update(cx, |s, cx| s.focus(window, cx));
         } else {
@@ -110,6 +138,8 @@ impl CreateRoom {
             is_public: false,
             encrypted: true,
             add_to_space: true,
+            category: None,
+            alias_auto: String::new(),
             address,
         }
     }
@@ -123,6 +153,13 @@ impl CreateRoom {
         if name.is_empty() || self.busy {
             return;
         }
+        if self.kind == CreateKind::Category {
+            let Some(space_id) = self.store.read(cx).space.clone() else { return };
+            let edit = horo_core::matrix::categories::Edit::Create { name };
+            self.store.update(cx, |s, cx| s.edit_categories(&space_id, edit, cx));
+            cx.emit(Closed);
+            return;
+        }
         let text_of = |input: &Entity<InputState>, cx: &Context<Self>| Some(input.read(cx).value().trim().to_owned()).filter(|s| !s.is_empty());
         let is_space = self.kind == CreateKind::Space;
         let parent_space = if !is_space && self.add_to_space { self.store.read(cx).space.clone() } else { None };
@@ -131,9 +168,11 @@ impl CreateRoom {
             topic: text_of(&self.topic, cx),
             is_public: self.is_public,
             alias: text_of(&self.alias, cx),
+            alias_flexible: self.alias.read(cx).value().trim() == self.alias_auto,
             encrypted: !is_space && self.encrypted,
             invite: Vec::new(),
             parent_space: parent_space.clone(),
+            category: parent_space.as_ref().and(self.category.clone()),
             voice: self.kind == CreateKind::Voice,
             is_space,
         };
@@ -307,10 +346,25 @@ impl CreateRoom {
     fn create_form(&mut self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let space_name = {
             let store = self.store.read(cx);
-            store.space.as_ref().and_then(|id| store.spaces.iter().find(|s| s.id == *id)).map(|s| s.name.clone())
+            let category = |space: &str| {
+                let id = self.category.as_deref()?;
+                store.categories_for(space).iter().find(|c| c.id == id).map(|c| c.name.clone())
+            };
+            store
+                .space
+                .as_ref()
+                .and_then(|id| store.spaces.iter().find(|s| s.id == *id))
+                .map(|s| match category(&s.id) { Some(c) => format!("{} · {c}", s.name), None => s.name.clone() })
         };
         let kind = self.kind;
         let is_space = kind == CreateKind::Space;
+        let is_category = kind == CreateKind::Category;
+        // A category is the open space's; offered unless the space is known
+        // not to let this account change its layout.
+        let may_categorise = {
+            let store = self.store.read(cx);
+            self.category.is_none() && store.space.as_ref().is_some_and(|id| store.categories.get(id).is_none_or(|c| c.can_edit))
+        };
         let can_make = !self.name.read(cx).value().trim().is_empty() && !self.busy;
         let public_hint = if self.is_public {
             "listed in your server's directory, and anyone can walk in".to_owned()
@@ -346,13 +400,19 @@ impl CreateRoom {
                             .child(self.tab("kind-voice", "voice", kind == CreateKind::Voice, palette).on_click(cx.listener(|this, _, _, cx| {
                                 this.kind = CreateKind::Voice;
                                 cx.notify();
-                            }))),
+                            })))
+                            .when(may_categorise, |tabs| {
+                                tabs.child(self.tab("kind-category", "category", is_category, palette).on_click(cx.listener(|this, _, _, cx| {
+                                    this.kind = CreateKind::Category;
+                                    cx.notify();
+                                })))
+                            }),
                     )
                     .child(Self::hint(
-                        if kind == CreateKind::Voice {
-                            "click it in the sidebar to hop in, and see who's there without opening it. chat still works inside."
-                        } else {
-                            "a room for talking in text. you can still start a call in it."
+                        match kind {
+                            CreateKind::Voice => "click it in the sidebar to hop in, and see who's there without opening it. chat still works inside.",
+                            CreateKind::Category => "a heading in the sidebar to group rooms under. drag rooms onto it afterwards. other matrix apps show the rooms as before.",
+                            _ => "a room for talking in text. you can still start a call in it.",
                         },
                         palette,
                     ))
@@ -364,6 +424,7 @@ impl CreateRoom {
         v_flex()
             .child(kind_field)
             .child(field("name", well(palette).child(div().flex_1().child(Input::new(&self.name).appearance(false))).into_any_element()))
+            .when(!is_category, |form| form
             .child(field("what's it for", well(palette).child(div().flex_1().child(Input::new(&self.topic).appearance(false))).into_any_element()))
             .child(self.switch_row("create-public", ("anyone can join".into(), public_hint), self.is_public, |this, on| this.is_public = on, palette, cx))
             .child(field(
@@ -380,8 +441,8 @@ impl CreateRoom {
                         palette,
                     ))
                     .into_any_element(),
-            ))
-            .when(!is_space, |form| {
+            )))
+            .when(!is_space && !is_category, |form| {
                 form.child(self.switch_row("create-encrypted", ("encrypt it".into(), encrypt_hint.into()), self.encrypted, |this, on| this.encrypted = on, palette, cx))
                     .children(space_name.map(|space| {
                         self.switch_row(
@@ -454,7 +515,11 @@ impl Render for CreateRoom {
                 v_flex()
                     .mb(zpx(12.))
                     .gap(zpx(8.))
-                    .child(div().text_size(text(12.5)).text_color(palette.danger).child(e))
+                    .child(div().text_size(text(12.5)).text_color(palette.danger).child(if alias_in_use {
+                        SharedString::from(format!("#{alias_label} is already taken — pick another address, or clear it to go without one."))
+                    } else {
+                        e
+                    }))
                     .when(alias_in_use, |col| {
                         col.child(
                             h_flex().items_center().justify_between().gap(space(8.)).child(
@@ -462,7 +527,7 @@ impl Render for CreateRoom {
                                     .flex_1()
                                     .text_size(text(11.5))
                                     .text_color(palette.text_secondary)
-                                    .child(format!("if #{alias_label} is from a room you deleted, you can release it.")),
+                                    .child(format!("if #{alias_label} was a room you deleted, you can take it back.")),
                             ).child(
                                 Button::new("release-alias")
                                     .danger()
@@ -492,5 +557,32 @@ impl Render for CreateRoom {
             },
             body,
         )
+    }
+}
+
+/// An address from a room name: `Movie Night!` → `movie-night`. Letters
+/// and digits only, so names in other scripts make none (it's optional).
+fn slug(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slug;
+
+    #[test]
+    fn slugs_names_into_addresses() {
+        assert_eq!(slug("Movie Night!"), "movie-night");
+        assert_eq!(slug("  zoomers (shitposting) "), "zoomers-shitposting");
+        assert_eq!(slug("✨✨"), "");
+        assert_eq!(slug("has-a-life-2"), "has-a-life-2");
     }
 }
