@@ -1,25 +1,31 @@
-## What's new in v0.12.51
+## What's new in v0.12.52
 
-### Categories stay in sync
+The last few releases didn't finish building, so this is the first update
+since v0.12.48. It includes everything below.
 
-When you change a space's categories, every other device with that space
-open now shows the change right away. Before, a device that already had
-the space open kept the old layout until you switched away and back.
+### Sharper webcams on Linux
+
+Webcams on Linux now send 720p video at their full frame rate. Before,
+many cameras were stuck at a low resolution or a choppy frame rate.
+
+### Categories in spaces
+
+Spaces can now group their rooms under headings, the way servers do on
+Discord. Make one from the **+** next to the space name (choose
+**category**) or the space's right-click menu, then drag rooms around to
+file and order them. Everyone in the space sees the same categories in
+horo, and a change you make shows up right away on your other devices.
 
 ### Device verification reminder
 
 The "this device isn't verified yet" notice is smaller and now has a close
-button. Dismissing it hides it until you restart horo or switch accounts,
-so the reminder comes back later. The "new device wants in" prompt got the
-same more compact look.
+button. Dismissing it hides it until you restart horo or switch accounts.
+The "new device wants in" prompt got the same more compact look.
 
-### Categories in spaces
+### Smaller fixes
 
-If you're coming from v0.12.48: spaces can now group their rooms under
-headings, the way servers do on Discord. Make one from the **+** next to
-the space name (choose **category**) or the space's right-click menu,
-then drag rooms around to file and order them. Everyone in the space sees
-the same categories in horo.
+- The floating call window only appears for calls with video.
+- The make-a-room dialog no longer offers "space" as a room kind.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
