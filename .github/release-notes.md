@@ -1,10 +1,20 @@
-## What's new in v0.12.47
+## What's new in v0.12.48
 
-### No more console window on Windows
+### A light theme
 
-horo on Windows no longer opens a terminal window that stays open next to
-the app. Updates still install on their own, and opening links or posting
-videos doesn't flash a console window either.
+There's a new **light** theme in Settings → Appearance: white surfaces and
+near-black text, with the highest contrast of the three themes, for working
+in daylight. The **shade** setting works with it too, from pure white at
+*dim* to a soft grey at *near black*.
+
+The theme cards in Appearance also fit the settings window now, rather than
+the last one running off the edge.
+
+### Sign-in links on Windows
+
+Signing in through your homeserver's single sign-on on Windows opens the
+full link in your browser again; before, part of it could get cut off and
+the sign-in would fail.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
