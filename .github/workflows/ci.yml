@@ -19,6 +19,10 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref_type == 'tag' && 'release-tags' || github.ref }}
   cancel-in-progress: true
 
+# A `release: vX.Y.Z` commit is pushed to main together with its tag, so it
+# would be tested twice on the same commit. The tag's run is the one
+# release.yml waits for; the main run of a release commit skips every job.
+# (Each job repeats this `if`, since a workflow has no top-level one.)
 jobs:
   # The voice engine on the other two desktops: it has to build and pass its
   # unit tests there (cpal on WASAPI and CoreAudio, libopus and aws-lc built
@@ -26,6 +30,7 @@ jobs:
   # LiveKit server run in the Linux job; these runners have no Docker.
   voice:
     name: horo-rtc (${{ matrix.label }})
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:')) }}
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +66,7 @@ jobs:
 
   rust:
     name: linux · full workspace + integration
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
