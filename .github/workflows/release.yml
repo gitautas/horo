@@ -210,6 +210,22 @@ jobs:
           AWS_LC_SYS_PREBUILT_NASM: '1'
         run: cargo build --release --locked -p horo-desktop --target ${{ matrix.target }}
 
+      # cargo-packager 0.11.8 saves the AppRun it downloads as 0764, and the
+      # appimagetool that linuxdeploy-plugin-appimage's continuous build pulls
+      # now refuses an AppDir whose AppRun others can't execute (it sank
+      # v0.12.51). The packager only downloads tools that aren't cached yet,
+      # so fetch AppRun ourselves, with retries, and make it 0755 first.
+      - name: Pre-fetch AppRun (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          tools="$HOME/.cache/.cargo-packager/AppImage"
+          mkdir -p "$tools"
+          f="$tools/AppRun-${{ matrix.arch }}"
+          curl -fsSL --retry 5 --retry-all-errors -o "$f" \
+            "https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-${{ matrix.arch }}"
+          chmod 755 "$f"
+
       - name: Package
         env:
           # The trust root for every update anyone ever gets: with it the
