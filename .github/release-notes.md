@@ -1,39 +1,11 @@
-## What's new in v0.12.49
+## What's new in v0.12.50
 
-### Categories in spaces
+### Device verification reminder
 
-You can now group a space's rooms under headings, the way servers do on
-Discord. Make one from the **+** next to the space name (choose
-**category** as the kind) or from the space's right-click menu.
-
-- **Drag rooms around** to file and order them: drop on a room to put it
-  above that one, on a heading to put it first in that category, or in the
-  gap at the end of a group to put it last. Drag a heading onto another to
-  reorder categories.
-- Click a heading to collapse it; the open room, unread rooms and voice
-  rooms with a call going still show. Right-click it to rename, move or
-  delete it (its rooms stay, back on top of the list).
-- The **+** on a heading makes a new room straight into that category, and
-  a room's right-click menu can move it to another.
-- Text and voice rooms are no longer split into separate sections: they
-  sit wherever you put them.
-
-Everyone in the space sees the same categories in horo. Other Matrix apps
-keep showing the space's rooms as before.
-
-### Making rooms
-
-- The address fills itself in from the name (`Movie Night` →
-  `#movie-night`) until you change it. If that address is already taken,
-  horo picks the next free one (`#movie-night-2`) instead of failing.
-- A room someone adds to a space now shows up for everyone in it right
-  away, instead of after something else happened.
-- The make-a-room dialog no longer offers "space" as a room kind.
-
-### Calls
-
-The floating call window only appears once someone turns on a camera or
-shares their screen. Voice-only calls stay in the sidebar's voice panel.
+The "this device isn't verified yet" notice is smaller and now has a close
+button. Dismissing it hides it until you restart horo or switch accounts,
+so the reminder comes back later. The "new device wants in" prompt got the
+same more compact look.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
