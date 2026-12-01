@@ -220,9 +220,18 @@ jobs:
           CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           # linuxdeploy is itself an AppImage; runners have no FUSE.
           APPIMAGE_EXTRACT_AND_RUN: '1'
+        # The AppImage bundler fetches AppRun and linuxdeploy from GitHub
+        # releases every run, and one flaky download (v0.12.49 got a 618)
+        # leaves the whole release a draft. Retry before giving up.
+        shell: bash
         run: |
-          cargo packager --release -p horo-desktop \
-            --target ${{ matrix.target }} --formats ${{ matrix.formats }}
+          for attempt in 1 2 3; do
+            cargo packager --release -p horo-desktop \
+              --target ${{ matrix.target }} --formats ${{ matrix.formats }} && exit 0
+            echo "::warning::packaging failed (attempt $attempt), retrying"
+            sleep $((attempt * 20))
+          done
+          exit 1
 
       # Everything to publish, under names that can't collide across rows:
       # the packager calls both Macs' archives `horo.app.tar.gz`.
