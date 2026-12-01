@@ -328,8 +328,12 @@ impl CreateRoom {
         };
         let field = |words: &str, child: AnyElement| v_flex().mb(zpx(14.)).child(label(palette, &words.to_uppercase())).child(child);
 
-        v_flex()
-            .child(field(
+        // A space is a level above rooms, so it has its own "make a space" entry
+        // and never appears among the room kinds; its dialog just explains it.
+        let kind_field = if is_space {
+            Self::hint("a server-like home for grouping text rooms and voice channels together.", palette).mt(zpx(0.)).mb(zpx(14.)).into_any_element()
+        } else {
+            field(
                 "kind",
                 v_flex()
                     .child(
@@ -342,22 +346,23 @@ impl CreateRoom {
                             .child(self.tab("kind-voice", "voice", kind == CreateKind::Voice, palette).on_click(cx.listener(|this, _, _, cx| {
                                 this.kind = CreateKind::Voice;
                                 cx.notify();
-                            })))
-                            .child(self.tab("kind-space", "space", is_space, palette).on_click(cx.listener(|this, _, _, cx| {
-                                this.kind = CreateKind::Space;
-                                cx.notify();
                             }))),
                     )
                     .child(Self::hint(
-                        match kind {
-                            CreateKind::Text => "a room for talking in text. you can still start a call in it.",
-                            CreateKind::Voice => "click it in the sidebar to hop in, and see who's there without opening it. chat still works inside.",
-                            CreateKind::Space => "a server-like home for grouping text rooms and voice channels together.",
+                        if kind == CreateKind::Voice {
+                            "click it in the sidebar to hop in, and see who's there without opening it. chat still works inside."
+                        } else {
+                            "a room for talking in text. you can still start a call in it."
                         },
                         palette,
                     ))
                     .into_any_element(),
-            ))
+            )
+            .into_any_element()
+        };
+
+        v_flex()
+            .child(kind_field)
             .child(field("name", well(palette).child(div().flex_1().child(Input::new(&self.name).appearance(false))).into_any_element()))
             .child(field("what's it for", well(palette).child(div().flex_1().child(Input::new(&self.topic).appearance(false))).into_any_element()))
             .child(self.switch_row("create-public", ("anyone can join".into(), public_hint), self.is_public, |this, on| this.is_public = on, palette, cx))
