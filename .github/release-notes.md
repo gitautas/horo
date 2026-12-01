@@ -1,20 +1,39 @@
-## What's new in v0.12.48
+## What's new in v0.12.49
 
-### A light theme
+### Categories in spaces
 
-There's a new **light** theme in Settings → Appearance: white surfaces and
-near-black text, with the highest contrast of the three themes, for working
-in daylight. The **shade** setting works with it too, from pure white at
-*dim* to a soft grey at *near black*.
+You can now group a space's rooms under headings, the way servers do on
+Discord. Make one from the **+** next to the space name (choose
+**category** as the kind) or from the space's right-click menu.
 
-The theme cards in Appearance also fit the settings window now, rather than
-the last one running off the edge.
+- **Drag rooms around** to file and order them: drop on a room to put it
+  above that one, on a heading to put it first in that category, or in the
+  gap at the end of a group to put it last. Drag a heading onto another to
+  reorder categories.
+- Click a heading to collapse it; the open room, unread rooms and voice
+  rooms with a call going still show. Right-click it to rename, move or
+  delete it (its rooms stay, back on top of the list).
+- The **+** on a heading makes a new room straight into that category, and
+  a room's right-click menu can move it to another.
+- Text and voice rooms are no longer split into separate sections: they
+  sit wherever you put them.
 
-### Sign-in links on Windows
+Everyone in the space sees the same categories in horo. Other Matrix apps
+keep showing the space's rooms as before.
 
-Signing in through your homeserver's single sign-on on Windows opens the
-full link in your browser again; before, part of it could get cut off and
-the sign-in would fail.
+### Making rooms
+
+- The address fills itself in from the name (`Movie Night` →
+  `#movie-night`) until you change it. If that address is already taken,
+  horo picks the next free one (`#movie-night-2`) instead of failing.
+- A room someone adds to a space now shows up for everyone in it right
+  away, instead of after something else happened.
+- The make-a-room dialog no longer offers "space" as a room kind.
+
+### Calls
+
+The floating call window only appears once someone turns on a camera or
+shares their screen. Voice-only calls stay in the sidebar's voice panel.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 

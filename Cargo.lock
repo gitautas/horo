@@ -3862,7 +3862,7 @@ dependencies = [
 
 [[package]]
 name = "horo-core"
-version = "0.12.48"
+version = "0.12.49"
 dependencies = [
  "anyhow",
  "apple-native-keyring-store",
@@ -3887,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "horo-desktop"
-version = "0.12.48"
+version = "0.12.49"
 dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
@@ -3900,7 +3900,7 @@ dependencies = [
 
 [[package]]
 name = "horo-rtc"
-version = "0.12.48"
+version = "0.12.49"
 dependencies = [
  "cc",
  "cpal",
@@ -3939,7 +3939,7 @@ dependencies = [
 
 [[package]]
 name = "horo-ui"
-version = "0.12.48"
+version = "0.12.49"
 dependencies = [
  "anyhow",
  "ashpd",
