@@ -1,4 +1,10 @@
-## What's new in v0.12.50
+## What's new in v0.12.51
+
+### Categories stay in sync
+
+When you change a space's categories, every other device with that space
+open now shows the change right away. Before, a device that already had
+the space open kept the old layout until you switched away and back.
 
 ### Device verification reminder
 
@@ -6,6 +12,14 @@ The "this device isn't verified yet" notice is smaller and now has a close
 button. Dismissing it hides it until you restart horo or switch accounts,
 so the reminder comes back later. The "new device wants in" prompt got the
 same more compact look.
+
+### Categories in spaces
+
+If you're coming from v0.12.48: spaces can now group their rooms under
+headings, the way servers do on Discord. Make one from the **+** next to
+the space name (choose **category**) or the space's right-click menu,
+then drag rooms around to file and order them. Everyone in the space sees
+the same categories in horo.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
