@@ -150,7 +150,7 @@ pub fn panel(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> Option<A
 
     let (open, leave, expand, pop_out) = (store.clone(), store.clone(), store.clone(), store.clone());
     let room_id = call.room_id.clone();
-    let pip_hidden = call.pip_hidden;
+    let pip_hidden = call.pip_hidden && has_video(&call);
     let corner: AnyElement = if failed {
         Button::new("call-dismiss").ghost().label("dismiss").on_click(move |_, _, cx| leave.update(cx, |s, cx| s.clear_failed_call(cx))).into_any_element()
     } else {
@@ -704,12 +704,13 @@ pub struct ResizedCallPip(pub crate::call::PipResizeEdge);
 
 /// Floating mini call window that snaps to any of the four viewport corners
 /// (draggable from side to side and resizable from any edge or corner) whenever
-/// you're in a live call (unless fullscreen or minimized). Shows video tiles
-/// when anyone is on camera/screen, or participant avatar tiles with speaking
-/// rings in voice-only calls.
+/// someone in your live call has a camera on or is sharing a screen (unless
+/// fullscreen or minimized).
 pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window, cx: &mut App) -> Vec<AnyElement> {
     let state = store.read(cx);
-    let Some(call) = state.call.clone().filter(|c| c.is_live() && !c.fullscreen && !c.pip_hidden && !c.popped_out) else {
+    // Voice-only calls have nothing to look at: the sidebar's voice panel
+    // covers them, and the window appears once a camera or screen share does.
+    let Some(call) = state.call.clone().filter(|c| c.is_live() && has_video(c) && !c.fullscreen && !c.pip_hidden && !c.popped_out) else {
         return Vec::new();
     };
     let room_id = call.room_id.clone();
