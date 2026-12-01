@@ -10,6 +10,7 @@ use gpui::{
     AnyElement, App, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, SharedString, Styled, div, prelude::FluentBuilder,
 };
 use gpui_component::{
+    IconName, Sizable,
     button::{Button, ButtonVariants},
     h_flex, v_flex,
 };
@@ -138,31 +139,45 @@ pub fn banner(store: &Entity<Store>, palette: &Palette, cx: &App) -> Option<AnyE
         let (accept, later) = (store.clone(), store.clone());
         return Some(strip(
             palette,
+            None,
             "new device wants in~",
             format!("{who} asked to verify. verify it so your messages stay readable everywhere."),
             vec![
                 Button::new("banner-verify")
                     .primary()
+                    .small()
                     .label("verify")
                     .on_click(move |_, _, cx| accept.update(cx, |s, cx| s.act_on_verification(VerifyAction::Accept, cx)))
                     .into_any_element(),
                 Button::new("banner-later")
                     .ghost()
+                    .small()
                     .label("later")
                     .on_click(move |_, _, cx| later.update(cx, |s, cx| s.close_verification(cx)))
                     .into_any_element(),
             ],
         ));
     }
-    if state.device_trust.as_deref() == Some("unverified") && state.verification.is_none() && state.settings.is_none() {
-        let open = store.clone();
+    if state.device_trust.as_deref() == Some("unverified")
+        && !state.device_trust_dismissed
+        && state.verification.is_none()
+        && state.settings.is_none()
+    {
+        let (open, dismiss) = (store.clone(), store.clone());
         return Some(strip(
             palette,
+            Some(Box::new(move |_, _, cx| {
+                dismiss.update(cx, |s, cx| {
+                    s.device_trust_dismissed = true;
+                    cx.notify();
+                })
+            })),
             "this device isn't verified yet",
             "older encrypted messages stay unreadable until you verify it from another device or enter your recovery key.".to_owned(),
             vec![
                 Button::new("banner-security")
                     .primary()
+                    .small()
                     .label("set it up")
                     .on_click(move |_, _, cx| open.update(cx, |s, cx| s.show_settings(Some(SettingsSection::Security), cx)))
                     .into_any_element(),
@@ -183,25 +198,31 @@ pub fn scrim(palette: &Palette) -> gpui::Div {
     div().occlude().absolute().inset_0().flex().items_center().justify_center().bg(Hsla { a: 0.7, ..palette.app })
 }
 
-fn strip(palette: &Palette, title: &str, text: String, buttons: Vec<AnyElement>) -> AnyElement {
-    h_flex()
-        .mx_4()
-        .mt_3()
-        .gap_3()
-        .px_4()
-        .py_3()
-        .rounded(zpx(16.))
+type OnClick = Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static>;
+
+/// A compact notice: title (with an optional close button), a line of text,
+/// and its buttons underneath so a narrow pane doesn't squeeze the text.
+fn strip(palette: &Palette, on_close: Option<OnClick>, title: &str, text: String, buttons: Vec<AnyElement>) -> AnyElement {
+    v_flex()
+        .mx_3()
+        .mt_2()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .rounded(zpx(12.))
         .bg(palette.raised)
         .border_1()
         .border_color(Hsla { a: 0.35, ..palette.accent })
         .child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(title.to_owned())))
-                .child(div().text_sm().text_color(palette.text_secondary).child(text)),
+            h_flex()
+                .gap_2()
+                .child(div().flex_1().min_w_0().text_sm().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(title.to_owned())))
+                .when_some(on_close, |row, on_close| {
+                    row.child(Button::new("banner-close").ghost().xsmall().icon(IconName::Close).tooltip("dismiss").on_click(on_close))
+                }),
         )
-        .child(h_flex().gap_2().flex_none().children(buttons))
+        .child(div().text_xs().text_color(palette.text_secondary).child(text))
+        .child(h_flex().mt_1().gap_2().flex_wrap().children(buttons))
         .into_any_element()
 }
 

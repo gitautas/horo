@@ -72,6 +72,9 @@ pub struct Store {
     /// This device's cross-signing trust as the core reports it:
     /// `verified`, `unverified` or `unknown`.
     pub device_trust: Option<String>,
+    /// The "this device isn't verified yet" strip was closed. Until the app
+    /// restarts or the account changes, so the reminder comes back later.
+    pub device_trust_dismissed: bool,
     /// The verification the dialog shows.
     pub verification: Option<Flow>,
     /// The last verification action that failed.
@@ -395,6 +398,7 @@ impl Store {
             thread: None,
             thread_preview: None,
             device_trust: None,
+            device_trust_dismissed: false,
             verification: None,
             verification_error: None,
             settings: None,
@@ -733,6 +737,7 @@ impl Store {
         self.room = None;
         self.space = None;
         self.device_trust = None;
+        self.device_trust_dismissed = false;
         self.verification = None;
         self.verification_error = None;
         self.settings = None;
