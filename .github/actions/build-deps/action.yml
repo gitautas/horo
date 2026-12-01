@@ -1,0 +1,35 @@
+name: Install build dependencies
+description: >-
+  The system packages the workspace builds against, for whichever OS the
+  runner is. ci.yml and release.yml both use it, so CI builds against exactly
+  what the release does. A no-op on macOS (the Intel cross-build's nasm stays
+  in release.yml, since only that row needs it).
+
+runs:
+  using: composite
+  steps:
+    # What gpui (a display server's keyboard maps, Vulkan, fonts), calls
+    # (ALSA, libvpx's assembly) and the keyring (D-Bus) build against.
+    - name: Install Linux build dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          build-essential pkg-config nasm cmake file \
+          libasound2-dev libdbus-1-dev libssl-dev libzstd-dev \
+          libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+          libx11-xcb-dev libxcb1-dev libvulkan-dev \
+          libfontconfig1-dev libfreetype6-dev \
+          libpipewire-0.3-dev libclang-dev
+
+    # libvpx's Windows build: configure and `make dist` under MSYS2's bash +
+    # make (native Win32 make rejects `/d/...` paths), nasm for its assembly,
+    # then MSBuild (crates/horo-rtc/build.rs).
+    - name: Install libvpx build tools (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        choco install nasm -y --no-progress
+        echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
+        C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed make diffutils perl

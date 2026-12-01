@@ -25,10 +25,15 @@ jobs:
   # with each platform's toolchain, sonora, str0m). The tests that need a
   # LiveKit server run in the Linux job; these runners have no Docker.
   voice:
+    name: horo-rtc (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        include:
+          - os: windows-latest
+            label: windows
+          - os: macos-latest
+            label: macos
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -45,14 +50,7 @@ jobs:
         with:
           key: ci-voice-${{ matrix.os }}
 
-      # libvpx's Windows build: configure and `make dist` under MSYS2's bash +
-      # make, nasm for its assembly, then MSBuild (crates/horo-rtc/build.rs).
-      - name: Install libvpx build tools (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          choco install nasm -y --no-progress
-          echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
-          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed make diffutils perl
+      - uses: ./.github/actions/build-deps
 
       - run: cargo clippy -p horo-rtc --all-targets
 
@@ -62,6 +60,7 @@ jobs:
       - run: cargo build -p horo-rtc --bin horo-call
 
   rust:
+    name: linux · full workspace + integration
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -70,16 +69,7 @@ jobs:
         with:
           submodules: true
 
-      - name: Install Linux build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config nasm cmake file \
-            libasound2-dev libdbus-1-dev libssl-dev libzstd-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libx11-xcb-dev libxcb1-dev libvulkan-dev \
-            libfontconfig1-dev libfreetype6-dev \
-            libpipewire-0.3-dev libclang-dev
+      - uses: ./.github/actions/build-deps
 
       - uses: dtolnay/rust-toolchain@stable
         with:

@@ -128,6 +128,7 @@ jobs:
           echo "release_id=${release_id}" >> "$GITHUB_OUTPUT"
 
   build:
+    name: build (${{ matrix.name }})
     needs: create-release
     # Run when create-release succeeded (a tag whose CI passed) or on a manual
     # build-only run. Never after a failure, and never for a CI run that
@@ -179,30 +180,7 @@ jobs:
           ref: ${{ env.SHA }}
           submodules: true
 
-      # What gpui (a display server's keyboard maps, Vulkan, fonts), calls
-      # (ALSA, libvpx's assembly) and the keyring (D-Bus) build against.
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config nasm cmake file \
-            libasound2-dev libdbus-1-dev libssl-dev libzstd-dev \
-            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
-            libx11-xcb-dev libxcb1-dev libvulkan-dev \
-            libfontconfig1-dev libfreetype6-dev \
-            libpipewire-0.3-dev libclang-dev
-
-      # libvpx's Windows build: configure and `make dist` under MSYS2's bash +
-      # make (native Win32 make rejects `/d/...` paths), nasm for its assembly,
-      # then MSBuild (crates/horo-rtc/build.rs).
-      - name: Install libvpx build tools (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          choco install nasm -y --no-progress
-          echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
-          C:\msys64\usr\bin\pacman.exe -S --noconfirm --needed make diffutils perl
+      - uses: ./.github/actions/build-deps
 
       # The Intel Mac row cross-builds libvpx with its x86 assembly
       # (`--as=nasm` in crates/horo-rtc/build.rs); the runner has no nasm.
@@ -254,15 +232,17 @@ jobs:
           CARGO_PACKAGER_SIGN_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          version="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' Cargo.toml | head -n1 | tr -d '\r')"
-          out="$(cargo metadata --format-version 1 --no-deps | jq -r .target_directory | tr -d '\r')/${{ matrix.target }}/release"
+          metadata="$(cargo metadata --format-version 1 --no-deps | tr -d '\r')"
+          version="$(jq -r '.packages[] | select(.name == "horo-desktop") | .version' <<<"$metadata")"
+          out="$(jq -r .target_directory <<<"$metadata")/${{ matrix.target }}/release"
           mkdir -p dist-release
           shopt -s nullglob
           # Sign .deb packages too when the packager didn't emit a .deb.sig, so
           # in-app .deb updates can verify the same minisign signature as AppImage.
+          # A failure here fails the row: the manifest requires every .deb's .sig.
           for f in "$out"/*.deb; do
             if [ ! -f "$f.sig" ] && [ -n "${CARGO_PACKAGER_SIGN_PRIVATE_KEY:-}" ]; then
-              cargo packager signer sign "$f" || true
+              cargo packager signer sign "$f"
             fi
           done
           for f in "$out"/*.dmg "$out"/*.deb "$out"/*.deb.sig "$out"/*.AppImage "$out"/*-setup.exe \
@@ -335,8 +315,10 @@ jobs:
       # Tauri app's keys macOS as `darwin-*` and ignores `format`. Linux and
       # Windows keys are spelled alike, so only macOS is listed twice.
       #
-      # Only these bundle kinds can update in place. A .deb is installed by
-      # something that isn't us, and the app sends those users to the release.
+      # The `linux-*-deb` entries serve horo's own Debian/Ubuntu updater, which
+      # asks for them by name (`.target("linux-<arch>-deb")`). They say
+      # format "appimage" only so cargo-packager-updater, which has no deb
+      # format, still parses the manifest on every platform.
       # ------------------------------------------------------------------------
       - name: Build the updater manifest
         env:
@@ -367,7 +349,7 @@ jobs:
 
             sig_id="$(awk -F'\t' -v n="${name}.sig" '$2 == n { print $1 }' assets.tsv | head -n1)"
             if [ -z "${sig_id}" ]; then
-              echo "::error::${name} was uploaded without its ${name}.sig — the build ran without TAURI_SIGNING_PRIVATE_KEY."
+              echo "::error::${name} was uploaded without its ${name}.sig — the build ran without TAURI_SIGNING_PRIVATE_KEY, or signing it failed."
               exit 1
             fi
 
@@ -385,28 +367,10 @@ jobs:
           macos-x86_64,darwin-x86_64	app	_x86_64\.app\.tar\.gz$
           linux-x86_64	appimage	_(amd64|x86_64)\.AppImage$
           linux-aarch64	appimage	_(arm64|aarch64)\.AppImage$
+          linux-x86_64-deb	appimage	_amd64\.deb$
+          linux-aarch64-deb	appimage	_arm64\.deb$
           windows-x86_64	nsis	_x64-setup\.exe$
           TARGETS
-
-          # Optional signed .deb targets for in-app Debian/Ubuntu updates.
-          # Uses format="appimage" so cargo-packager-updater deserializes the
-          # manifest cleanly across all platforms while horo's Linux updater
-          # fetches and verifies the .deb via `.target("linux-<arch>-deb")`.
-          while IFS='	' read -r key pattern; do
-            name="$(grep -iE -- "${pattern}" <(cut -f2 assets.tsv) | head -n1 || true)"
-            [ -n "${name}" ] || continue
-            sig_id="$(awk -F'\t' -v n="${name}.sig" '$2 == n { print $1 }' assets.tsv | head -n1)"
-            [ -n "${sig_id}" ] || continue
-            signature="$(gh api "repos/${GITHUB_REPOSITORY}/releases/assets/${sig_id}" \
-              -H 'Accept: application/octet-stream')"
-            platforms="$(jq -n --argjson p "${platforms}" --arg k "${key}" \
-              --arg url "${base}/${name}" --arg sig "${signature}" \
-              '$p + { ($k): { signature: $sig, url: $url, format: "appimage" } }')"
-            echo "${key} -> ${name} (deb)"
-          done <<'DEB_TARGETS'
-          linux-x86_64-deb	_amd64\.deb$
-          linux-aarch64-deb	_arm64\.deb$
-          DEB_TARGETS
 
           jq -n --arg version "${version}" --rawfile notes notes.txt \
             --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
