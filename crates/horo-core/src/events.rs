@@ -46,6 +46,10 @@ pub enum Event {
     /// the room list moves for that, so without this a room someone else
     /// adds to a space wouldn't show until something unrelated happened.
     SpaceChanged { space_id: String },
+    /// A space's categories (`im.horo.categories`) changed, here or on
+    /// another device. The sidebar only read them when the space opened, so
+    /// without this a space left open kept the old layout.
+    CategoriesChanged { space_id: String },
 }
 
 /// What the core needs from the app around it.
@@ -105,10 +109,22 @@ pub fn register_space_listener(host: Host, client: &matrix_sdk::Client) {
         ruma::events::{SyncStateEvent, space::child::SpaceChildEventContent},
     };
 
+    let host_for_categories = host.clone();
     client.add_event_handler(move |_: SyncStateEvent<SpaceChildEventContent>, room: Room| {
         let host = host.clone();
         async move {
             emit(&host, Event::SpaceChanged { space_id: room.room_id().to_string() });
+        }
+    });
+
+    // A custom type has no typed content, so take every state event raw and
+    // pick ours out by its `type`.
+    client.add_event_handler(move |raw: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncStateEvent>, room: Room| {
+        let host = host_for_categories.clone();
+        async move {
+            if raw.get_field::<String>("type").ok().flatten().as_deref() == Some(crate::matrix::categories::EVENT_TYPE) {
+                emit(&host, Event::CategoriesChanged { space_id: room.room_id().to_string() });
+            }
         }
     });
 }

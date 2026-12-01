@@ -531,6 +531,12 @@ impl Store {
             // Throttled like the room list's own refresh: the first sync
             // brings every space's children at once.
             Event::SpaceChanged { .. } => self.refresh_spaces(cx),
+            // Only spaces already shown need it; the rest read theirs on open.
+            Event::CategoriesChanged { space_id } => {
+                if self.categories.contains_key(&space_id) || self.space.as_deref() == Some(space_id.as_str()) {
+                    self.load_categories(&space_id, cx);
+                }
+            }
             Event::ReleaseAvailable { version } => {
                 if !matches!(self.update, UpdateState::Installing(_) | UpdateState::Installed(_))
                     && self.update.release().is_none_or(|r| r.version != version)
