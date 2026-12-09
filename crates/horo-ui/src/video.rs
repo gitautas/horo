@@ -125,26 +125,69 @@ impl VideoPlayer {
     }
 }
 
+/// A pool of Metal-ready (IOSurface-backed) buffers of one size and format,
+/// so a stream of pictures reuses a handful of buffers instead of
+/// allocating one each.
+pub struct BufferPool {
+    size: (usize, usize),
+    format: u32,
+    pool: CFRetained<objc2_core_video::CVPixelBufferPool>,
+}
+
+impl BufferPool {
+    fn new(w: usize, h: usize, format: u32) -> Option<BufferPool> {
+        use objc2_core_video::{CVPixelBufferPool, kCVPixelBufferHeightKey, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferWidthKey};
+        // SAFETY: CoreFoundation/CoreVideo calls with valid, retained
+        // arguments; the dictionaries are toll-free bridged.
+        unsafe {
+            let (format_n, width, height, metal) = (NSNumber::new_u32(format), NSNumber::new_usize(w), NSNumber::new_usize(h), NSNumber::new_bool(true));
+            let surface: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::new();
+            let attributes: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(
+                &[ns(kCVPixelBufferPixelFormatTypeKey), ns(kCVPixelBufferWidthKey), ns(kCVPixelBufferHeightKey), ns(kCVPixelBufferMetalCompatibilityKey), ns(kCVPixelBufferIOSurfacePropertiesKey)],
+                &[format_n.as_ref() as &AnyObject, width.as_ref(), height.as_ref(), metal.as_ref(), surface.as_ref()],
+            );
+            let attrs = &*(Retained::as_ptr(&attributes) as *const objc2_core_foundation::CFDictionary);
+            let mut out: *mut CVPixelBufferPool = std::ptr::null_mut();
+            if CVPixelBufferPool::create(None, None, Some(attrs), std::ptr::NonNull::new(&mut out)?) != 0 {
+                return None;
+            }
+            Some(BufferPool { size: (w, h), format, pool: CFRetained::from_raw(std::ptr::NonNull::new(out)?) })
+        }
+    }
+
+    /// A free buffer, `w` by `h` in `format`, from `pool` (made anew when
+    /// the size or format changes).
+    pub fn take(pool: &mut Option<BufferPool>, w: usize, h: usize, format: u32) -> Option<CFRetained<CVPixelBuffer>> {
+        if pool.as_ref().is_none_or(|p| p.size != (w, h) || p.format != format) {
+            *pool = BufferPool::new(w, h, format);
+        }
+        let pool = pool.as_ref()?;
+        let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
+        // SAFETY: a valid pool and out-pointer; the buffer comes back +1.
+        unsafe {
+            if objc2_core_video::CVPixelBufferPool::create_pixel_buffer(None, &pool.pool, std::ptr::NonNull::new(&mut out)?) != 0 {
+                return None;
+            }
+            Some(CFRetained::from_raw(std::ptr::NonNull::new(out)?))
+        }
+    }
+}
+
 /// A decoded call picture (I420) as the bi-planar buffer gpui's
-/// `surface` draws: Y as it is, U and V interleaved.
+/// `surface` draws: Y as it is, U and V interleaved. Called on the thread
+/// that decoded it, each of which keeps a pool of its own.
 pub fn pixel_buffer(frame: &horo_rtc::video::Frame) -> Option<CFRetained<CVPixelBuffer>> {
-    use objc2_core_video::{CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress};
+    use objc2_core_video::{CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress};
+    thread_local! {
+        static POOL: std::cell::RefCell<Option<BufferPool>> = const { std::cell::RefCell::new(None) };
+    }
     let (w, h) = (frame.width as usize, frame.height as usize);
     let (cw, ch) = horo_rtc::video::Frame::chroma_size(frame.width, frame.height);
     let (cw, ch) = (cw as usize, ch as usize);
-    // SAFETY: CoreVideo calls on a buffer we create and own; every write
-    // stays inside the plane's rows as CoreVideo reports them, between
-    // lock and unlock.
+    let buffer = POOL.with_borrow_mut(|pool| BufferPool::take(pool, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange))?;
+    // SAFETY: CoreVideo calls on a buffer we own; every write stays inside
+    // the plane's rows as CoreVideo reports them, between lock and unlock.
     unsafe {
-        let metal = NSNumber::new_bool(true);
-        let attributes: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(&[ns(kCVPixelBufferMetalCompatibilityKey)], &[metal.as_ref() as &AnyObject]);
-        let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
-        let attrs = &*(Retained::as_ptr(&attributes) as *const objc2_core_foundation::CFDictionary);
-        let status = CVPixelBufferCreate(None, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, Some(attrs), std::ptr::NonNull::new(&mut out)?);
-        if status != 0 {
-            return None;
-        }
-        let buffer = CFRetained::from_raw(std::ptr::NonNull::new(out)?);
         CVPixelBufferLockBaseAddress(&buffer, CVPixelBufferLockFlags(0));
         let y_base = CVPixelBufferGetBaseAddressOfPlane(&buffer, 0) as *mut u8;
         let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&buffer, 0);
@@ -166,9 +209,10 @@ pub fn pixel_buffer(frame: &horo_rtc::video::Frame) -> Option<CFRetained<CVPixel
             }
             for row in 0..ch {
                 let line = std::slice::from_raw_parts_mut(uv_base.add(row * uv_stride), cw * 2);
-                for col in 0..cw {
-                    line[col * 2] = chroma[u[row * cw + col] as usize];
-                    line[col * 2 + 1] = chroma[v[row * cw + col] as usize];
+                let (u, v) = (&u[row * cw..(row + 1) * cw], &v[row * cw..(row + 1) * cw]);
+                for ((out, &u), &v) in line.as_chunks_mut::<2>().0.iter_mut().zip(u).zip(v) {
+                    out[0] = chroma[u as usize];
+                    out[1] = chroma[v as usize];
                 }
             }
         }

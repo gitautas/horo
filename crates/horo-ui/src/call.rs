@@ -1477,8 +1477,11 @@ impl Store {
                 if first.swap(false, std::sync::atomic::Ordering::Relaxed) {
                     tracing::info!("camera: first picture");
                 }
-                if let Some(frame) = crate::camera::to_i420(buffer)
-                    && let Ok(mut feed) = feed.lock()
+                // Converted only when it will be sent: not while nobody
+                // watches, nor past the frame-rate cap.
+                if let Ok(mut feed) = feed.lock()
+                    && feed.wants()
+                    && let Some(frame) = crate::camera::to_i420(buffer)
                 {
                     feed.push(&frame);
                 }

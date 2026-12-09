@@ -1,8 +1,12 @@
 //! The camera, on macOS: an `AVCaptureSession` from the chosen camera
 //! into an `AVCaptureVideoDataOutput`, which hands each frame to a small
-//! Objective-C delegate on its own queue. The newest frame is kept, in
-//! the format gpui's `surface` element draws (bi-planar 4:2:0, full
-//! range), for the view to pick up on its next redraw.
+//! Objective-C delegate on its own queue. The newest frame is kept for the
+//! view to pick up on its next redraw.
+//!
+//! Pictures come in the video range (16–235), as cameras make them and as
+//! the encoders want them, so sending them is a plain copy; only the
+//! preview is stretched to the full range gpui's `surface` draws, in the
+//! same pass that mirrors it.
 //!
 //! For now it's the settings preview; video calls will take frames from
 //! the same place.
@@ -18,7 +22,7 @@ use objc2_av_foundation::{
 };
 use objc2_core_foundation::{CFRetained, CFString};
 use objc2_core_media::CMSampleBuffer;
-use objc2_core_video::{CVPixelBuffer, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
+use objc2_core_video::{CVPixelBuffer, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
 use objc2_foundation::{NSArray, NSDictionary, NSNumber, NSString};
 
 /// A camera the system offers.
@@ -67,6 +71,7 @@ define_class!(
             if let Ok(mut latest) = self.ivars().latest.lock() {
                 *latest = Some(Frame(image));
             }
+            crate::frames::poke();
         }
     }
 );
@@ -137,6 +142,8 @@ pub struct Camera {
     frame: Option<CFRetained<CVPixelBuffer>>,
     /// `frame`, flipped, for showing you yourself.
     mirrored: Option<CFRetained<CVPixelBuffer>>,
+    /// Where `mirrored` buffers come from.
+    pool: Option<crate::video::BufferPool>,
 }
 
 // SAFETY: a capture session may be configured and stopped from any thread
@@ -174,7 +181,7 @@ impl Camera {
             }
 
             let output = AVCaptureVideoDataOutput::new();
-            let format = NSNumber::new_u32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+            let format = NSNumber::new_u32(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
             let metal = NSNumber::new_bool(true);
             let settings: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(
                 &[ns(kCVPixelBufferPixelFormatTypeKey), ns(kCVPixelBufferMetalCompatibilityKey)],
@@ -191,7 +198,7 @@ impl Camera {
             }
             session.addOutput(&output);
             session.startRunning();
-            Ok(Camera { session, latest, _sink: sink, frame: None, mirrored: None })
+            Ok(Camera { session, latest, _sink: sink, frame: None, mirrored: None, pool: None })
         }
     }
 
@@ -211,7 +218,7 @@ impl Camera {
     pub fn mirrored_frame(&mut self) -> Option<CFRetained<CVPixelBuffer>> {
         let frame = self.frame()?;
         if self.mirrored.is_none() {
-            self.mirrored = mirror(&frame);
+            self.mirrored = mirror(&frame, &mut self.pool);
         }
         self.mirrored.clone().or(Some(frame))
     }
@@ -224,12 +231,17 @@ impl Drop for Camera {
     }
 }
 
-/// A camera picture (bi-planar 4:2:0, full range) as the I420 frame the
-/// VP8 encoder takes, in the video range (16–235) receivers expect.
+/// A camera or screen picture (bi-planar 4:2:0) as the I420 frame the
+/// encoders take, in the video range (16–235) receivers expect: copied as
+/// it is from a video-range picture, squeezed from a full-range one.
 pub fn to_i420(buffer: &CVPixelBuffer) -> Option<horo_rtc::video::Frame> {
-    use objc2_core_video::{CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetWidth, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress};
+    use objc2_core_video::{
+        CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+        CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    };
     static LUMA: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
     static CHROMA: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    let squeeze = CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
     let luma = LUMA.get_or_init(|| std::array::from_fn(|v| (16 + v * 219 / 255) as u8));
     let chroma = CHROMA.get_or_init(|| std::array::from_fn(|v| (128 + (v as i32 - 128) * 224 / 255) as u8));
 
@@ -237,9 +249,9 @@ pub fn to_i420(buffer: &CVPixelBuffer) -> Option<horo_rtc::video::Frame> {
     if w == 0 || h == 0 {
         return None;
     }
-    let mut frame = horo_rtc::video::Frame::black(w as u32, h as u32);
     let (cw, ch) = horo_rtc::video::Frame::chroma_size(w as u32, h as u32);
     let (cw, ch) = (cw as usize, ch as usize);
+    let mut data = vec![0u8; w * h + 2 * cw * ch];
     // SAFETY: reads stay inside each plane's rows as CoreVideo reports
     // them, between lock and unlock.
     unsafe {
@@ -247,52 +259,66 @@ pub fn to_i420(buffer: &CVPixelBuffer) -> Option<horo_rtc::video::Frame> {
         let y_base = CVPixelBufferGetBaseAddressOfPlane(buffer, 0) as *const u8;
         let uv_base = CVPixelBufferGetBaseAddressOfPlane(buffer, 1) as *const u8;
         let (y_stride, uv_stride) = (CVPixelBufferGetBytesPerRowOfPlane(buffer, 0), CVPixelBufferGetBytesPerRowOfPlane(buffer, 1));
-        if !y_base.is_null() && !uv_base.is_null() {
-            let (y, rest) = frame.data.split_at_mut(w * h);
+        let ok = !y_base.is_null() && !uv_base.is_null();
+        if ok {
+            let (y, rest) = data.split_at_mut(w * h);
             let (u, v) = rest.split_at_mut(cw * ch);
-            for row in 0..h {
+            for (row, out) in y.chunks_exact_mut(w).enumerate() {
                 let src = std::slice::from_raw_parts(y_base.add(row * y_stride), w);
-                for (out, &value) in y[row * w..(row + 1) * w].iter_mut().zip(src) {
-                    *out = luma[value as usize];
+                if squeeze {
+                    for (out, &value) in out.iter_mut().zip(src) {
+                        *out = luma[value as usize];
+                    }
+                } else {
+                    out.copy_from_slice(src);
                 }
             }
             for row in 0..ch {
                 let src = std::slice::from_raw_parts(uv_base.add(row * uv_stride), cw * 2);
-                for col in 0..cw {
-                    u[row * cw + col] = chroma[src[col * 2] as usize];
-                    v[row * cw + col] = chroma[src[col * 2 + 1] as usize];
+                let (u, v) = (&mut u[row * cw..(row + 1) * cw], &mut v[row * cw..(row + 1) * cw]);
+                for ((pair, u), v) in src.as_chunks::<2>().0.iter().zip(u).zip(v) {
+                    (*u, *v) = if squeeze { (chroma[pair[0] as usize], chroma[pair[1] as usize]) } else { (pair[0], pair[1]) };
                 }
             }
         }
         CVPixelBufferUnlockBaseAddress(buffer, CVPixelBufferLockFlags::ReadOnly);
+        if !ok {
+            return Some(horo_rtc::video::Frame::black(w as u32, h as u32));
+        }
     }
-    Some(frame)
+    Some(horo_rtc::video::Frame { width: w as u32, height: h as u32, data })
 }
 
-/// A camera picture (bi-planar 4:2:0) flipped left to right.
-fn mirror(source: &CVPixelBuffer) -> Option<CFRetained<CVPixelBuffer>> {
+/// A camera picture (bi-planar 4:2:0) flipped left to right, in the full
+/// range gpui's `surface` draws (stretched out from the video range in the
+/// same pass, if it's in that).
+fn mirror(source: &CVPixelBuffer, pool: &mut Option<crate::video::BufferPool>) -> Option<CFRetained<CVPixelBuffer>> {
     use objc2_core_video::{
-        CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane,
-        CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags,
-        CVPixelBufferUnlockBaseAddress,
+        CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
+        CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    };
+    static LUMA: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    static CHROMA: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    static SAME: std::sync::OnceLock<[u8; 256]> = std::sync::OnceLock::new();
+    let same = SAME.get_or_init(|| std::array::from_fn(|v| v as u8));
+    let (luma, chroma) = if CVPixelBufferGetPixelFormatType(source) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+        (
+            LUMA.get_or_init(|| std::array::from_fn(|v| ((v as i32 - 16) * 255 / 219).clamp(0, 255) as u8)),
+            CHROMA.get_or_init(|| std::array::from_fn(|v| (128 + (v as i32 - 128) * 255 / 224).clamp(0, 255) as u8)),
+        )
+    } else {
+        (same, same)
     };
     let (w, h) = (CVPixelBufferGetWidth(source), CVPixelBufferGetHeight(source));
-    // SAFETY: CoreVideo calls on a buffer we were handed and one we create;
+    let target = crate::video::BufferPool::take(pool, w, h, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)?;
+    // SAFETY: CoreVideo calls on a buffer we were handed and one we own;
     // every read and write stays inside the planes' rows as CoreVideo
     // reports them, between lock and unlock.
     unsafe {
-        let metal = NSNumber::new_bool(true);
-        let attributes: Retained<NSDictionary<NSString, AnyObject>> = NSDictionary::from_slices(&[ns(kCVPixelBufferMetalCompatibilityKey)], &[metal.as_ref() as &AnyObject]);
-        let attrs = &*(Retained::as_ptr(&attributes) as *const objc2_core_foundation::CFDictionary);
-        let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
-        if CVPixelBufferCreate(None, w, h, CVPixelBufferGetPixelFormatType(source), Some(attrs), std::ptr::NonNull::new(&mut out)?) != 0 {
-            return None;
-        }
-        let target = CFRetained::from_raw(std::ptr::NonNull::new(out)?);
         CVPixelBufferLockBaseAddress(source, CVPixelBufferLockFlags::ReadOnly);
         CVPixelBufferLockBaseAddress(&target, CVPixelBufferLockFlags(0));
-        // Plane 0 is one byte a pixel; plane 1 two (U and V together).
-        for (plane, bytes) in [(0, 1usize), (1, 2usize)] {
+        // Plane 0 is one byte a pixel (Y); plane 1 two (U and V together).
+        for plane in [0, 1] {
             let (from, to) = (CVPixelBufferGetBaseAddressOfPlane(source, plane) as *const u8, CVPixelBufferGetBaseAddressOfPlane(&target, plane) as *mut u8);
             if from.is_null() || to.is_null() {
                 continue;
@@ -300,15 +326,24 @@ fn mirror(source: &CVPixelBuffer) -> Option<CFRetained<CVPixelBuffer>> {
             let (pw, ph) = (CVPixelBufferGetWidthOfPlane(source, plane), CVPixelBufferGetHeightOfPlane(source, plane));
             let (from_stride, to_stride) = (CVPixelBufferGetBytesPerRowOfPlane(source, plane), CVPixelBufferGetBytesPerRowOfPlane(&target, plane));
             for row in 0..ph {
-                let src = std::slice::from_raw_parts(from.add(row * from_stride), pw * bytes);
-                let dst = std::slice::from_raw_parts_mut(to.add(row * to_stride), pw * bytes);
-                for (out, pixel) in dst.chunks_exact_mut(bytes).zip(src.chunks_exact(bytes).rev()) {
-                    out.copy_from_slice(pixel);
+                if plane == 0 {
+                    let src = std::slice::from_raw_parts(from.add(row * from_stride), pw);
+                    let dst = std::slice::from_raw_parts_mut(to.add(row * to_stride), pw);
+                    for (out, &value) in dst.iter_mut().zip(src.iter().rev()) {
+                        *out = luma[value as usize];
+                    }
+                } else {
+                    let src = std::slice::from_raw_parts(from.add(row * from_stride), pw * 2);
+                    let dst = std::slice::from_raw_parts_mut(to.add(row * to_stride), pw * 2);
+                    for (out, pair) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks::<2>().0.iter().rev()) {
+                        out[0] = chroma[pair[0] as usize];
+                        out[1] = chroma[pair[1] as usize];
+                    }
                 }
             }
         }
         CVPixelBufferUnlockBaseAddress(&target, CVPixelBufferLockFlags(0));
         CVPixelBufferUnlockBaseAddress(source, CVPixelBufferLockFlags::ReadOnly);
-        Some(target)
     }
+    Some(target)
 }

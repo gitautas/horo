@@ -344,6 +344,18 @@ impl VideoFeed {
         ((u64::from(width) * u64::from(height) * kbps / reference) as u32).clamp(100, cap)
     }
 
+    /// Whether a picture arriving now would be encoded at all: the track is
+    /// on, the frame-rate cap lets it through and someone watches a layer.
+    /// For capture to skip converting pictures [`VideoFeed::push`] would drop.
+    pub fn wants(&self) -> bool {
+        if !self.on.load(Ordering::Relaxed) || self.last.is_some_and(|at| at.elapsed() < self.profile.min_interval()) {
+            return false;
+        }
+        let all = (1u8 << self.encoders.len()) - 1;
+        let backup = if decode_codec_tag(self.codec.load(Ordering::Relaxed)) == VideoCodec::Vp8 { 0 } else { self.backup_layers_on.load(Ordering::Relaxed) };
+        (self.layers_on.load(Ordering::Relaxed) | backup) & all != 0
+    }
+
     /// Encode and send one picture (capped to `profile.max_fps`; extras are dropped).
     pub fn push(&mut self, frame: &Frame) {
         if !self.on.load(Ordering::Relaxed) {
@@ -505,6 +517,29 @@ const HARDWARE_GIVE_UP: u32 = 8;
 pub struct Picture {
     pub frame: Arc<Frame>,
     pub seq: u64,
+    /// The picture as the UI draws it, made by the [`PictureHook`] on the
+    /// thread that decoded it (so the window's thread doesn't have to).
+    pub display: Option<Display>,
+}
+
+/// Whatever form the UI wants a picture in (a GPU-ready buffer, an image).
+pub type Display = Arc<dyn std::any::Any + Send + Sync>;
+
+/// What the UI hears of every new picture, on the thread that made it.
+#[derive(Clone, Copy)]
+pub struct PictureHook {
+    /// Before it's stored: the picture made ready for drawing, if the UI
+    /// wants that.
+    pub prepare: fn(identity: &str, frame: &Frame) -> Option<Display>,
+    /// Once it's stored: there's something new to draw.
+    pub stored: fn(),
+}
+
+static PICTURE_HOOK: std::sync::OnceLock<PictureHook> = std::sync::OnceLock::new();
+
+/// Set, once, what's called with every new picture (see [`PictureHook`]).
+pub fn set_picture_hook(hook: PictureHook) {
+    let _ = PICTURE_HOOK.set(hook);
 }
 
 /// The newest picture from each person's camera, by identity, plus live
@@ -522,9 +557,15 @@ impl Screens {
 
     pub fn set(&self, identity: &str, frame: Frame) {
         static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        // Outside the lock: the hook may convert the whole picture.
+        let hook = PICTURE_HOOK.get();
+        let display = hook.and_then(|hook| (hook.prepare)(identity, &frame));
         if let Ok(mut map) = self.pictures.lock() {
             let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
-            map.insert(identity.to_owned(), Picture { frame: Arc::new(frame), seq });
+            map.insert(identity.to_owned(), Picture { frame: Arc::new(frame), seq, display });
+        }
+        if let Some(hook) = hook {
+            (hook.stored)();
         }
     }
 

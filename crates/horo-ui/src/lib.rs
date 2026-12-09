@@ -17,6 +17,7 @@ pub mod camera;
 pub mod camera;
 pub mod call;
 pub mod emoji;
+pub mod frames;
 pub mod media;
 pub mod mentions;
 pub mod packs;
@@ -161,6 +162,7 @@ pub fn init(backend: Backend, cx: &mut App) {
     gpui_component::init(cx);
     theme::install(cx);
     alerts::init();
+    frames::init(cx);
     // What a restart into an update left, for the window and the store.
     cx.set_global(resume::Pending(resume::take(&backend.data_dir)));
     cx.set_global(backend);

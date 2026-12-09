@@ -105,6 +105,8 @@ impl Shell {
             cx.notify()
         })
         .detach();
+        // Cameras move: draw again when one has a new picture.
+        crate::frames::observe(cx, |this: &Shell, cx| voice::any_camera(&this.store, cx));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("find or start a conversation"));
@@ -2947,11 +2949,6 @@ impl Render for Shell {
             }))
             .child(self.rail(&palette, cx))
             .child(self.room_list(&palette, cx))
-            // Cameras move: draw again next frame while one is in the call.
-            .when(voice::any_camera(&self.store, cx), |d| {
-                window.request_animation_frame();
-                d
-            })
             .map(|d| match self.invite.clone() {
                 Some(invite) => d.child(invite),
                 None => d

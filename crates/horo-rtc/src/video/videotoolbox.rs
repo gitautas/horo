@@ -128,6 +128,7 @@ unsafe extern "C" {
     fn CVPixelBufferGetBaseAddressOfPlane(pixel_buffer: CVPixelBufferRef, plane_index: usize) -> *mut c_void;
     fn CVPixelBufferGetBytesPerRowOfPlane(pixel_buffer: CVPixelBufferRef, plane_index: usize) -> usize;
     fn CVPixelBufferRelease(pixel_buffer: CVPixelBufferRef);
+    fn CVPixelBufferPoolCreatePixelBuffer(allocator: CFAllocatorRef, pool: *mut c_void, pixel_buffer_out: *mut CVPixelBufferRef) -> OSStatus;
 
     static kCMSampleAttachmentKey_NotSync: CFStringRef;
     fn CMSampleBufferGetFormatDescription(sbuf: CMSampleBufferRef) -> CMVideoFormatDescriptionRef;
@@ -223,6 +224,7 @@ unsafe extern "C" {
         property_value_out: *mut CFTypeRef,
     ) -> OSStatus;
     fn VTCompressionSessionPrepareToEncodeFrames(session: VTCompressionSessionRef) -> OSStatus;
+    fn VTCompressionSessionGetPixelBufferPool(session: VTCompressionSessionRef) -> *mut c_void;
     fn VTCompressionSessionEncodeFrame(
         session: VTCompressionSessionRef,
         image_buffer: CVPixelBufferRef,
@@ -511,11 +513,18 @@ impl VideoEncoder for VtH264Encoder {
     fn encode(&mut self, frame: &Frame, at_ms: i64, keyframe: bool) -> Result<Vec<Encoded>> {
         assert_eq!((frame.width, frame.height), (self.width, self.height), "frame size differs from the encoder's");
         unsafe {
+            // From the session's own pool: IOSurface-backed buffers the
+            // hardware reads as they are, reused frame to frame (a buffer
+            // of our own would be allocated each time, then copied).
             let mut pb: CVPixelBufferRef = ptr::null_mut();
-            check(
-                "create pixel buffer",
-                CVPixelBufferCreate(ptr::null(), self.width as usize, self.height as usize, K_CV_PIXEL_FORMAT_NV12, ptr::null(), &mut pb),
-            )?;
+            let pool = VTCompressionSessionGetPixelBufferPool(self.session);
+            if pool.is_null() || CVPixelBufferPoolCreatePixelBuffer(ptr::null(), pool, &mut pb) != 0 || pb.is_null() {
+                pb = ptr::null_mut();
+                check(
+                    "create pixel buffer",
+                    CVPixelBufferCreate(ptr::null(), self.width as usize, self.height as usize, K_CV_PIXEL_FORMAT_NV12, ptr::null(), &mut pb),
+                )?;
+            }
             struct PbGuard(CVPixelBufferRef);
             impl Drop for PbGuard {
                 fn drop(&mut self) {

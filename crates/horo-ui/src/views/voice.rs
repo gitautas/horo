@@ -1024,6 +1024,7 @@ pub struct CallPopoutWindow {
 impl CallPopoutWindow {
     fn new(store: Entity<Store>, cx: &mut gpui::Context<Self>) -> Self {
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        crate::frames::observe(cx, |this: &CallPopoutWindow, cx| any_camera(&this.store, cx));
         cx.on_release(|this: &mut CallPopoutWindow, cx| {
             this.store.update(cx, |s, cx| s.set_call_popped_out(false, cx));
         })
@@ -1053,9 +1054,6 @@ impl gpui::Render for CallPopoutWindow {
             ((f32::from(viewport.height) - title_bar_h) / zoom - 32. - 40. - 44. - 24.).max(120.),
         );
         let dock_back = self.store.clone();
-        if any_camera(&self.store, cx) {
-            window.request_animation_frame();
-        }
         let bar_title = format!("horo — {room_name}");
         v_flex()
             .id("call-popout-window")
@@ -1778,7 +1776,7 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
 
 /// Someone's camera (or screen, under its key), as an element filling its
 /// tile: on macOS a surface over the newest picture (converted once per
-/// picture, not once per redraw).
+/// picture, off the main thread, not once per redraw).
 #[cfg(target_os = "macos")]
 fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::ObjectFit, _radius: gpui::Pixels, _cx: &mut App) -> Option<AnyElement> {
     use std::{cell::RefCell, collections::HashMap};
@@ -1792,6 +1790,10 @@ fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::
         });
         return None;
     };
+    // Made ready on the thread that decoded it (see `frames`).
+    if let Some(surface) = picture.display.as_ref().and_then(|d| d.downcast_ref::<crate::frames::Surface>()) {
+        return Some(gpui::surface(surface.0.clone()).size_full().object_fit(fit).into_any_element());
+    }
     let buffer = CONVERTED.with_borrow_mut(|cache| {
         match cache.get(identity) {
             Some((seq, buffer)) if *seq == picture.seq => Some(buffer.clone()),

@@ -16,7 +16,7 @@ use std::{
 use dispatch2::DispatchQueue;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, rc::Retained, runtime::{NSObject, NSObjectProtocol, ProtocolObject}};
 use objc2_core_media::{CMSampleBuffer, CMTime};
-use objc2_core_video::{CVPixelBuffer, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
+use objc2_core_video::{CVPixelBuffer, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
 use objc2_foundation::NSError;
 use objc2_screen_capture_kit::{
     SCContentFilter, SCContentSharingPicker, SCContentSharingPickerMode, SCContentSharingPickerObserver, SCStream, SCStreamConfiguration,
@@ -227,7 +227,8 @@ impl ScreenShare {
             config.setWidth(even(w).max(2));
             config.setHeight(even(h).max(2));
             config.setMinimumFrameInterval(CMTime::new(1, fps));
-            config.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+            // The video range, as the encoders take it: sent as a plain copy.
+            config.setPixelFormat(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange);
             config.setShowsCursor(true);
             config.setQueueDepth(5);
             if with_audio {

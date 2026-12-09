@@ -94,14 +94,20 @@ impl Frame {
     pub fn half(&self) -> Frame {
         let (w, h) = (self.width.div_ceil(2).max(1), self.height.div_ceil(2).max(1));
         let mut out = Frame::black(w, h);
+        // Whole pairs of columns straight through (which vectorizes), then
+        // an odd last column on its own; an odd last row pairs with itself.
         let shrink = |src: &[u8], sw: u32, sh: u32, dst: &mut [u8], dw: u32, dh: u32| {
             let (sw, sh, dw) = (sw as usize, sh as usize, dw as usize);
-            for y in 0..dh as usize {
+            let pairs = sw / 2;
+            for (y, out) in dst.chunks_exact_mut(dw).take(dh as usize).enumerate() {
                 let (y0, y1) = ((2 * y).min(sh - 1), (2 * y + 1).min(sh - 1));
-                for x in 0..dw {
-                    let (x0, x1) = ((2 * x).min(sw - 1), (2 * x + 1).min(sw - 1));
-                    let sum = u32::from(src[y0 * sw + x0]) + u32::from(src[y0 * sw + x1]) + u32::from(src[y1 * sw + x0]) + u32::from(src[y1 * sw + x1]);
-                    dst[y * dw + x] = ((sum + 2) / 4) as u8;
+                let (a, b) = (&src[y0 * sw..(y0 + 1) * sw], &src[y1 * sw..(y1 + 1) * sw]);
+                for ((out, a), b) in out[..pairs].iter_mut().zip(a.as_chunks::<2>().0).zip(b.as_chunks::<2>().0) {
+                    *out = ((u16::from(a[0]) + u16::from(a[1]) + u16::from(b[0]) + u16::from(b[1]) + 2) / 4) as u8;
+                }
+                if dw > pairs {
+                    let x = sw - 1;
+                    out[pairs] = ((2 * u16::from(a[x]) + 2 * u16::from(b[x]) + 2) / 4) as u8;
                 }
             }
         };
@@ -476,6 +482,37 @@ mod tests {
         assert_eq!(Frame::black(5, 3).half().width, 3);
         let quarter = Frame::black(1280, 720).half().half();
         assert_eq!((quarter.width, quarter.height), (320, 180));
+    }
+
+    #[test]
+    fn halving_matches_a_plain_average_at_every_size() {
+        // The straightforward version: each output pixel averages its 2×2,
+        // edges clamped.
+        fn reference(src: &[u8], sw: usize, sh: usize) -> Vec<u8> {
+            let (dw, dh) = (sw.div_ceil(2), sh.div_ceil(2));
+            let mut out = vec![0; dw * dh];
+            for y in 0..dh {
+                for x in 0..dw {
+                    let (x0, x1, y0, y1) = ((2 * x).min(sw - 1), (2 * x + 1).min(sw - 1), (2 * y).min(sh - 1), (2 * y + 1).min(sh - 1));
+                    let sum: u32 = [src[y0 * sw + x0], src[y0 * sw + x1], src[y1 * sw + x0], src[y1 * sw + x1]].iter().map(|&v| u32::from(v)).sum();
+                    out[y * dw + x] = ((sum + 2) / 4) as u8;
+                }
+            }
+            out
+        }
+        for (w, h) in [(1, 1), (2, 2), (3, 3), (5, 4), (7, 9), (64, 36), (33, 17)] {
+            let mut frame = Frame::black(w, h);
+            let mut seed = w * 31 + h;
+            for byte in &mut frame.data {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                *byte = (seed >> 16) as u8;
+            }
+            let half = frame.half();
+            let (cw, ch) = Frame::chroma_size(w, h);
+            assert_eq!(half.y(), reference(frame.y(), w as usize, h as usize), "Y at {w}x{h}");
+            assert_eq!(half.u(), reference(frame.u(), cw as usize, ch as usize), "U at {w}x{h}");
+            assert_eq!(half.v(), reference(frame.v(), cw as usize, ch as usize), "V at {w}x{h}");
+        }
     }
 
     #[test]

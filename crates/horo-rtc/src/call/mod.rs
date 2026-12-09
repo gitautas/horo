@@ -45,7 +45,7 @@ use tokio::sync::mpsc;
 pub mod devices;
 pub mod video;
 
-pub use video::{DecoderStats, EncoderLayerStats, Picture, Screens, Source, VideoFeed, VideoFeedStats, VideoProfile, screen_key};
+pub use video::{DecoderStats, Display, EncoderLayerStats, Picture, PictureHook, Screens, Source, VideoFeed, VideoFeedStats, VideoProfile, screen_key, set_picture_hook};
 
 /// The client track id of our microphone, echoed back by the server.
 const MIC_CID: &str = "microphone";
