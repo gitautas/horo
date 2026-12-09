@@ -1,6 +1,6 @@
 //! horo's Matrix layer, independent of any UI.
 //!
-//! A host (today the Tauri shell) implements [`events::EventSink`] and hands it
+//! A host (the gpui app, or `horo-call` in a terminal) implements [`events::EventSink`] and hands it
 //! in when a session starts; from then on the core reports changes through it
 //! as typed [`events::Event`]s, and answers calls through the functions in
 //! [`matrix`] and [`verification`].

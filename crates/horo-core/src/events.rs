@@ -1,8 +1,7 @@
 //! What the core tells whoever is driving it, and the tasks that produce it.
 //!
 //! The core never talks to a UI directly. It pushes typed [`Event`]s into a
-//! [`Host`], and the host decides what they become: the Tauri shell turns them
-//! into `matrix://…` events for the WebView, a native UI can feed them straight
+//! [`Host`], and the host decides what they become: the gpui app feeds them
 //! into its own state.
 
 use std::{sync::Arc, time::Duration};

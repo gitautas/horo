@@ -9,15 +9,14 @@
 //! 2. Get a short-lived OpenID token from our homeserver — this is how the SFU
 //!    verifies we are who we say we are without ever seeing our access token.
 //! 3. Trade that token at the LiveKit JWT service for a room-scoped JWT.
-//! 4. Hand the JWT and SFU URL to whatever does the media: `livekit-client`
-//!    in the Tauri shell's WebView, or this crate's own [`crate::livekit`]
-//!    and [`crate::peer`] in the gpui app.
+//! 4. Hand the JWT and SFU URL to whatever does the media: this crate's own
+//!    [`crate::livekit`] and [`crate::peer`].
 //! 5. If we were first in, send an `m.rtc.notification` so everyone else's
 //!    phone rings. A membership on its own is silent: Element only rings for
 //!    the notification, and so does the homeserver's push rule for calls.
 //!
 //! This part needs no media, so it builds without the crate's `media`
-//! feature, which is how the Tauri shell uses it.
+//! feature.
 
 use std::time::Duration;
 

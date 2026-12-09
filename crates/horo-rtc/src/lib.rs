@@ -20,7 +20,7 @@
 //! calls built on all of it.
 //!
 //! Everything but [`matrixrtc`] sits behind the `media` feature (on by
-//! default). The Tauri shell turns it off: its WebView does the media.
+//! default).
 
 pub mod matrixrtc;
 

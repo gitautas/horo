@@ -17,9 +17,8 @@ cargo-packager-updater = "0.2.3"
 semver = "1"
 horo-core.workspace = true
 matrix-sdk.workspace = true
-# gpui-component 0.10 is built on `gpui-pre`, a republished Zed snapshot
-# (docs/spikes/gpui-desktop.md on the spike branch); both pinned together.
-gpui = { package = "gpui-pre", version = "=0.3.12" }
+# gpui-component 0.10 is built on the `gpui-pre` the workspace pins.
+gpui.workspace = true
 gpui-component = "0.10"
 # Its text selection, for selectable message text (views/selectable.rs).
 gpui-base = "0.10"
@@ -36,7 +35,7 @@ toml = "0.8"
 # The speaker the notification sounds play through (and, later, calls).
 horo-rtc = { workspace = true, features = ["media"] }
 # Native banners: Notification Center, the Windows toast, the freedesktop
-# notification service. The same version the Tauri shell's plugin uses.
+# notification service.
 notify-rust = "4.18"
 
 # Video played in the timeline: AVFoundation decodes it and plays its
