@@ -26,7 +26,7 @@ pub fn first_url(body: &str) -> Option<String> {
     for token in body.split_whitespace() {
         let trimmed = token.trim_matches(|c: char| matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '"' | '\''));
         if let Some(rest) = trimmed.strip_prefix("https://") {
-            let cleaned = trimmed.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+            let cleaned = trimmed.trim_end_matches(['.', ',', ';', ':', '!', '?']);
             if rest.contains('.') && !cleaned.contains("matrix.to/") {
                 return Some(cleaned.to_owned());
             }
@@ -334,10 +334,10 @@ fn meta_content(html: &str, attr_key: &str, attr_val: &str) -> Option<String> {
         let end = lower[start..].find('>')? + start;
         let tag_lower = &lower[start..=end];
         let tag_raw = &html[start..=end];
-        if tag_lower.contains(&needle) || tag_lower.contains(&needle_sq) {
-            if let Some(content) = extract_attr(tag_raw, tag_lower, "content") {
-                return Some(decode_entities(content.trim()));
-            }
+        if (tag_lower.contains(&needle) || tag_lower.contains(&needle_sq))
+            && let Some(content) = extract_attr(tag_raw, tag_lower, "content")
+        {
+            return Some(decode_entities(content.trim()));
         }
         offset = end + 1;
     }

@@ -306,7 +306,7 @@ pub fn list_custom_themes(data_dir: &std::path::Path) -> Vec<CustomTheme> {
             Err(e) => tracing::warn!("ignoring invalid custom theme {}: {e}", path.display()),
         }
     }
-    out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 

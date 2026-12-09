@@ -1,4 +1,7 @@
 //! A single error type for everything the core's calls can fail with.
+//!
+//! The SDK's own errors are boxed: unboxed, the largest of them made every
+//! `Result` the core returns over 200 bytes.
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -15,22 +18,22 @@ pub enum Error {
     NoTimeline(String),
 
     #[error("{0}")]
-    Matrix(#[from] matrix_sdk::Error),
+    Matrix(Box<matrix_sdk::Error>),
 
     #[error("{0}")]
-    MatrixHttp(#[from] matrix_sdk::HttpError),
+    MatrixHttp(Box<matrix_sdk::HttpError>),
 
     #[error("{0}")]
     Id(#[from] matrix_sdk::IdParseError),
 
     #[error("{0}")]
-    ClientBuild(#[from] matrix_sdk::ClientBuildError),
+    ClientBuild(Box<matrix_sdk::ClientBuildError>),
 
     #[error("{0}")]
-    Timeline(#[from] matrix_sdk_ui::timeline::Error),
+    Timeline(Box<matrix_sdk_ui::timeline::Error>),
 
     #[error("{0}")]
-    RoomList(#[from] matrix_sdk_ui::room_list_service::Error),
+    RoomList(Box<matrix_sdk_ui::room_list_service::Error>),
 
     #[error("{0}")]
     Io(#[from] std::io::Error),
@@ -39,10 +42,46 @@ pub enum Error {
     Json(#[from] serde_json::Error),
 
     #[error("{0}")]
-    Http(#[from] reqwest::Error),
+    Http(Box<reqwest::Error>),
 
     #[error("{0}")]
     Other(String),
+}
+
+impl From<matrix_sdk::Error> for Error {
+    fn from(e: matrix_sdk::Error) -> Self {
+        Self::Matrix(Box::new(e))
+    }
+}
+
+impl From<matrix_sdk::HttpError> for Error {
+    fn from(e: matrix_sdk::HttpError) -> Self {
+        Self::MatrixHttp(Box::new(e))
+    }
+}
+
+impl From<matrix_sdk::ClientBuildError> for Error {
+    fn from(e: matrix_sdk::ClientBuildError) -> Self {
+        Self::ClientBuild(Box::new(e))
+    }
+}
+
+impl From<matrix_sdk_ui::timeline::Error> for Error {
+    fn from(e: matrix_sdk_ui::timeline::Error) -> Self {
+        Self::Timeline(Box::new(e))
+    }
+}
+
+impl From<matrix_sdk_ui::room_list_service::Error> for Error {
+    fn from(e: matrix_sdk_ui::room_list_service::Error) -> Self {
+        Self::RoomList(Box::new(e))
+    }
+}
+
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Http(Box::new(e))
+    }
 }
 
 impl From<anyhow::Error> for Error {

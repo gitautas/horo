@@ -298,7 +298,7 @@ impl Render for ProfileCard {
                 }
             }
             let mut list: Vec<(String, String, Option<String>)> = by_id.into_iter().map(|(id, (name, avatar))| (id, name, avatar)).collect();
-            list.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+            list.sort_by_key(|a| a.1.to_lowercase());
             list
         };
         let label = |text: &'static str| div().pt_2().font_family(palette.heading_font.clone()).text_size(zpx(14.)).text_color(palette.text_tertiary).child(text);

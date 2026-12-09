@@ -131,7 +131,7 @@ enum LinkPreviewState {
 #[derive(Clone)]
 enum InvitePreviewState {
     Loading,
-    Ready(SpaceInvitePreview),
+    Ready(Box<SpaceInvitePreview>),
     None,
 }
 
@@ -668,7 +668,7 @@ impl Timeline {
         });
         cx.spawn(async move |_, cx| {
             let outcome = task.await;
-            let _ = store.update(cx, |s, cx| match outcome {
+            store.update(cx, |s, cx| match outcome {
                 Ok(Ok(())) => s.show_banner(crate::store::Tone::Info, format!("forwarded to {target_name}"), cx),
                 Ok(Err(e)) => s.show_banner(crate::store::Tone::Error, format!("couldn't forward: {e}"), cx),
                 Err(e) => s.show_banner(crate::store::Tone::Error, format!("couldn't forward: {e}"), cx),
@@ -2906,7 +2906,7 @@ impl Timeline {
                 let seed = if !preview.room_id.is_empty() { preview.room_id.as_str() } else { preview.name.as_str() };
 
                 let banner = {
-                    let base = if let Some(image) = preview
+                    if let Some(image) = preview
                         .profile
                         .banner_url
                         .as_deref()
@@ -2937,8 +2937,7 @@ impl Timeline {
                             linear_color_stop(c1, 0.),
                             linear_color_stop(c2, 1.),
                         ))
-                    };
-                    base
+                    }
                 };
 
                 let tag = preview
@@ -3150,7 +3149,7 @@ impl Timeline {
                                             d.cursor_pointer()
                                                 .hover(move |s| s.bg(btn_hover))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.join_invite(click_preview.clone(), cx);
+                                                    this.join_invite((*click_preview).clone(), cx);
                                                 }))
                                         })
                                         .child(btn_label),
@@ -3177,7 +3176,7 @@ impl Timeline {
                         this.invite_previews.insert(
                             link,
                             match result {
-                                Some(preview) => InvitePreviewState::Ready(preview),
+                                Some(preview) => InvitePreviewState::Ready(Box::new(preview)),
                                 None => InvitePreviewState::None,
                             },
                         );

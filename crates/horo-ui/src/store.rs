@@ -284,8 +284,17 @@ pub struct Lightbox {
     pub zoom: f32,
     /// Pan offset in logical pixels from center while zoomed.
     pub pan: (f32, f32),
-    /// Active drag while panning: `(start_mouse, start_pan, moved)`.
-    pub drag: Option<((f32, f32), (f32, f32), bool)>,
+    /// Active drag while panning.
+    pub drag: Option<PanDrag>,
+}
+
+/// A press on a zoomed lightbox picture, which pans it once it moves.
+#[derive(Debug, Clone)]
+pub struct PanDrag {
+    pub start_mouse: (f32, f32),
+    pub start_pan: (f32, f32),
+    /// Past the drag threshold, so letting go doesn't count as a click.
+    pub moved: bool,
 }
 
 impl Lightbox {

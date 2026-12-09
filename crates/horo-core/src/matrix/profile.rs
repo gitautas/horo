@@ -60,7 +60,7 @@ fn http() -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(Error::Http)
+        .map_err(Error::from)
 }
 
 fn profile_url(core: &MatrixCore, user_id: &str, key: Option<&str>) -> Result<url::Url> {

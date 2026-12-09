@@ -2772,22 +2772,18 @@ impl Render for Shell {
                         "escape" => {
                             this.store.update(cx, |s, cx| s.close_lightbox(cx));
                             cx.stop_propagation();
-                            return;
                         }
                         "left" => {
                             this.store.update(cx, |s, cx| s.step_lightbox(-1, cx));
                             cx.stop_propagation();
-                            return;
                         }
                         "right" => {
                             this.store.update(cx, |s, cx| s.step_lightbox(1, cx));
                             cx.stop_propagation();
-                            return;
                         }
                         "c" if gpui::Modifiers::secondary(&event.keystroke.modifiers, cx) => {
                             lightbox::copy_image(&this.store, cx);
                             cx.stop_propagation();
-                            return;
                         }
                         _ => {}
                     }
@@ -3325,6 +3321,9 @@ fn unread_badge(badge: u64, palette: &Palette) -> impl IntoElement {
         .child(if badge > 99 { "99+".to_owned() } else { badge.to_string() })
 }
 
+// A rail tile's whole look comes from its caller; bundling the flags into a
+// struct would only move the list.
+#[allow(clippy::too_many_arguments)]
 fn space_tile(
     id: impl Into<gpui::ElementId>,
     label_text: &str,

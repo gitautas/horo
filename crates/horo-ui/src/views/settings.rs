@@ -1801,7 +1801,7 @@ fn format_ptt_key(key: &str) -> String {
         "down" => "↓".into(),
         "left" => "←".into(),
         "right" => "→".into(),
-        other if other.is_empty() => "Not set".into(),
+        "" => "Not set".into(),
         other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) => other.to_ascii_uppercase(),
         other if other.chars().count() == 1 => other.to_uppercase(),
         other => {

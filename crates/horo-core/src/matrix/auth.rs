@@ -44,7 +44,7 @@ async fn probe_client(server: &str) -> Result<Client> {
         .user_agent(user_agent())
         .build()
         .await
-        .map_err(Error::ClientBuild)
+        .map_err(Error::from)
 }
 
 fn user_agent() -> String {
@@ -642,11 +642,11 @@ async fn purge_poisoned_media_cache(client: &Client, data_dir: &Path) {
 
     // A zero-byte ceiling makes the cleanup evict everything.
     let purge = MediaRetentionPolicy::empty().with_max_cache_size(Some(0));
-    if media.set_media_retention_policy(purge).await.is_ok() {
-        if let Err(e) = media.clean().await {
-            tracing::warn!("couldn't purge the media cache: {e}");
-            return;
-        }
+    if media.set_media_retention_policy(purge).await.is_ok()
+        && let Err(e) = media.clean().await
+    {
+        tracing::warn!("couldn't purge the media cache: {e}");
+        return;
     }
 
     let _ = media.set_media_retention_policy(previous).await;
@@ -693,12 +693,13 @@ pub async fn bootstrap(
     events::register_space_listener(host.clone(), &core.client);
     sync_service.start().await;
 
-    let mut tasks = Vec::new();
-    tasks.push(events::spawn_sync_status_task(host.clone(), core.clone()));
-    tasks.push(rooms::spawn_room_list_task(host.clone(), core.clone()));
-    tasks.push(rooms::spawn_call_expiry_task(host.clone(), core.clone()));
-    tasks.push(events::spawn_verification_task(host.clone(), core.clone()));
-    tasks.push(presence::spawn_presence_task(host.clone(), core.clone()));
+    let tasks = [
+        events::spawn_sync_status_task(host.clone(), core.clone()),
+        rooms::spawn_room_list_task(host.clone(), core.clone()),
+        rooms::spawn_call_expiry_task(host.clone(), core.clone()),
+        events::spawn_verification_task(host.clone(), core.clone()),
+        presence::spawn_presence_task(host.clone(), core.clone()),
+    ];
     core.tasks.lock().await.extend(tasks);
 
     Ok(core)
@@ -712,7 +713,7 @@ fn friendly_login_error(error: &matrix_sdk::Error) -> String {
     use matrix_sdk::ruma::api::error::ErrorKind;
 
     match error.client_api_error_kind() {
-        Some(ErrorKind::Forbidden { .. }) => "wrong username or password".to_owned(),
+        Some(ErrorKind::Forbidden) => "wrong username or password".to_owned(),
         Some(ErrorKind::UserDeactivated) => "that account has been deactivated".to_owned(),
         Some(ErrorKind::LimitExceeded { .. }) => "too many attempts — wait a moment".to_owned(),
         _ => error.to_string(),

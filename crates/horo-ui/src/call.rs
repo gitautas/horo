@@ -251,6 +251,15 @@ pub fn resize_pip_rect(
     ((new_right, new_bottom), (new_w, new_h))
 }
 
+/// Where a resize of the mini call window started, in design pixels.
+#[derive(Debug, Clone, Copy)]
+struct PipResizeAnchor {
+    mouse: (f32, f32),
+    /// Its `(right, bottom)` offset.
+    rb: (f32, f32),
+    size: (f32, f32),
+}
+
 /// The call, as the UI draws it.
 #[derive(Debug, Clone)]
 pub struct CallView {
@@ -293,8 +302,8 @@ pub struct CallView {
     pub pip_size: Option<(f32, f32)>,
     /// Drag anchor `((start_mouse_x, start_mouse_y), (start_right, start_bottom))` in design pixels.
     pip_drag_anchor: Option<((f32, f32), (f32, f32))>,
-    /// Resize anchor `(start_mouse, start_rb, start_size)` in design pixels.
-    pip_resize_anchor: Option<((f32, f32), (f32, f32), (f32, f32))>,
+    /// Where a resize of the mini call window started.
+    pip_resize_anchor: Option<PipResizeAnchor>,
     /// Identities speaking now, by the server's ear (ours is ignored: it
     /// arrives late, see `self_speaking`).
     pub speaking: Vec<String>,
@@ -1181,15 +1190,15 @@ impl Store {
             let size = view.pip_size.unwrap_or(PIP_DEFAULT_SIZE);
             let raw_pos = view.pip_pos.unwrap_or_else(|| pip_corner_pos(view.pip_corner, size, viewport));
             let (rb, size) = clamp_pip_rect(raw_pos, size, viewport);
-            view.pip_resize_anchor = Some((mouse, rb, size));
+            view.pip_resize_anchor = Some(PipResizeAnchor { mouse, rb, size });
         }
     }
 
     pub fn move_call_pip_resize(&mut self, edge: PipResizeEdge, mouse: (f32, f32), viewport: (f32, f32), cx: &mut Context<Self>) {
         if let Some(view) = &mut self.call
-            && let Some((start_mouse, start_rb, start_size)) = view.pip_resize_anchor
+            && let Some(start) = view.pip_resize_anchor
         {
-            let (rb, size) = resize_pip_rect(edge, start_mouse, start_rb, start_size, mouse, viewport);
+            let (rb, size) = resize_pip_rect(edge, start.mouse, start.rb, start.size, mouse, viewport);
             view.pip_size = Some(size);
             view.pip_pos = Some(rb);
             cx.notify();

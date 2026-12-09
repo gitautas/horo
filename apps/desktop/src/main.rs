@@ -44,7 +44,7 @@ fn main() {
 
     let backend = horo_ui::Backend::new(data_dir).expect("a tokio runtime");
     let app = gpui_platform::application().with_assets(horo_ui::assets());
-    app.on_open_urls(|urls| horo_ui::queue_deep_links(urls));
+    app.on_open_urls(horo_ui::queue_deep_links);
     app.run(|cx| {
         horo_ui::init(backend, cx);
         if let Err(e) = horo_ui::open_window(cx) {
@@ -100,23 +100,6 @@ fn log_panics_to(path: std::path::PathBuf) {
         }
         default_hook(info);
     }));
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn a_panic_lands_in_the_log() {
-        let dir = std::env::temp_dir().join(format!("horo-panic-test-{}", std::process::id()));
-        let path = dir.join("panic.log");
-        super::log_panics_to(path.clone());
-        let _ = std::thread::Builder::new().name("boom".into()).spawn(|| panic!("test panic 42")).unwrap().join();
-        let _ = std::panic::take_hook();
-        let log = std::fs::read_to_string(&path).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(log.contains("thread 'boom'"), "{log}");
-        assert!(log.contains("test panic 42"), "{log}");
-        assert!(log.contains("main.rs:"), "{log}");
-    }
 }
 
 /// Register `horo://` and `matrix:` URL schemes at the OS level (per-user, no
@@ -196,5 +179,22 @@ fn register_url_schemes() {
                 .stderr(std::process::Stdio::null())
                 .status();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_panic_lands_in_the_log() {
+        let dir = std::env::temp_dir().join(format!("horo-panic-test-{}", std::process::id()));
+        let path = dir.join("panic.log");
+        super::log_panics_to(path.clone());
+        let _ = std::thread::Builder::new().name("boom".into()).spawn(|| panic!("test panic 42")).unwrap().join();
+        let _ = std::panic::take_hook();
+        let log = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(log.contains("thread 'boom'"), "{log}");
+        assert!(log.contains("test panic 42"), "{log}");
+        assert!(log.contains("main.rs:"), "{log}");
     }
 }

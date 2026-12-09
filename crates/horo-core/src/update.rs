@@ -33,11 +33,11 @@ pub async fn latest_release() -> Result<Release> {
     let response = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .build()
-        .map_err(Error::Http)?
+        .map_err(Error::from)?
         .get(MANIFEST)
         .send()
         .await
-        .map_err(Error::Http)?;
+        .map_err(Error::from)?;
     // The newest release is public but its manifest isn't attached yet: it
     // went live before the release workflow finished (published by hand), so
     // the manifest lands once the last platform's build is done.
@@ -46,10 +46,10 @@ pub async fn latest_release() -> Result<Release> {
     }
     let manifest: Manifest = response
         .error_for_status()
-        .map_err(Error::Http)?
+        .map_err(Error::from)?
         .json()
         .await
-        .map_err(Error::Http)?;
+        .map_err(Error::from)?;
     // Tags carry a `v`, the manifest shouldn't: tolerate either.
     let version = manifest.version.trim_start_matches('v').to_owned();
     if version.is_empty() {

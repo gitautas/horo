@@ -166,7 +166,7 @@ pub fn lightbox(store: &Entity<Store>, palette: &Palette, window: &Window, cx: &
                         s.update_lightbox(
                             |lb| {
                                 if lb.zoom > 1.01 {
-                                    lb.drag = Some((pos, lb.pan, false));
+                                    lb.drag = Some(crate::store::PanDrag { start_mouse: pos, start_pan: lb.pan, moved: false });
                                 }
                             },
                             cx,
@@ -396,7 +396,7 @@ pub fn lightbox(store: &Entity<Store>, palette: &Palette, window: &Window, cx: &
                 s_move.update(cx, |s, cx| {
                     s.update_lightbox(
                         |lb| {
-                            if let Some((start_mouse, start_pan, moved)) = &mut lb.drag {
+                            if let Some(crate::store::PanDrag { start_mouse, start_pan, moved }) = &mut lb.drag {
                                 let dx = pos.0 - start_mouse.0;
                                 let dy = pos.1 - start_mouse.1;
                                 if *moved || dx.hypot(dy) >= DRAG_THRESHOLD {
@@ -419,7 +419,7 @@ pub fn lightbox(store: &Entity<Store>, palette: &Palette, window: &Window, cx: &
                 s_up.update(cx, |s, cx| {
                     s.update_lightbox(
                         |lb| {
-                            if let Some((_, _, moved)) = lb.drag.take()
+                            if let Some(crate::store::PanDrag { moved, .. }) = lb.drag.take()
                                 && !moved
                             {
                                 // Clicked while zoomed without dragging: zoom back out.

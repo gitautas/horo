@@ -802,15 +802,15 @@ pub async fn create(core: &MatrixCore, new: NewRoom) -> Result<NewRoomResult> {
     // channel belongs to its server: anyone in the space can walk in, and
     // nobody else can. Invite-only would leave everyone the space lets in
     // looking at a list of rooms they can't open.
-    if !new.is_public && !new.is_space {
-        if let Some(space_id) = &new.parent_space {
-            request.initial_state.push(
-                InitialStateEvent::with_empty_state_key(space_members_only(RoomId::parse(
-                    space_id,
-                )?))
-                .to_raw_any(),
-            );
-        }
+    if !new.is_public && !new.is_space
+        && let Some(space_id) = &new.parent_space
+    {
+        request.initial_state.push(
+            InitialStateEvent::with_empty_state_key(space_members_only(RoomId::parse(
+                space_id,
+            )?))
+            .to_raw_any(),
+        );
     }
 
     // Every room, not just voice rooms: a text room has a call button too.
@@ -1229,10 +1229,10 @@ pub async fn delete(core: &MatrixCore, room_id: &RoomId) -> Result<()> {
     super::timeline::close_all(core, room_id).await;
     room.leave().await?;
     // Forgetting is tidying up: the room has already gone from the sidebar.
-    if let Some(room) = core.client.get_room(room_id) {
-        if let Err(e) = room.forget().await {
-            tracing::warn!("left {room_id} but couldn't forget it: {e}");
-        }
+    if let Some(room) = core.client.get_room(room_id)
+        && let Err(e) = room.forget().await
+    {
+        tracing::warn!("left {room_id} but couldn't forget it: {e}");
     }
     Ok(())
 }
@@ -1441,7 +1441,7 @@ pub fn first_invite_link(body: &str) -> Option<String> {
         if !has_scheme {
             continue;
         }
-        let cleaned = trimmed.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | '!' | '?'));
+        let cleaned = trimmed.trim_end_matches(['.', ',', ';', '!', '?']);
         if parse_join_target(cleaned).is_some() {
             return Some(cleaned.to_owned());
         }
@@ -1721,7 +1721,7 @@ mod room_type_tests {
             ts,
             id: id.to_owned(),
         };
-        let mut children = vec![
+        let mut children = [
             child(None, 1, "!late-unordered"),
             child(Some("b"), 9, "!b"),
             child(None, 1, "!early-unordered"),
