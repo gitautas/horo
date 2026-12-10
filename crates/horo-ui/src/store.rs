@@ -889,6 +889,12 @@ impl Store {
             self.load_categories(sid, cx);
         }
         self.space = space.clone();
+        // A phone shows the rooms or one of them, not both: going to a space
+        // is going to its rooms. (Whoever wants one of them opens it next.)
+        if cfg!(not(desktop)) && space.is_some() {
+            self.back_to_rooms(cx);
+            return;
+        }
         // When entering a space while viewing a room outside it (e.g. clicking
         // "Go to Space" from a DM), jump straight to the space's topmost room.
         if let Some(sid) = space.as_deref()

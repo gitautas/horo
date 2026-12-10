@@ -2313,6 +2313,9 @@ impl Shell {
             }))
         });
 
+        // Clipping is square, so on a phone each layer of the banner takes the
+        // sheet's corner itself (its 20, less the border).
+        let banner_corner = zpx(if cfg!(desktop) { 0. } else { 19. });
         let space_banner: Option<AnyElement> = open_space.as_ref().and_then(|sp| {
             let profile = self.store.read(cx).space_profile(&sp.id).cloned()?;
             let bg = if let Some(image) = profile.banner_url.as_deref().and_then(|mxc| crate::media::Media::image(mxc, Some((640, 280)), cx)) {
@@ -2323,7 +2326,7 @@ impl Shell {
                     .top_0()
                     .h(zpx(128.))
                     .overflow_hidden()
-                    .child(gpui::StyledImage::object_fit(gpui::img(image).size_full(), gpui::ObjectFit::Cover))
+                    .child(gpui::StyledImage::object_fit(gpui::img(image).size_full().rounded_tl(banner_corner), gpui::ObjectFit::Cover))
             } else if let Some((a, b)) = profile.banner.as_deref().and_then(space_settings::banner_gradient) {
                 div()
                     .absolute()
@@ -2331,6 +2334,7 @@ impl Shell {
                     .right_0()
                     .top_0()
                     .h(zpx(128.))
+                    .rounded_tl(banner_corner)
                     .bg(gpui::linear_gradient(135., gpui::linear_color_stop(gpui::rgb(a), 0.), gpui::linear_color_stop(gpui::rgb(b), 1.)))
             } else {
                 return None;
@@ -2340,6 +2344,7 @@ impl Shell {
                     div()
                         .absolute()
                         .inset_0()
+                        .rounded_tl(banner_corner)
                         .bg(gpui::linear_gradient(
                             180.,
                             gpui::linear_color_stop(Hsla { a: 0.12, ..gpui::black() }, 0.),
