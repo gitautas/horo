@@ -2772,7 +2772,7 @@ impl Shell {
     /// The rail, the room list and the open room side by side, with the
     /// room's info beside them when it's open.
     #[cfg(desktop)]
-    fn screens(&self, shell: gpui::Stateful<gpui::Div>, palette: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn screens(&self, shell: gpui::Stateful<gpui::Div>, palette: &Palette, _: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         shell.child(self.rail(palette, cx)).child(self.room_list(palette, cx)).map(|d| match self.invite.clone() {
             Some(invite) => d.child(invite),
             None => d.child(self.room_pane(palette, cx)).when(self.store.read(cx).prefs.show_info_panel, |d| d.children(self.info.clone())),
@@ -2781,30 +2781,58 @@ impl Shell {
 
     /// A phone shows one screen at a time: the rooms (with the spaces
     /// rail), or the open room, or the invite to it, each with the way back.
+    ///
+    /// The app keeps clear of the status bar and the home indicator; a
+    /// screen reaches back under them, each column filling the strips above
+    /// and below it with its own colours, so the screen runs edge to edge as
+    /// a native one does.
     #[cfg(not(desktop))]
-    fn screens(&self, shell: gpui::Stateful<gpui::Div>, palette: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn screens(&self, shell: gpui::Stateful<gpui::Div>, palette: &Palette, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let safe = window.insets().safe_area;
+        let (top, bottom) = (safe.top, safe.bottom);
+        // One column with its strips: what's above it, it, what's below it.
+        let column = |content: AnyElement, above: gpui::Div, below: gpui::Div| {
+            v_flex()
+                .child(above.flex_none().h(top))
+                .child(div().flex_1().min_h_0().flex().child(content))
+                .child(below.flex_none().h(bottom))
+        };
+        // The room header's colour is see-through, over the room's.
+        let header_strip = || div().bg(palette.app).child(div().size_full().bg(Hsla { a: 0.6, ..palette.card }));
         let room_open = self.store.read(cx).room.is_some();
-        match (self.invite.clone(), room_open) {
-            (Some(invite), true) => shell.child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .bg(palette.app)
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .px(space(6.))
-                            .py(space(10.))
-                            .border_b_1()
-                            .border_color(palette.border_subtle)
-                            .child(back_button("invite-back", palette).on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.back_to_rooms(cx))))),
-                    )
-                    .child(div().flex_1().min_h_0().flex().child(invite)),
+        // (Stretched, not centred as h_flex has it: the columns run top to bottom.)
+        let screen = h_flex().items_stretch().flex_1().min_w_0().mt(-top).mb(-bottom);
+        let screen = match (self.invite.clone(), room_open) {
+            (Some(invite), true) => screen.child(
+                column(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .bg(palette.app)
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .px(space(6.))
+                                .py(space(10.))
+                                .border_b_1()
+                                .border_color(palette.border_subtle)
+                                .child(back_button("invite-back", palette).on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.back_to_rooms(cx))))),
+                        )
+                        .child(div().flex_1().min_h_0().flex().child(invite))
+                        .into_any_element(),
+                    div().bg(palette.app),
+                    div().bg(palette.app),
+                )
+                .flex_1()
+                .min_w_0(),
             ),
-            (None, true) => shell.child(self.room_pane(palette, cx)),
-            _ => shell.child(self.rail(palette, cx)).child(self.room_list(palette, cx)),
-        }
+            (None, true) => screen.child(column(self.room_pane(palette, cx).into_any_element(), header_strip(), div().bg(palette.app)).flex_1().min_w_0()),
+            _ => screen
+                .child(column(self.rail(palette, cx).into_any_element(), div().bg(palette.card).border_r_1().border_color(palette.border_subtle), div().bg(palette.card).border_r_1().border_color(palette.border_subtle)).flex_none())
+                .child(column(self.room_list(palette, cx).into_any_element(), div().bg(palette.card), div().bg(palette.inset)).flex_1().min_w_0()),
+        };
+        shell.items_stretch().child(screen)
     }
 }
 
@@ -3025,7 +3053,7 @@ impl Render for Shell {
             .on_drop(cx.listener(|this, _: &voice::ResizedCallPip, _, cx| {
                 this.store.update(cx, |s, cx| s.end_call_pip_resize(cx));
             }))
-            .map(|d| self.screens(d, &palette, cx))
+            .map(|d| self.screens(d, &palette, window, cx))
             .relative()
             .children(voice::floating(&self.store, &palette, window, cx))
             .children(voice::fullscreen(&self.store, &palette, window, cx))
