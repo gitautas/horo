@@ -294,6 +294,8 @@ fn format(mime: &str) -> Option<ImageFormat> {
         "image/jpeg" => ImageFormat::Jpeg,
         "image/gif" => ImageFormat::Gif,
         "image/webp" => ImageFormat::Webp,
+        "image/tiff" => ImageFormat::Tiff,
+        "image/bmp" => ImageFormat::Bmp,
         _ => return None,
     })
 }

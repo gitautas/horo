@@ -228,6 +228,10 @@ fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
         [0xFF, 0xD8, 0xFF, ..] => Some("image/jpeg"),
         [b'G', b'I', b'F', b'8', ..] => Some("image/gif"),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
+        // macOS screenshots and Preview exports, dragged in as they are.
+        [b'I', b'I', 0x2A, 0x00, ..] | [b'M', b'M', 0x00, 0x2A, ..] => Some("image/tiff"),
+        // "BM", then the file size and four reserved bytes that are always zero.
+        [b'B', b'M', _, _, _, _, 0, 0, 0, 0, ..] => Some("image/bmp"),
         [0x00, 0x00, 0x00, _, b'f', b't', b'y', b'p', ..] => Some("video/mp4"),
         [b'O', b'g', b'g', b'S', ..] => Some("audio/ogg"),
         [b'I', b'D', b'3', ..] | [0xFF, 0xFB, ..] => Some("audio/mpeg"),
@@ -428,6 +432,10 @@ mod tests {
     fn sniffs_only_formats_we_render_inline() {
         assert_eq!(sniff_mime(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0]), Some("image/png"));
         assert_eq!(sniff_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(sniff_mime(&[b'I', b'I', 0x2A, 0x00, 8, 0, 0, 0]), Some("image/tiff"));
+        assert_eq!(sniff_mime(&[b'M', b'M', 0x00, 0x2A, 0, 0, 0, 8]), Some("image/tiff"));
+        assert_eq!(sniff_mime(&[b'B', b'M', 0x3A, 0, 0, 0, 0, 0, 0, 0, 0x36, 0]), Some("image/bmp"));
+        assert_eq!(sniff_mime(b"BMW is a car maker"), None);
         // SVG can carry script, so it must never be served as a renderable image.
         assert_eq!(sniff_mime(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"), None);
         assert_eq!(sniff_mime(b"whatever this is"), None);
