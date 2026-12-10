@@ -26,6 +26,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=HORO_SYSTEM_VPX");
     println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    println!("cargo:rerun-if-env-changed=IPHONEOS_DEPLOYMENT_TARGET");
     if env::var_os("CARGO_FEATURE_MEDIA").is_none() {
         return;
     }
@@ -176,7 +177,10 @@ fn vpx_target(target: &str) -> &'static str {
     match target {
         "aarch64-apple-darwin" => "arm64-darwin20-gcc",
         "x86_64-apple-darwin" => "x86_64-darwin20-gcc",
-        "aarch64-apple-ios" => "arm64-darwin-gcc",
+        // libvpx has no Apple-silicon simulator target: the device's, with
+        // the simulator's SDK and triple swapped in (see `build`).
+        "aarch64-apple-ios" | "aarch64-apple-ios-sim" => "arm64-darwin-gcc",
+        "x86_64-apple-ios" => "x86_64-iphonesimulator-gcc",
         "aarch64-unknown-linux-gnu" => "arm64-linux-gcc",
         "x86_64-unknown-linux-gnu" => "x86_64-linux-gcc",
         "aarch64-linux-android" => "arm64-android-gcc",
@@ -193,6 +197,27 @@ fn build(source: &Path, out: &Path, target: &str) {
         // What the app supports, not what this Mac runs.
         let min = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".into());
         cflags.push(format!("-mmacosx-version-min={min}"));
+    }
+    // libvpx's configure asks for iOS 7; ask for what the Rust side is built
+    // for (rustc's own defaults unless IPHONEOS_DEPLOYMENT_TARGET says), so
+    // the linker doesn't warn that the library wants a newer iOS than the app.
+    let mut ldflags = Vec::new();
+    if target.contains("-apple-ios") {
+        let simulator = target.ends_with("-sim") || target.starts_with("x86_64");
+        let min = env::var("IPHONEOS_DEPLOYMENT_TARGET").unwrap_or_else(|_| if target == "aarch64-apple-ios-sim" { "14.0" } else { "10.0" }.into());
+        if target == "aarch64-apple-ios-sim" {
+            // Later flags win: the simulator's triple and SDK over the
+            // device's that configure puts first. Its flag checks run with
+            // -Werror, so say the override is meant.
+            let sdk = xcrun_sdk_path("iphonesimulator");
+            let flags = ["-Wno-overriding-option".to_owned(), format!("-target arm64-apple-ios{min}-simulator"), format!("-isysroot {sdk}")];
+            cflags.extend(flags.iter().cloned());
+            ldflags.extend(flags);
+        } else if simulator {
+            cflags.push(format!("-mios-simulator-version-min={min}"));
+        } else {
+            cflags.push(format!("-miphoneos-version-min={min}"));
+        }
     }
 
     let mut configure = Command::new(source.join("configure"));
@@ -219,10 +244,23 @@ fn build(source: &Path, out: &Path, target: &str) {
     if target.starts_with("x86_64") {
         configure.arg("--as=nasm");
     }
+    if !ldflags.is_empty() {
+        // configure's link checks; the library itself is only archived.
+        configure.env("LDFLAGS", ldflags.join(" "));
+    }
     run(&mut configure, "configuring libvpx");
 
     let jobs = env::var("NUM_JOBS").unwrap_or_else(|_| "4".into());
     run(Command::new("make").current_dir(out).arg(format!("-j{jobs}")).arg("libvpx.a"), "building libvpx");
+}
+
+/// The path of an Xcode SDK (`iphoneos`, `iphonesimulator`).
+fn xcrun_sdk_path(sdk: &str) -> String {
+    let output = Command::new("xcrun").args(["--sdk", sdk, "--show-sdk-path"]).output().unwrap_or_else(|e| panic!("finding the {sdk} SDK: {e}"));
+    if !output.status.success() {
+        panic!("finding the {sdk} SDK failed (is Xcode installed?):\n{}", String::from_utf8_lossy(&output.stderr));
+    }
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
 }
 
 fn run(command: &mut Command, what: &str) {
