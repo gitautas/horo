@@ -1,31 +1,16 @@
-## What's new in v0.12.52
+## What's new in v0.12.53
 
-The last few releases didn't finish building, so this is the first update
-since v0.12.48. It includes everything below.
+### Much less disk activity
 
-### Sharper webcams on Linux
+horo no longer writes to disk constantly while it sits open. Before, an
+idle horo wrote close to 1 MB every second (several GB a day) to its local
+database, which could make the whole computer sluggish, especially on
+Linux. It now writes only when something actually changes.
 
-Webcams on Linux now send 720p video at their full frame rate. Before,
-many cameras were stuck at a low resolution or a choppy frame rate.
+### Smoother video
 
-### Categories in spaces
-
-Spaces can now group their rooms under headings, the way servers do on
-Discord. Make one from the **+** next to the space name (choose
-**category**) or the space's right-click menu, then drag rooms around to
-file and order them. Everyone in the space sees the same categories in
-horo, and a change you make shows up right away on your other devices.
-
-### Device verification reminder
-
-The "this device isn't verified yet" notice is smaller and now has a close
-button. Dismissing it hides it until you restart horo or switch accounts.
-The "new device wants in" prompt got the same more compact look.
-
-### Smaller fixes
-
-- The floating call window only appears for calls with video.
-- The make-a-room dialog no longer offers "space" as a room kind.
+Video in calls is redrawn only when a new picture arrives, so watching
+video uses less CPU.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
