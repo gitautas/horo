@@ -4,9 +4,11 @@ Status: draft, 2026-11-18. Baseline: v0.11.0 (`9ebf79b`).
 
 ## Where it stands (2026-11-27)
 
-**Decided: desktop only for now.** gpui has no phone story (D1's spike never
-ran), so the iOS and Android builds stop with the Tauri app rather than keep
-it alive. The gpui desktop app (`apps/desktop` over `crates/horo-ui`) is at
+**Decided: desktop first, then iOS on gpui.** The iOS and Android builds
+stopped with the Tauri app. The phone spike (spike 1 in
+[docs/spikes/gpui-mobile.md](spikes/gpui-mobile.md)) has since run horo's
+chat screen on a real iPhone, on Zed's own iOS backend, so iOS comes back on
+gpui (Phase 5); Android is still untested. The gpui desktop app (`apps/desktop` over `crates/horo-ui`) is at
 feature parity with the WebView app as far as a code audit shows: every
 surface in §5 has a gpui view, and every Tauri command it lacks is either
 WebView-only (`webrtc_diagnosis`), phone-only (photos, haptics), served by
@@ -102,7 +104,7 @@ current look, including the fonts and Phosphor icons), and a web build.
 
 | # | Decision | Recommendation | Why |
 |---|----------|----------------|-----|
-| D1 | Mobile UI | gpui on desktop now; mobile via a `gpui-mobile` fork, gated by a spike (Phase 0) | Zed's gpui is desktop-only. Mobile exists only as community forks (wgpu on Metal/Vulkan) of varying maturity. This is the single largest risk in the plan. |
+| D1 | Mobile UI | gpui everywhere. iOS uses Zed's own `gpui_ios` backend (published as `gpui-pre-ios`); Android still to be decided | The [phone spike](spikes/gpui-mobile.md) ran horo's chat screen on a real iPhone, passing all eight checks after a small gpui-component fix (`spikes/gpui-mobile/ios/gpui-base-ios.patch`). Android (likely the `gpui-pre-mobile` crate) is untested and is now the main open risk. |
 | D2 | Widget kit | `gpui-component` (longbridge) for inputs, lists, popovers, dialogs, then own components on top | Writing a text input with IME, selection and undo from scratch is months of work. |
 | D3 | RTC transport | `str0m` (sans-I/O WebRTC) behind our own `MediaEngine` trait | Pure Rust, no libwebrtc, no threads of its own, builds for every target. The trait leaves the LiveKit Rust SDK (libwebrtc, what Zed uses) as a fallback if str0m blocks us. |
 | D4 | SFU | Stay on LiveKit, implement its signal protocol ourselves | Required for Element Call interop; the protocol is public protobuf over WSS (`livekit-protocol` crate has the types). |
@@ -300,6 +302,10 @@ for sequencing, not commitments.
 
 Throwaway code; answer the questions that could sink the plan.
 
+Status: (1) passed on iOS and (5) passed, see
+[spikes/gpui-mobile.md](spikes/gpui-mobile.md); Android in (1) was never run.
+(2)–(4) were settled by building the desktop app itself.
+
 1. **gpui on phones.** Pick a `gpui-mobile` fork, run a scrolling list + text
    input on a real iPhone and Android device. Check: IME and soft keyboard,
    safe areas, touch scrolling with momentum, lifecycle, frame rate. Exit:
@@ -382,7 +388,7 @@ widest error bars.
 
 | Risk | Likelihood | Impact | Mitigation |
 |------|-----------|--------|-----------|
-| gpui mobile forks immature (input, keyboard, a11y, lifecycle) | High | High | Phase 0 gate; Tauri-mobile fallback over `horo-core`; upstream fixes to the fork we pick. |
+| gpui on phones immature (input, keyboard, a11y, lifecycle) | Medium (iOS) / High (Android) | High | iOS passed its spike on Zed's `gpui_ios`; upstream the gpui-base input fix. Android still needs its spike. |
 | gpui API churn (it is pre-1.0 and versioned with Zed) | High | Medium | Pin a git rev; bump deliberately once a month. |
 | Call quality worse than libwebrtc (jitter buffer, BWE, AEC) | Medium | High | Netem test matrix from Phase 2; APM for processing; LiveKit SDK fallback behind `MediaEngine`. |
 | LiveKit protocol changes | Low | Medium | Pin protocol version; CI against pinned and latest `livekit-server`. |

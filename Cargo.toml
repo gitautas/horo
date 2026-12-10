@@ -4,7 +4,7 @@
 # media), `horo-ui` is the gpui interface, and `apps/desktop` is the binary.
 [workspace]
 resolver = "3"
-members = ["crates/*", "apps/*"]
+members = ["crates/*", "apps/*", "spikes/*"]
 
 [workspace.package]
 version = "0.12.53"

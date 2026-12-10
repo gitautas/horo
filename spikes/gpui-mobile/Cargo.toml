@@ -1,0 +1,25 @@
+[package]
+name = "spike-gpui-mobile"
+description = "Phase 0 spike 1: horo's chat screen in gpui on a phone"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "mobile"
+path = "src/main.rs"
+
+# iOS only: on any other target this is an empty binary, so a workspace build
+# on the desktop compiles nothing extra and gpui_platform's runtime_shaders
+# never reaches the desktop app through feature unification.
+[target.'cfg(target_os = "ios")'.dependencies]
+gpui.workspace = true
+# runtime_shaders: Xcode 27 ships without the offline Metal compiler.
+gpui_platform = { workspace = true, features = ["runtime_shaders"] }
+gpui-component = "0.10"
+gpui_ios = { package = "gpui-pre-ios", version = "=0.3.12" }
+objc2 = "0.6"
+objc2-foundation = "0.3.2"
+objc2-audio-toolbox = { version = "0.3.2", features = ["AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnitProperties", "objc2-core-audio-types"] }
+objc2-core-audio-types = { version = "0.3.2", features = ["CoreAudioBaseTypes"] }
+objc2-avf-audio = { version = "0.3.2", features = ["AVAudioSession", "AVAudioSessionTypes"] }

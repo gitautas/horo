@@ -1,0 +1,33 @@
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -4646,6 +4646,12 @@
+ }
+ 
+ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
++    /// The document's length for the platform's text input. UIKit will not
++    /// make an input first responder (so no keyboard, no typing) without it.
++    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
++        Some(self.offset_to_utf16(self.text.len()))
++    }
++
+     fn text_for_range(
+         &mut self,
+         range_utf16: Range<usize>,
+@@ -4740,6 +4746,17 @@
+         if !self.is_editable() {
+             return;
+         }
++        // A software keyboard's return key arrives as inserted text, not as an
++        // Enter keystroke. Where Enter submits, it must submit here too.
++        if new_text == "\n"
++            && self.submit_on_enter
++            && self.ime_marked_range.is_none()
++            && !self.replaying_history
++        {
++            self.undo_manager.break_transaction_coalescing();
++            cx.emit(InputEvent::PressEnter { secondary: false, shift: false });
++            return;
++        }
+         let selection_before = *self.active_selection();
+         // Committing a composition ends the transaction it opened, whether or
+         // not the platform follows up with `unmark_text`.
