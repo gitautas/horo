@@ -76,10 +76,10 @@ pub struct Shell {
     search: Entity<InputState>,
     filter: Filter,
     filters_open: bool,
-    /// A phone's swipe back from the open room, while it's under way: how
-    /// far the room has been pulled toward the right edge, 0 to 1.
+    /// A phone's swipe back from the open room, while it's under way or
+    /// gliding to rest after it.
     #[cfg(not(desktop))]
-    swiping_back: Option<f32>,
+    swiping_back: Option<Swipe>,
     /// Rooms in the open space's hierarchy (for listing unjoined channels),
     /// keyed by `(space_id, children_snapshot)`.
     space_hierarchy: Option<(String, Vec<String>, Vec<PublicRoom>)>,
@@ -2840,17 +2840,55 @@ impl Shell {
         // step of it to where the finger started, so the screen (which stays
         // put) takes it, not the room (which moves with the finger).
         let screen = screen.on_back_gesture(cx.listener(|this, event: &gpui::BackGestureEvent, _, cx| {
-            match event.phase {
-                gpui::BackGesturePhase::Started | gpui::BackGesturePhase::Progressed => this.swiping_back = Some(event.progress.clamp(0., 1.)),
-                gpui::BackGesturePhase::Committed => {
-                    this.swiping_back = None;
-                    this.store.update(cx, |s, cx| s.back_to_rooms(cx));
+            let back = match event.phase {
+                gpui::BackGesturePhase::Started | gpui::BackGesturePhase::Progressed => {
+                    this.swiping_back = Some(Swipe::Following(event.progress.clamp(0., 1.)));
+                    cx.notify();
+                    return;
                 }
-                gpui::BackGesturePhase::Cancelled => this.swiping_back = None,
-            }
+                gpui::BackGesturePhase::Committed => true,
+                gpui::BackGesturePhase::Cancelled => false,
+            };
+            // Let go: the room glides the rest of the way, off to the right
+            // or back into place, and only then is the room closed.
+            let from = match this.swiping_back {
+                Some(Swipe::Following(p)) => p,
+                _ => event.progress.clamp(0., 1.),
+            };
+            let to = if back { 1. } else { 0. };
+            let length = std::time::Duration::from_secs_f32((0.3 * (to - from).abs()).max(0.1));
+            let start = std::time::Instant::now();
+            this.swiping_back = Some(Swipe::Settling { from, to, start, length });
             cx.notify();
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(length).await;
+                this.update(cx, |this, cx| {
+                    // (Unless another swipe took over in the meantime.)
+                    if !matches!(this.swiping_back, Some(Swipe::Settling { start: s, .. }) if s == start) {
+                        return;
+                    }
+                    this.swiping_back = None;
+                    if back {
+                        this.store.update(cx, |s, cx| s.back_to_rooms(cx));
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
         }));
-        let screen = match self.swiping_back {
+        let progress = self.swiping_back.map(|swipe| match swipe {
+            Swipe::Following(p) => p,
+            Swipe::Settling { from, to, start, length } => {
+                let t = (start.elapsed().as_secs_f32() / length.as_secs_f32()).min(1.);
+                if t < 1. {
+                    window.request_animation_frame();
+                }
+                // Fast at first, easing into place, as iOS's own does.
+                from + (to - from) * (1. - (1. - t).powi(3))
+            }
+        });
+        let screen = match progress {
             // Mid-swipe, the rooms are underneath, a little dimmed, and the
             // room is pulled across them with its shadow on their side.
             Some(progress) => {
@@ -3637,3 +3675,12 @@ mod tests {
     }
 }
 
+/// Where a phone's swipe back is: following the finger (how far the room has
+/// been pulled toward the right edge, 0 to 1), or, let go, gliding from where
+/// the finger left it to off the screen (1) or back into place (0).
+#[cfg(not(desktop))]
+#[derive(Clone, Copy)]
+enum Swipe {
+    Following(f32),
+    Settling { from: f32, to: f32, start: std::time::Instant, length: std::time::Duration },
+}
