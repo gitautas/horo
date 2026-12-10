@@ -128,6 +128,25 @@ pub fn stamp(timestamp_ms: u64, now: chrono::DateTime<chrono::Local>) -> String 
     }
 }
 
+/// How long ago, as a phone's room list shows it (as Discord's): "now",
+/// then minutes, hours, days, months and years ("5m", "2h", "18d", "3mo",
+/// "2y"). Nothing for no time.
+pub fn ago(timestamp_ms: u64, now_ms: u64) -> String {
+    if timestamp_ms == 0 {
+        return String::new();
+    }
+    let minutes = now_ms.saturating_sub(timestamp_ms) / 60_000;
+    let (hours, days) = (minutes / 60, minutes / (60 * 24));
+    match () {
+        _ if minutes < 1 => "now".into(),
+        _ if hours < 1 => format!("{minutes}m"),
+        _ if days < 1 => format!("{hours}h"),
+        _ if days < 30 => format!("{days}d"),
+        _ if days < 365 => format!("{}mo", days / 30),
+        _ => format!("{}y", days / 365),
+    }
+}
+
 /// A section of the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Section {
@@ -162,6 +181,27 @@ pub fn group<'r>(rooms: Vec<&'r RoomSummary>, order: &[String]) -> Vec<(Section,
         .into_iter()
         .filter(|(_, rooms)| !rooms.is_empty())
         .collect()
+}
+
+/// A phone's list outside any space, as Discord's: invites on top under
+/// their heading (a question waiting on you), then everyone and every room
+/// in one run with no heading, newest first.
+#[cfg_attr(desktop, allow(dead_code))]
+pub fn recent<'r, 'h>(sections: Vec<(Section, Vec<&'r RoomSummary>, Vec<&'h PublicRoom>)>) -> Vec<Group<'r, 'h>> {
+    let mut out = Vec::new();
+    let mut rest: Vec<&RoomSummary> = Vec::new();
+    for (section, rooms, _) in sections {
+        match section {
+            Section::Invites => out.push(Group { title: Some(section.title(false).to_owned()), kind: GroupKind::Fixed, rooms, unjoined: Vec::new() }),
+            _ => rest.extend(rooms),
+        }
+    }
+    let when = |r: &RoomSummary| r.latest.as_ref().map_or(r.recency, |l| l.timestamp);
+    rest.sort_by(|a, b| when(b).cmp(&when(a)).then_with(|| a.name.cmp(&b.name)));
+    if !rest.is_empty() {
+        out.push(Group { title: None, kind: GroupKind::Fixed, rooms: rest, unjoined: Vec::new() });
+    }
+    out
 }
 
 /// What a run of the sidebar is, which decides what can be dropped on it.
@@ -299,6 +339,36 @@ pub fn unjoined_in_space<'a>(
 mod tests {
     use super::*;
     use horo_core::dto::LatestEvent;
+
+    #[test]
+    fn ago_counts_down_to_the_biggest_unit() {
+        let now = 1_000_000_000_000;
+        let minute = 60_000;
+        assert_eq!(ago(0, now), "");
+        assert_eq!(ago(now - 30_000, now), "now");
+        assert_eq!(ago(now - 5 * minute, now), "5m");
+        assert_eq!(ago(now - 2 * 60 * minute, now), "2h");
+        assert_eq!(ago(now - 18 * 24 * 60 * minute, now), "18d");
+        assert_eq!(ago(now - 95 * 24 * 60 * minute, now), "3mo");
+        assert_eq!(ago(now - 800 * 24 * 60 * minute, now), "2y");
+        // A clock a little behind the server's isn't the future.
+        assert_eq!(ago(now + minute, now), "now");
+    }
+
+    #[test]
+    fn recent_puts_invites_on_top_then_everything_newest_first() {
+        let latest = |at: u64| Some(LatestEvent { sender: "@a:x".into(), sender_name: None, body: "hi".into(), timestamp: at });
+        let invite = RoomSummary { membership: RoomMembership::Invited, ..room("!i", "invite") };
+        let dm = RoomSummary { is_direct: true, latest: latest(10), ..room("!d", "dm") };
+        let group = RoomSummary { latest: latest(20), ..room("!g", "group") };
+        let quiet = RoomSummary { recency: 5, ..room("!q", "quiet") };
+        let sections = super::group(vec![&invite, &dm, &group, &quiet], &[]).into_iter().map(|(s, r)| (s, r, Vec::new())).collect();
+        let groups = recent(sections);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].title.as_deref(), Some("invites"));
+        assert_eq!(groups[1].title, None);
+        assert_eq!(groups[1].ids(), ["!g", "!d", "!q"]);
+    }
 
     fn room(id: &str, name: &str) -> RoomSummary {
         RoomSummary {

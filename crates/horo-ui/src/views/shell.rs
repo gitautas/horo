@@ -550,6 +550,7 @@ impl Shell {
         }
         let active_tab = self.inbox_tab;
         let bookmarks = self.store.read(cx).prefs.bookmarks.clone();
+        let me = self.store.read(cx).own_user_id().map(str::to_owned);
         let rooms: Vec<RoomSummary> = self
             .store
             .read(cx)
@@ -668,7 +669,7 @@ impl Shell {
                     let preview = if r.membership == RoomMembership::Invited {
                         "invited you to join".to_owned()
                     } else {
-                        preview_for(&r).replace('\n', " ")
+                        preview_for(&r, me.as_deref()).replace('\n', " ")
                     };
                     let badge = if r.membership == RoomMembership::Invited {
                         Some(("invite".to_owned(), palette.accent))
@@ -1718,8 +1719,31 @@ impl Shell {
         let id = room.id.clone();
         let voice = room.is_video_room && room.membership == horo_core::dto::RoomMembership::Joined;
         let accent = accent_for(&room.id);
-        let preview = preview_for(room);
-        let stamp = rooms::stamp(room.latest.as_ref().map_or(0, |l| l.timestamp), chrono::Local::now());
+        let me = self.store.read(cx).own_user_id().map(str::to_owned);
+        let preview = Some(preview_for(room, me.as_deref()));
+        let when = room.latest.as_ref().map_or(0, |l| l.timestamp);
+        #[cfg(desktop)]
+        let stamp = rooms::stamp(when, chrono::Local::now());
+        // A phone's says how long ago, and a room with nothing to show says
+        // what it is (a voice room, its topic) or nothing, rather than "no
+        // messages yet" down the list: often there are some, but encrypted
+        // ones this device can't read yet.
+        #[cfg(not(desktop))]
+        let stamp = rooms::ago(when, chrono::Utc::now().timestamp_millis().max(0) as u64);
+        #[cfg(not(desktop))]
+        let preview = match &room.latest {
+            None if room.membership != horo_core::dto::RoomMembership::Invited => {
+                if room.is_video_room {
+                    Some(match room.call_participants.len() {
+                        0 => "voice room".to_owned(),
+                        n => format!("{n} in the call"),
+                    })
+                } else {
+                    room.topic.clone()
+                }
+            }
+            _ => preview,
+        };
 
         // The face, with what kind of room it is in one corner and the
         // person's dot (or a live call, the more urgent) in the other.
@@ -1832,22 +1856,29 @@ impl Shell {
             })
             .when(!selected, |row| row.hover(|row| row.bg(Hsla { a: 0.05, ..palette.text })))
             .child(face)
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(name)
-                    .child(div().mt(zpx(1.)).truncate().text_size(text(12.)).text_color(palette.text_tertiary).child(preview.replace('\n', " "))),
-            )
-            .children(open_chat_btn)
-            .child(
-                v_flex()
-                    .flex_none()
-                    .items_end()
-                    .gap(space(4.))
-                    .child(div().font_family(palette.mono_font.clone()).text_size(text(10.)).text_color(palette.text_tertiary).child(stamp))
-                    .children(badge),
-            )
+            .map(|row| {
+                let preview = preview.map(|p| div().mt(zpx(1.)).flex_1().min_w_0().truncate().text_size(text(if cfg!(desktop) { 12. } else { 13. })).text_color(palette.text_tertiary).child(p.replace('\n', " ")));
+                if cfg!(desktop) {
+                    row.child(v_flex().flex_1().min_w_0().child(name).children(preview)).children(open_chat_btn).child(
+                        v_flex()
+                            .flex_none()
+                            .items_end()
+                            .gap(space(4.))
+                            .child(div().font_family(palette.mono_font.clone()).text_size(text(10.)).text_color(palette.text_tertiary).child(stamp))
+                            .children(badge),
+                    )
+                } else {
+                    // A phone's: when it was on the name's line, the badge on
+                    // the preview's, as Discord's.
+                    row.child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(h_flex().gap(space(8.)).child(name.flex_1()).child(div().flex_none().text_size(text(12.)).text_color(palette.text_tertiary).child(stamp)))
+                            .when(preview.is_some() || badge.is_some(), |col| col.child(h_flex().gap(space(8.)).children(preview).when(badge.is_some(), |l| l.child(div().flex_1())).children(badge))),
+                    )
+                }
+            })
             .on_mouse_down(gpui::MouseButton::Right, {
                 let room = room.clone();
                 cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -1915,7 +1946,8 @@ impl Shell {
         let open_space = store.current_space().cloned();
         let spaces = store.spaces.clone();
         let selected = store.room.clone();
-        let title = open_space.as_ref().map_or_else(|| "direct messages".to_owned(), |s| s.name.clone());
+        // (A phone's home holds group chats too, in the one list.)
+        let title = open_space.as_ref().map_or_else(|| if cfg!(desktop) { "direct messages" } else { "messages" }.to_owned(), |s| s.name.clone());
         let order = open_space.as_ref().map(|s| s.children.clone()).unwrap_or_default();
         let rooms = store.rooms.clone();
         let sync = store.sync;
@@ -1954,7 +1986,9 @@ impl Shell {
             }
         };
         let browsing = search.trim().is_empty() && self.filter == Filter::All;
-        let groups = rooms::arrange(sections, &layout, open_space.is_some(), browsing);
+        // A phone's home is one list, newest first, as Discord's; a space
+        // keeps its rooms where they're put.
+        let groups = if cfg!(desktop) || open_space.is_some() { rooms::arrange(sections, &layout, open_space.is_some(), browsing) } else { rooms::recent(sections) };
         let space_id = open_space.as_ref().map(|s| s.id.clone()).unwrap_or_default();
         // Rooms move by dragging only while the whole list is showing: a
         // drop into a filtered list would have to guess where hidden rooms go.
@@ -3676,14 +3710,17 @@ fn channel_badge(video: bool, size: f32, ring: Hsla, palette: &Palette) -> impl 
 }
 
 /// The preview line, as `previewFor`.
-fn preview_for(room: &RoomSummary) -> String {
+fn preview_for(room: &RoomSummary, me: Option<&str>) -> String {
     if room.membership == horo_core::dto::RoomMembership::Invited {
         return "invited you~".into();
     }
     match &room.latest {
         None => room.topic.clone().unwrap_or_else(|| "no messages yet".into()),
         Some(latest) => {
-            if room.is_direct {
+            // Your own last word says so, as Discord's "You:".
+            if me == Some(latest.sender.as_str()) {
+                format!("you: {}", latest.body)
+            } else if room.is_direct {
                 latest.body.clone()
             } else {
                 let who = latest.sender_name.clone().unwrap_or_else(|| latest.sender.trim_start_matches('@').split(':').next().unwrap_or_default().to_owned());
