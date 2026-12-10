@@ -202,6 +202,7 @@ type OnClick = Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'sta
 
 /// A compact notice: title (with an optional close button), a line of text,
 /// and its buttons underneath so a narrow pane doesn't squeeze the text.
+#[cfg(desktop)]
 fn strip(palette: &Palette, on_close: Option<OnClick>, title: &str, text: String, buttons: Vec<AnyElement>) -> AnyElement {
     v_flex()
         .mx_3()
@@ -223,6 +224,53 @@ fn strip(palette: &Palette, on_close: Option<OnClick>, title: &str, text: String
         )
         .child(div().text_xs().text_color(palette.text_secondary).child(text))
         .child(h_flex().mt_1().gap_2().flex_wrap().children(buttons))
+        .into_any_element()
+}
+
+/// A phone's notice: part of the screen rather than a card over it, the
+/// width of the screen under the room's header, as iOS's own "finish setting
+/// up" notices are, with a close button a finger can hit.
+#[cfg(not(desktop))]
+fn strip(palette: &Palette, on_close: Option<OnClick>, title: &str, text: String, buttons: Vec<AnyElement>) -> AnyElement {
+    use gpui::StatefulInteractiveElement;
+    h_flex()
+        .flex_none()
+        .items_start()
+        .gap(zpx(12.))
+        .pl(zpx(16.))
+        .pr(zpx(if on_close.is_some() { 6. } else { 16. }))
+        .py(zpx(12.))
+        .bg(palette.raised)
+        .border_b_1()
+        .border_color(palette.border_subtle)
+        .child(crate::views::voice::icon("icons/shield-alert.svg").mt(zpx(2.)).size(zpx(20.)).flex_none().text_color(palette.accent))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(zpx(2.))
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(SharedString::from(title.to_owned())))
+                .child(div().text_xs().line_height(gpui::relative(1.4)).text_color(palette.text_secondary).child(text))
+                .child(h_flex().mt(zpx(8.)).gap_2().flex_wrap().children(buttons)),
+        )
+        .when_some(on_close, |row, on_close| {
+            row.child(
+                div()
+                    .id("banner-close")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(zpx(36.))
+                    .mt(zpx(-8.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_color(palette.text_tertiary)
+                    .active(|d| d.bg(palette.border_subtle))
+                    .child(gpui_component::Icon::new(IconName::Close).size(zpx(16.)))
+                    .on_click(on_close),
+            )
+        })
         .into_any_element()
 }
 
