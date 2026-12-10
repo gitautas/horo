@@ -17,7 +17,7 @@ use crate::{
     store::Store,
     theme::{Palette, corner, space, text, zpx},
     views::{
-        avatar::avatar,
+        avatar::{avatar, avatar_of},
         verification::scrim,
         voice,
     },
@@ -200,7 +200,7 @@ impl Render for QuickSwitcher {
                 let (icon_el, title, subtitle, unread) = match &entry {
                     Entry::Room { id, name, avatar_url, is_direct, is_voice, space_name, unread, .. } => {
                         let leading = if *is_direct {
-                            avatar(id, name, avatar_url.as_deref(), zpx(24.), cx).into_any_element()
+                            avatar_of(true, id, name, avatar_url.as_deref(), zpx(24.), cx).into_any_element()
                         } else if *is_voice {
                             div()
                                 .size(zpx(24.))

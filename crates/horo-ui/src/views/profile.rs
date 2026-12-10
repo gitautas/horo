@@ -29,7 +29,7 @@ use crate::{
     presence,
     store::{ProfileTarget, SettingsSection, Store},
     theme::Palette,
-    views::avatar::{avatar, presence_dot},
+    views::avatar::{avatar, profile_face},
 };
 
 const WIDTH: f32 = 320.;
@@ -216,13 +216,7 @@ impl ProfileCard {
         };
         let mxc = profile.as_ref().and_then(|p| p.avatar_url.clone()).or_else(|| self.target.avatar_hint.clone());
         let picture = avatar(&user, name, mxc.as_deref(), zpx(FACE), cx);
-        let face = div()
-            .relative()
-            .p(zpx(3.))
-            .rounded(zpx(FACE / 3. + 3.))
-            .bg(palette.card)
-            .child(picture)
-            .children(shown.map(|s| presence_dot(s, zpx(16.), palette.card, palette)));
+        let face = profile_face(picture, FACE, shown, palette.card, palette);
 
         v_flex()
             .child(cover)

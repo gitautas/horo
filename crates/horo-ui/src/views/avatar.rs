@@ -1,11 +1,14 @@
-//! Avatars as ui.tsx's `Avatar` draws them: a rounded square with an ink
+//! Avatars as ui.tsx's `Avatar` draws them: a rounded square (on a phone, a
+//! circle for a person, which tells them from rooms at a glance) with an ink
 //! border, the picture once it has loaded, otherwise a two-letter monogram
 //! on one of the theme's four accents, picked by the id (the same hash as
 //! `accentFor`, so a room is the same colour in both apps).
 
 use gpui::{AnyElement, App, Div, Hsla, Pixels, div, img, prelude::*, rgb};
 
-use crate::{media::Media, presence::Shown, theme::Palette};
+use horo_core::dto::RoomSummary;
+
+use crate::{media::Media, presence::Shown, theme::{Palette, zpx}};
 
 /// FNV-1a over UTF-16 code units, as `hash` in src/lib/display.ts.
 fn hash(input: &str) -> u32 {
@@ -40,20 +43,24 @@ pub fn initials(name: &str) -> String {
     }
 }
 
-/// The corner for a tile `size` across: `round(size * 0.36)`, scaled.
-fn corner(size: Pixels) -> Pixels {
+/// The corner for a tile `size` across: `round(size * 0.36)`, scaled; on a
+/// phone, a `person`'s is a circle.
+fn corner(size: Pixels, person: bool) -> Pixels {
+    if person && cfg!(not(desktop)) {
+        return size / 2.;
+    }
     gpui::px((f32::from(size) * 0.36).round() * crate::theme::radius_scale())
 }
 
 /// The monogram tile.
-pub fn monogram(id: &str, name: &str, size: Pixels, ink: Hsla, border: Hsla) -> Div {
+fn monogram(id: &str, name: &str, size: Pixels, person: bool, ink: Hsla, border: Hsla) -> Div {
     div()
         .size(size)
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .rounded(corner(size))
+        .rounded(corner(size, person))
         .border_2()
         .border_color(border)
         .bg(accent_for(id))
@@ -65,7 +72,20 @@ pub fn monogram(id: &str, name: &str, size: Pixels, ink: Hsla, border: Hsla) -> 
 
 /// `size` across: `mxc`'s picture if it's loaded, the monogram until then
 /// (and for good, when there's no picture or it won't load).
+///
+/// A user's id makes it a person's; a DM goes by its room's id, so it needs
+/// [`room_avatar`] or [`avatar_of`].
 pub fn avatar(id: &str, name: &str, mxc: Option<&str>, size: Pixels, cx: &mut App) -> AnyElement {
+    avatar_of(id.starts_with('@'), id, name, mxc, size, cx)
+}
+
+/// A room's avatar: a DM's is the person it's with.
+pub fn room_avatar(room: &RoomSummary, size: Pixels, cx: &mut App) -> AnyElement {
+    avatar_of(room.is_direct, &room.id, &room.name, room.avatar_url.as_deref(), size, cx)
+}
+
+/// [`avatar`], saying whether it's a person's.
+pub fn avatar_of(person: bool, id: &str, name: &str, mxc: Option<&str>, size: Pixels, cx: &mut App) -> AnyElement {
     let palette = cx.global::<Palette>().clone();
     // Twice the size it's drawn at, for Retina screens.
     let pixels = (f32::from(size) * 2.0).round() as u32;
@@ -73,7 +93,7 @@ pub fn avatar(id: &str, name: &str, mxc: Option<&str>, size: Pixels, cx: &mut Ap
         Some(image) => div()
             .size(size)
             .flex_none()
-            .rounded(corner(size))
+            .rounded(corner(size, person))
             .border_2()
             .border_color(palette.app)
             .bg(palette.card)
@@ -82,9 +102,9 @@ pub fn avatar(id: &str, name: &str, mxc: Option<&str>, size: Pixels, cx: &mut Ap
             // takes the photo's aspect ratio, and taffy makes a box at least
             // width ÷ ratio tall whatever its height, so a portrait photo
             // grew out of the frame. Cover still crops by the photo's shape.
-            .child(img(image).size(size - gpui::px(4.)).aspect_square().rounded(corner(size) - gpui::px(2.)).object_fit(gpui::ObjectFit::Cover))
+            .child(img(image).size(size - gpui::px(4.)).aspect_square().rounded(corner(size, person) - gpui::px(2.)).object_fit(gpui::ObjectFit::Cover))
             .into_any_element(),
-        None => monogram(id, name, size, palette.text_on_accent, palette.app).into_any_element(),
+        None => monogram(id, name, size, person, palette.text_on_accent, palette.app).into_any_element(),
     }
 }
 
@@ -97,7 +117,7 @@ pub fn speaking_ring(face: AnyElement, size: Pixels, speaking: bool, palette: &P
     div()
         .flex_none()
         .p(gap)
-        .rounded(corner(size) + gap + width)
+        .rounded(corner(size, true) + gap + width)
         .border_2()
         .border_color(if speaking { palette.online } else { gpui::transparent_black() })
         .child(face)
@@ -117,6 +137,21 @@ pub fn presence_dot(shown: Shown, size: Pixels, ring: Hsla, palette: &Palette) -
 /// An avatar with its presence dot, when there's one to show.
 pub fn with_presence(face: AnyElement, shown: Option<Shown>, ring: Hsla, palette: &Palette) -> AnyElement {
     div().relative().flex_none().child(face).children(shown.map(|s| presence_dot(s, gpui::px(12.), ring, palette))).into_any_element()
+}
+
+/// The picture at the top of somebody's profile, `size` across, cut out of
+/// `ring` (the colour behind it), with their presence.
+pub fn profile_face(picture: AnyElement, size: f32, shown: Option<Shown>, ring: Hsla, palette: &Palette) -> Div {
+    let corner = if cfg!(desktop) { size / 3. } else { size / 2. };
+    let dot = shown.map(|s| presence_dot(s, zpx(16.), ring, palette));
+    div()
+        .relative()
+        .p(zpx(3.))
+        .rounded(zpx(corner + 3.))
+        .bg(ring)
+        .child(picture)
+        // In the corner of the square, a dot misses the circle's edge.
+        .children(dot.map(|d| if cfg!(desktop) { d } else { d.right(zpx(5.)).bottom(zpx(5.)) }))
 }
 
 #[cfg(test)]

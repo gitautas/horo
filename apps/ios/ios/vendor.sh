@@ -9,7 +9,8 @@
 # desktop builds against the registry as it is.
 #   gpui-base     gpui-component's inputs get the iOS keyboard; its Return
 #                 submits; a masked input is a secure text field.
-#   gpui-pre      a text input can ask for secure entry.
+#   gpui-pre      a text input can ask for secure entry; what a finger rests on
+#                 draws its active style.
 #   gpui-pre-ios  UIKit hears about it (no dictation or suggestions on a
 #                 password, kept out of screen captures).
 set -euo pipefail

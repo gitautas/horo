@@ -32,7 +32,7 @@ use crate::{
     store::{Lightbox, LightboxItem, Phase, Store},
     theme::{Palette, corner, heading, label, space, text},
     views::{
-        avatar::{accent_for, avatar, presence_dot},
+        avatar::{accent_for, avatar, presence_dot, profile_face, room_avatar},
         voice::icon,
     },
 };
@@ -212,7 +212,7 @@ impl RoomInfo {
     }
 
     fn room_heading(&self, room: &RoomSummary, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        let picture = avatar(&room.id, &room.name, room.avatar_url.as_deref(), zpx(76.), cx);
+        let picture = room_avatar(room, zpx(76.), cx);
         let (store, mxc, name) = (self.store.clone(), room.avatar_url.clone(), room.name.clone());
         v_flex()
             .items_center()
@@ -271,14 +271,8 @@ impl RoomInfo {
             (shown, line)
         };
         let mxc = profile.and_then(|p| p.avatar_url.clone()).or_else(|| partner.avatar_url.clone());
-        let face = div()
-            .relative()
-            .self_start()
-            .p(zpx(3.))
-            .rounded(zpx(FACE / 3. + 3.))
-            .bg(palette.app)
-            .child(avatar(&partner.user_id, &name, mxc.as_deref(), zpx(FACE), cx))
-            .children(shown.map(|s| presence_dot(s, zpx(16.), palette.app, palette)));
+        let picture = avatar(&partner.user_id, &name, mxc.as_deref(), zpx(FACE), cx);
+        let face = profile_face(picture, FACE, shown, palette.app, palette).self_start();
         let bio = profile.and_then(|p| p.bio.clone()).filter(|b| !b.trim().is_empty());
 
         v_flex()

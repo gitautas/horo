@@ -33,7 +33,7 @@ use crate::{
     store::{Known, Store},
     theme::Palette,
     views::{
-        avatar::{avatar, speaking_ring},
+        avatar::{avatar, avatar_of, speaking_ring},
         menu,
         verification::scrim,
     },
@@ -1861,7 +1861,7 @@ pub fn ringing(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> Option
     let room = state.rooms.iter().find(|r| r.id == incoming.room_id).cloned();
     let name = room.as_ref().map(|r| r.name.clone()).unwrap_or_else(|| incoming.room_id.clone());
     let video = room.as_ref().is_some_and(|r| r.is_video_room);
-    let picture = avatar(&incoming.room_id, &name, room.as_ref().and_then(|r| r.avatar_url.as_deref()), zpx(72.), cx);
+    let picture = avatar_of(room.as_ref().is_some_and(|r| r.is_direct), &incoming.room_id, &name, room.as_ref().and_then(|r| r.avatar_url.as_deref()), zpx(72.), cx);
     let (answer, decline) = (store.clone(), store.clone());
     Some(
         scrim(palette)

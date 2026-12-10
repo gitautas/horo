@@ -22,7 +22,7 @@ use crate::{
     backend::Backend,
     store::Store,
     theme::{Palette, heading, space, text},
-    views::{avatar::avatar, modal::accent_button},
+    views::{avatar::room_avatar, modal::accent_button},
 };
 
 pub struct InvitePane {
@@ -178,7 +178,7 @@ impl Render for InvitePane {
             Some(who) => format!("{who} invited you to this {kind}"),
             None => format!("you're invited to this {kind}"),
         };
-        let face = avatar(&room.id, &room.name, room.avatar_url.as_deref(), zpx(76.), cx);
+        let face = room_avatar(&room, zpx(76.), cx);
         let busy = self.busy;
 
         let buttons = if self.asked {

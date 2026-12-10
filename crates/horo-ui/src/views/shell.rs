@@ -29,7 +29,7 @@ use crate::{
     rooms::{self, Filter, View},
     store::{Phase, SettingsSection, Store, Tone},
     theme::{Palette, corner, heading, label, space, text},
-    views::{menu, avatar::{accent_for, avatar, initials, presence_dot, with_presence}, composer::Composer, profile::{ProfileCard, same_target}, quick_switcher::{self, QuickSwitcher}, room_info::{OpenRoomSettings, RoomInfo}, room_settings::RoomSettings, space_settings::{self, SpaceSection, SpaceSettings}, invite_pane::InvitePane, invite_to_space::InviteToSpace, leave_space::LeaveSpace, category_dialog::CategoryDialog, explore::{Explore, Closed}, create_room::CreateRoom,
+    views::{menu, avatar::{accent_for, avatar, initials, presence_dot, room_avatar, with_presence}, composer::Composer, profile::{ProfileCard, same_target}, quick_switcher::{self, QuickSwitcher}, room_info::{OpenRoomSettings, RoomInfo}, room_settings::RoomSettings, space_settings::{self, SpaceSection, SpaceSettings}, invite_pane::InvitePane, invite_to_space::InviteToSpace, leave_space::LeaveSpace, category_dialog::CategoryDialog, explore::{Explore, Closed}, create_room::CreateRoom,
         settings::Settings, timeline::{Timeline, TimelineAction}, verification, lightbox, voice},
 };
 
@@ -665,7 +665,7 @@ impl Shell {
                 .gap(zpx(4.))
                 .children(rooms.into_iter().enumerate().map(|(ix, r)| {
                     let rid = r.id.clone();
-                    let face = avatar(&r.id, &r.name, r.avatar_url.as_deref(), zpx(30.), cx);
+                    let face = room_avatar(&r, zpx(30.), cx);
                     let preview = if r.membership == RoomMembership::Invited {
                         "invited you to join".to_owned()
                     } else {
@@ -1751,7 +1751,7 @@ impl Shell {
             let store = self.store.read(cx);
             presence::shown(store.presence.get(user), store.presence_supported)
         });
-        let picture = avatar(&room.id, &room.name, room.avatar_url.as_deref(), zpx(36.), cx);
+        let picture = room_avatar(room, zpx(36.), cx);
         let face = div()
             .relative()
             .flex_none()
@@ -1855,6 +1855,7 @@ impl Shell {
                 }])
             })
             .when(!selected, |row| row.hover(|row| row.bg(Hsla { a: 0.05, ..palette.text })))
+            .when(cfg!(not(desktop)), |row| row.active(|row| row.bg(Hsla { a: 0.1, ..palette.text })))
             .child(face)
             .map(|row| {
                 let preview = preview.map(|p| div().mt(zpx(1.)).flex_1().min_w_0().truncate().text_size(text(if cfg!(desktop) { 12. } else { 13. })).text_color(palette.text_tertiary).child(p.replace('\n', " ")));
@@ -1927,6 +1928,7 @@ impl Shell {
             .rounded(corner(16.))
             .cursor_pointer()
             .hover(|row| row.bg(Hsla { a: 0.05, ..palette.text }))
+            .when(cfg!(not(desktop)), |row| row.active(|row| row.bg(Hsla { a: 0.1, ..palette.text })))
             .child(face)
             .child(
                 v_flex()
@@ -2532,7 +2534,7 @@ impl Shell {
         });
         let info_open = self.store.read(cx).prefs.show_info_panel;
         let face_store = self.store.clone();
-        let picture = avatar(&room.id, &room.name, room.avatar_url.as_deref(), zpx(42.), cx);
+        let picture = room_avatar(room, zpx(42.), cx);
         let face = div()
             .id("header-face")
             .relative()

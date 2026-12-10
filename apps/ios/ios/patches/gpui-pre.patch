@@ -1,3 +1,32 @@
+--- a/src/elements/div.rs
++++ b/src/elements/div.rs
+@@ -3579,7 +3579,8 @@
+             }
+ 
+             if let Some(active_style) = self.active_style.as_ref()
+-                && clicked_state.element
++                && (clicked_state.element
++                    || hitbox.is_some_and(|hitbox| window.is_touch_pressed(hitbox)))
+             {
+                 style.refine(active_style)
+             }
+--- a/src/gestures.rs
++++ b/src/gestures.rs
+@@ -938,6 +938,14 @@
+             },
+         }
+         recognized
++    }
++
++    /// Where a finger is down that may still turn out to be a tap.
++    pub(crate) fn pending_press(&self) -> Option<Point<Pixels>> {
++        match &self.state {
++            TouchGestureState::Pending { touch, .. } => Some(touch.start_position),
++            _ => None,
++        }
+     }
+ 
+     pub(crate) fn pending_long_press(&self) -> Option<(TouchId, Duration)> {
 --- a/src/platform.rs
 +++ b/src/platform.rs
 @@ -2551,6 +2551,10 @@
@@ -11,3 +40,67 @@
  }
  
  /// Automatic capitalization applied by software keyboards.
+--- a/src/window.rs
++++ b/src/window.rs
+@@ -1284,6 +1284,11 @@
+     pub(crate) window_profiler: profiler::WindowProfiler,
+     last_input_modality: InputModality,
+     touch_gestures: TouchGestureRecognizer,
++    /// Where a finger has rested long enough to show as a press: what's
++    /// under it draws its active style. A touch's mouse events all come at
++    /// once when it lifts, too late to show one.
++    touch_press: Option<Point<Pixels>>,
++    touch_press_timer: Option<Task<()>>,
+     touch_prediction_enabled: bool,
+     long_press_timer: Option<Task<()>>,
+     long_press_capture: Option<EntityId>,
+@@ -2410,6 +2415,8 @@
+             ),
+             touch_prediction_enabled: true,
+             long_press_timer: None,
++            touch_press: None,
++            touch_press_timer: None,
+             long_press_capture: None,
+             refreshing: false,
+             activation_observers: SingleSubscriberSet::new(),
+@@ -6099,6 +6106,25 @@
+             && self.touch_gestures.pending_long_press().is_some()
+         {
+             self.long_press_capture = None;
++        }
++        if self.touch_gestures.pending_press().is_none() {
++            // Lifted, cancelled, or a scroll after all.
++            self.touch_press_timer.take();
++            if self.touch_press.take().is_some() {
++                self.refresh();
++            }
++        } else if event.phase == crate::TouchPhase::Started {
++            // Not at once, or a scroll would light whatever it starts on.
++            self.touch_press_timer = Some(self.spawn(cx, async move |cx| {
++                cx.background_executor
++                    .timer(std::time::Duration::from_millis(60))
++                    .await;
++                cx.update(move |window, _| {
++                    window.touch_press = window.touch_gestures.pending_press();
++                    window.refresh();
++                })
++                .ok();
++            }));
+         }
+         let mut tapped = false;
+         for gesture in recognized_gestures {
+@@ -6174,6 +6200,14 @@
+                 }
+             }
+         }
++    }
++
++    /// Whether a resting finger is on `hitbox`, in the frame being drawn.
++    pub(crate) fn is_touch_pressed(&self, hitbox: &Hitbox) -> bool {
++        self.touch_press.is_some_and(|position| {
++            let hits = self.next_frame.hit_test(position);
++            hits.ids[..hits.hover_hitbox_count].contains(&hitbox.id)
++        })
+     }
+ 
+     fn schedule_long_press_timer(&mut self, cx: &mut App) {
