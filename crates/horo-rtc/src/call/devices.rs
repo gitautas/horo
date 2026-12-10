@@ -5,8 +5,14 @@ use std::{
     time::Duration,
 };
 
-use crate::devices::{Capture, FRAME, Playback};
-use crate::audio::echo::{EchoCanceller, EchoStats, Processing};
+#[cfg(not(target_os = "ios"))]
+use crate::devices::{Capture, Playback};
+use crate::devices::FRAME;
+#[cfg(target_os = "ios")]
+use crate::devices::ios::Duplex;
+use crate::audio::echo::{EchoCanceller, EchoStats};
+#[cfg(not(target_os = "ios"))]
+use crate::audio::echo::Processing;
 
 use super::{Microphone, Result, Speaker};
 
@@ -14,6 +20,7 @@ use super::{Microphone, Result, Speaker};
 /// as a starting point: the playback queue (40 ms) plus both devices'
 /// buffers and resamplers. AEC3 finds the exact delay itself; on a MacBook
 /// Air's own speakers and microphone it measured 104–112 ms.
+#[cfg(not(target_os = "ios"))]
 const ECHO_DELAY_HINT: Duration = Duration::from_millis(100);
 
 /// Which hardware a call uses.
@@ -23,8 +30,8 @@ pub struct AudioDevices {
     pub input: Option<String>,
     pub output: Option<String>,
     /// Remove the loudspeaker's sound from the microphone (horo's software
-    /// canceller: WebRTC's AEC3 in Rust, with noise suppression). Off only
-    /// makes sense with headphones.
+    /// canceller: WebRTC's AEC3 in Rust, with noise suppression; on iOS,
+    /// Apple's voice processing). Off only makes sense with headphones.
     pub cancel_echo: bool,
 }
 
@@ -38,8 +45,16 @@ impl Default for AudioDevices {
 /// device can be swapped while it runs ([`RunningAudio::set_input`],
 /// [`RunningAudio::set_output`]): the call carries on through the new one.
 pub struct RunningAudio {
+    #[cfg(not(target_os = "ios"))]
     capture: Option<Capture>,
+    #[cfg(not(target_os = "ios"))]
     playback: Option<Playback>,
+    /// Both directions on one audio unit (see [`Duplex`]).
+    #[cfg(target_os = "ios")]
+    _duplex: Duplex,
+    /// Kept for [`RunningAudio::set_input`] to reopen the microphone with;
+    /// on iOS the audio unit's callback holds its own handle.
+    #[cfg_attr(target_os = "ios", allow(dead_code))]
     microphone: Arc<Mutex<Microphone>>,
     speaker: Arc<Mutex<Speaker>>,
     devices: AudioDevices,
@@ -58,9 +73,10 @@ pub struct FellBack {
 }
 
 impl RunningAudio {
-    /// Whether the echo canceller is in the path.
+    /// Whether an echo canceller is in the path.
     pub fn cancels_echo(&self) -> bool {
-        self.echo.is_some()
+        // On iOS it's the audio unit's, not ours.
+        self.echo.is_some() || (cfg!(target_os = "ios") && self.devices.cancel_echo)
     }
 
     /// How the echo canceller is doing.
@@ -86,6 +102,7 @@ impl RunningAudio {
     /// Hear the call through another microphone (`None`, the default).
     /// If it won't open, the old one is opened again and the error
     /// returned.
+    #[cfg(not(target_os = "ios"))]
     pub fn set_input(&mut self, device: Option<String>) -> Result<()> {
         if device == self.devices.input {
             return Ok(());
@@ -108,6 +125,7 @@ impl RunningAudio {
 
     /// Play the call through another output (`None`, the default). If it
     /// won't open, the old one is opened again and the error returned.
+    #[cfg(not(target_os = "ios"))]
     pub fn set_output(&mut self, device: Option<String>) -> Result<()> {
         if device == self.devices.output {
             return Ok(());
@@ -127,6 +145,20 @@ impl RunningAudio {
     }
 }
 
+/// On iOS the system picks the route (the user, from Control Center or a
+/// headset); there's no device to choose, so this changes nothing.
+#[cfg(target_os = "ios")]
+impl RunningAudio {
+    pub fn set_input(&mut self, _device: Option<String>) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn set_output(&mut self, _device: Option<String>) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
 fn capture(microphone: &Arc<Mutex<Microphone>>, device: Option<&str>) -> Result<Capture> {
     let microphone = microphone.clone();
     Ok(Capture::start(device, move |frame: &[f32; FRAME]| {
@@ -136,6 +168,7 @@ fn capture(microphone: &Arc<Mutex<Microphone>>, device: Option<&str>) -> Result<
     })?)
 }
 
+#[cfg(not(target_os = "ios"))]
 fn playback(speaker: &Arc<Mutex<Speaker>>, device: Option<&str>) -> Result<Playback> {
     let speaker = speaker.clone();
     Ok(Playback::start(device, move |frame: &mut [f32; FRAME]| match speaker.lock() {
@@ -144,6 +177,29 @@ fn playback(speaker: &Arc<Mutex<Speaker>>, device: Option<&str>) -> Result<Playb
     })?)
 }
 
+/// On iOS: one audio unit for both directions. With `cancel_echo` it is
+/// VoiceProcessingIO, whose canceller (and noise suppression and gain
+/// control) replaces horo's, so frames reach the call untouched by ours.
+#[cfg(target_os = "ios")]
+pub fn start(microphone: Microphone, speaker: Speaker, devices: AudioDevices) -> Result<RunningAudio> {
+    let (microphone, speaker) = (Arc::new(Mutex::new(microphone)), Arc::new(Mutex::new(speaker)));
+    let (mic, spk) = (microphone.clone(), speaker.clone());
+    let duplex = Duplex::start(
+        devices.cancel_echo,
+        move |frame: &[f32; FRAME]| {
+            if let Ok(mut microphone) = mic.lock() {
+                microphone.push(frame);
+            }
+        },
+        move |frame: &mut [f32; FRAME]| match spk.lock() {
+            Ok(mut speaker) => speaker.pull(frame),
+            Err(_) => frame.fill(0.0),
+        },
+    )?;
+    Ok(RunningAudio { _duplex: duplex, microphone, speaker, devices, echo: None, fallen_back: Vec::new() })
+}
+
+#[cfg(not(target_os = "ios"))]
 pub fn start(mut microphone: Microphone, mut speaker: Speaker, devices: AudioDevices) -> Result<RunningAudio> {
     let echo = devices.cancel_echo.then(|| EchoCanceller::new(Processing::default(), ECHO_DELAY_HINT));
     microphone.set_echo_canceller(echo.clone());

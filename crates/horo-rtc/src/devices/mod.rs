@@ -9,8 +9,9 @@
 //! or waits; when the ring is full or empty they count it and carry on.
 //!
 //! Backends come from cpal (CoreAudio, WASAPI, ALSA). Echo cancellation
-//! isn't done here but in software on the frames, the same on every
-//! platform ([`crate::audio::echo`]).
+//! isn't done here but in software on the frames ([`crate::audio::echo`]),
+//! except on iOS, where a call opens [`ios::Duplex`] instead: one audio unit
+//! for both directions, with Apple's canceller in it.
 
 use std::{
     sync::{
@@ -32,6 +33,8 @@ use ringbuf::{
 };
 
 mod convert;
+#[cfg(target_os = "ios")]
+pub mod ios;
 // The audio path's shape, which the devices convert to and from.
 pub use crate::audio::{FRAME, SAMPLE_RATE};
 pub use convert::{FromFrames, ToFrames};
