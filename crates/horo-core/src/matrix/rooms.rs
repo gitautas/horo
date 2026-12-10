@@ -90,6 +90,14 @@ async fn latest_event(room: &Room) -> Option<LatestEvent> {
     use matrix_sdk_base::latest_event::LatestEventValue;
 
     let value = room.latest_event();
+    let joined = joined_at(&value).is_some();
+    if let Some((sender, timestamp)) = newer_encrypted(room, &value, joined).await {
+        let sender_name = sender_name(room, &sender).await;
+        return Some(LatestEvent { sender, sender_name, body: "encrypted message".to_owned(), timestamp });
+    }
+    if joined {
+        return None;
+    }
     let timestamp = value.timestamp().map(|t| t.0.into()).unwrap_or(0);
 
     let (sender, body) = match &value {
@@ -115,17 +123,80 @@ async fn latest_event(room: &Room) -> Option<LatestEvent> {
         LatestEventValue::None => return None,
     };
 
-    let sender_name = match matrix_sdk::ruma::UserId::parse(&sender) {
-        Ok(user_id) => room
-            .get_member_no_sync(&user_id)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|m| m.display_name().map(str::to_owned)),
-        Err(_) => None,
-    };
-
+    let sender_name = sender_name(room, &sender).await;
     Some(LatestEvent { sender, sender_name, body, timestamp })
+}
+
+async fn sender_name(room: &Room, sender: &str) -> Option<String> {
+    let user_id = matrix_sdk::ruma::UserId::parse(sender).ok()?;
+    let member = room.get_member_no_sync(&user_id).await.ok().flatten()?;
+    member.display_name().map(str::to_owned)
+}
+
+/// When the SDK's latest event is somebody's membership, its time.
+///
+/// It settles for your own join (or a knock you could answer) when it finds
+/// no message. That's nothing anybody said, so it's no preview; it still says
+/// when the room was last touched, for the list's order.
+fn joined_at(value: &matrix_sdk_base::latest_event::LatestEventValue) -> Option<u64> {
+    let matrix_sdk_base::latest_event::LatestEventValue::Remote(event) = value else { return None };
+    let kind = event.raw().get_field::<String>("type").ok().flatten()?;
+    (kind == "m.room.member").then(|| event.timestamp().map_or(0, |t| t.0.into()))
+}
+
+/// Who sent the room's newest message and when, if it's one this device
+/// can't decrypt.
+///
+/// The SDK never calls such a message the latest, so a room this device has
+/// no keys for would be previewed by whatever older thing it could read.
+/// Once the key turns up, the cache holds the decrypted message instead and
+/// the SDK picks it itself.
+async fn newer_encrypted(
+    room: &Room,
+    value: &matrix_sdk_base::latest_event::LatestEventValue,
+    joined: bool,
+) -> Option<(String, u64)> {
+    use matrix_sdk_base::latest_event::LatestEventValue;
+
+    // A message on its way out is newer than anything in the cache.
+    if matches!(value, LatestEventValue::LocalIsSending(_) | LatestEventValue::LocalCannotBeSent(_))
+        || room.state() != RoomState::Joined
+        || !room.encryption_state().is_encrypted()
+    {
+        return None;
+    }
+    // A membership isn't worth stopping at: an older message says more.
+    let known = value.event_id().filter(|_| !joined);
+    let (cache, _handles) = room.event_cache().await.ok()?;
+    cache
+        .rfind_map_event_in_memory_by(|event| {
+            if known.is_some() && event.event_id() == known {
+                return Some(None);
+            }
+            let json: serde_json::Value = event.raw().deserialize_as_unchecked().ok()?;
+            encrypted_message(&json).map(Some)
+        })
+        .await
+        .ok()
+        .flatten()
+        .flatten()
+}
+
+/// The sender and time of an event that is still encrypted, unless it was
+/// deleted, or is an edit of or a reaction to another message (which of
+/// those it is travels outside the encryption).
+fn encrypted_message(json: &serde_json::Value) -> Option<(String, u64)> {
+    if json.get("type")?.as_str()? != "m.room.encrypted" {
+        return None;
+    }
+    let content = json.get("content")?;
+    // What deleting leaves has no algorithm.
+    content.get("algorithm")?;
+    let relation = content.get("m.relates_to").and_then(|r| r.get("rel_type")).and_then(|r| r.as_str());
+    if matches!(relation, Some("m.replace" | "m.annotation")) {
+        return None;
+    }
+    Some((json.get("sender")?.as_str()?.to_owned(), json.get("origin_server_ts")?.as_u64()?))
 }
 
 fn preview_from_content(json: &serde_json::Value) -> Option<String> {
@@ -145,7 +216,6 @@ fn preview_from_content(json: &serde_json::Value) -> Option<String> {
             | "m.call.invite",
         ) => Some("started a call".to_owned()),
         Some("m.sticker") => Some("sticker".to_owned()),
-        Some("m.room.member") => Some("membership change".to_owned()),
         Some(other) => Some(other.to_owned()),
         None => None,
     }
@@ -207,7 +277,9 @@ pub async fn summarise(room: &Room) -> Result<RoomSummary> {
         is_marked_unread,
         member_count: room.joined_members_count(),
         latest: latest_event(room).await,
-        recency: room.recency_stamp().map(|s| s.into()).unwrap_or(0),
+        // Not every server's stamp is a time, so a room you've joined but
+        // nobody has spoken in goes by when you joined.
+        recency: room.recency_stamp().map_or(0, u64::from).max(joined_at(&room.latest_event()).unwrap_or(0)),
         parent_spaces,
         has_active_call: room.has_active_room_call(),
         call_media: call_media(room, &participants).await,
@@ -386,6 +458,40 @@ pub fn spawn_call_expiry_task(host: Host, core: Arc<MatrixCore>) -> JoinHandle<(
                     .collect()
             };
             for room_id in stale {
+                emit_room_refresh(&host, &core, &room_id).await;
+            }
+        }
+    })
+}
+
+/// Refresh a room's preview when a message this device can't decrypt arrives.
+///
+/// The room list re-summarises a room when the SDK's idea of its latest event
+/// changes, and such a message never changes that ([`newer_encrypted`]).
+pub fn spawn_encrypted_preview_task(host: Host, core: Arc<MatrixCore>) -> JoinHandle<()> {
+    use tokio::sync::broadcast::error::RecvError;
+
+    tokio::spawn(async move {
+        let mut updates = core.client.event_cache().subscribe_to_room_generic_updates();
+        loop {
+            let room_id = match updates.recv().await {
+                Ok(update) => update.room_id,
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => break,
+            };
+            if core.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let Some(room) = core.client.get_room(&room_id) else { continue };
+            if !room.encryption_state().is_encrypted() {
+                continue;
+            }
+            let latest = latest_event(&room).await;
+            let stale = {
+                let mirror = core.rooms.lock().await;
+                mirror.rooms.iter().any(|r| r.id == room_id.as_str() && r.latest != latest)
+            };
+            if stale {
                 emit_room_refresh(&host, &core, &room_id).await;
             }
         }
@@ -1711,6 +1817,21 @@ mod room_type_tests {
         for room_type in ["m.video_room", "io.element.video", "org.matrix.msc3417.call"] {
             assert!(is_call_room_type(Some(room_type)), "{room_type} should be a call room");
             assert!(!is_utility_room_type(Some(room_type)), "{room_type} should be visible");
+        }
+    }
+
+    #[test]
+    fn only_a_message_still_encrypted_is_one() {
+        let event = |kind: &str, content: serde_json::Value| {
+            serde_json::json!({ "type": kind, "sender": "@a:x", "origin_server_ts": 5, "content": content })
+        };
+        let sealed = serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2" });
+        assert_eq!(encrypted_message(&event("m.room.encrypted", sealed.clone())), Some(("@a:x".to_owned(), 5)));
+        assert_eq!(encrypted_message(&event("m.room.message", sealed)), None);
+        assert_eq!(encrypted_message(&event("m.room.encrypted", serde_json::json!({}))), None, "deleted");
+        for (relation, counts) in [("m.replace", false), ("m.annotation", false), ("m.thread", true)] {
+            let content = serde_json::json!({ "algorithm": "m.megolm.v1.aes-sha2", "m.relates_to": { "rel_type": relation } });
+            assert_eq!(encrypted_message(&event("m.room.encrypted", content)).is_some(), counts, "{relation}");
         }
     }
 

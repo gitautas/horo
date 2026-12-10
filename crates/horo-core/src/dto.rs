@@ -211,7 +211,7 @@ pub enum RoomMembership {
     Banned,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LatestEvent {
     pub sender: String,

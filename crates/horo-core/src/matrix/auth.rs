@@ -713,6 +713,7 @@ pub async fn bootstrap(
         events::spawn_sync_status_task(host.clone(), core.clone()),
         rooms::spawn_room_list_task(host.clone(), core.clone()),
         rooms::spawn_call_expiry_task(host.clone(), core.clone()),
+        rooms::spawn_encrypted_preview_task(host.clone(), core.clone()),
         events::spawn_verification_task(host.clone(), core.clone()),
         presence::spawn_presence_task(host.clone(), core.clone()),
     ];
