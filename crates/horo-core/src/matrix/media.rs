@@ -257,6 +257,7 @@ pub struct VideoThumbnail {
 }
 
 /// Parse `(width, height)` from a PNG's IHDR chunk.
+#[cfg(any(target_os = "macos", test))]
 fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
         return None;

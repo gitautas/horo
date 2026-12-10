@@ -43,6 +43,10 @@ pub mod screen;
 pub mod sounds;
 pub mod store;
 pub mod theme;
+#[cfg(desktop)]
+pub mod updater;
+#[cfg(not(desktop))]
+#[path = "updater_mobile.rs"]
 pub mod updater;
 pub mod verify;
 #[cfg(target_os = "macos")]

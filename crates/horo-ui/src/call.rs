@@ -363,6 +363,7 @@ pub struct Live {
     feed: Arc<Mutex<horo_rtc::call::VideoFeed>>,
     screen_feed: Arc<Mutex<horo_rtc::call::VideoFeed>>,
     /// Outgoing screen-share audio feed (48 kHz mono PCM).
+    #[cfg_attr(not(capture), allow(dead_code))]
     screen_audio_feed: Arc<Mutex<horo_rtc::call::ScreenAudioFeed>>,
     /// Resolved RTC config (`.well-known` → Space → room `im.horo.rtc_config`).
     rtc_config: horo_core::matrix::spaces::RtcConfigDto,
@@ -370,10 +371,10 @@ pub struct Live {
     ringing: bool,
     ringback: Option<crate::sounds::Ringback>,
     /// The screen, while it's shared.
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(capture)]
     pub screen: Option<crate::screen::ScreenShare>,
     /// Our camera, while it's on (and its picture, for our own tile).
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(capture)]
     pub camera: Option<crate::camera::Camera>,
     /// Global Push-to-Talk watcher (e.g. X11 on Linux) while PTT is enabled.
     global_ptt: Option<crate::ptt::GlobalPtt>,
@@ -404,6 +405,7 @@ fn media_config_from_rtc(cfg: &horo_core::matrix::spaces::RtcConfigDto) -> Media
 }
 
 /// Clamp the user's preferred screen-share quality to the Space/homeserver caps.
+#[cfg(capture)]
 fn effective_screen_quality(
     pref: crate::prefs::ScreenQuality,
     cfg: &horo_core::matrix::spaces::RtcConfigDto,
@@ -576,9 +578,9 @@ impl Store {
                             rtc_config,
                             ringing,
                             ringback: None,
-                            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                            #[cfg(capture)]
                             camera: None,
-                            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                            #[cfg(capture)]
                             screen: None,
                             global_ptt: None,
                         });
@@ -609,9 +611,9 @@ impl Store {
                                 rtc_config,
                                 ringing: false,
                                 ringback: None,
-                                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                                #[cfg(capture)]
                                 camera: None,
-                                #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+                                #[cfg(capture)]
                                 screen: None,
                                 global_ptt: None,
                             },
@@ -1421,19 +1423,20 @@ impl Store {
         if self.prefs.video_input == before {
             return;
         }
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        #[cfg(capture)]
         if self.call_live.is_some() && self.call.as_ref().is_some_and(|c| c.camera) {
             if let Some(live) = &mut self.call_live {
                 live.camera = None;
             }
             self.set_call_camera(true, cx);
         }
-        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        #[cfg(not(capture))]
         let _ = cx;
     }
 
     /// Advertise our current camera & screen-share state on our MatrixRTC
     /// membership state event so users outside the call see stream icons.
+    #[cfg(capture)]
     fn publish_call_media_state(&self, cx: &Context<Self>) {
         let Some(live) = &self.call_live else { return };
         let (camera, screen) = self.call.as_ref().map_or((false, false), |v| (v.camera, v.sharing));

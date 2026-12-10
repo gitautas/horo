@@ -12,9 +12,6 @@ publish = false
 imagesize = "0.14"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 url.workspace = true
-# Installing a release over this install (see src/updater.rs).
-cargo-packager-updater = "0.2.3"
-semver = "1"
 horo-core.workspace = true
 matrix-sdk.workspace = true
 # gpui-component 0.10 is built on the `gpui-pre` the workspace pins.
@@ -34,6 +31,14 @@ serde_json.workspace = true
 toml = "0.8"
 # The speaker the notification sounds play through (and, later, calls).
 horo-rtc = { workspace = true, features = ["media"] }
+
+# Desktop only (build.rs sets `cfg(desktop)` for the same targets): updating
+# in place, and banners. A phone gets both from its store and its own
+# notification service instead.
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
+# Installing a release over this install (see src/updater.rs).
+cargo-packager-updater = "0.2.3"
+semver = "1"
 # Native banners: Notification Center, the Windows toast, the freedesktop
 # notification service.
 notify-rust = "4.18"

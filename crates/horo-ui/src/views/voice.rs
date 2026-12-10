@@ -1707,7 +1707,7 @@ pub fn stats_popover(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> 
 /// Our camera, screen, microphone, hearing, volume mixer and the way out.
 fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpui::Div {
     let row = h_flex().gap_1();
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(capture)]
     let row = {
         let (share, sharing) = (store.clone(), call.sharing);
         row.child(
@@ -1719,7 +1719,7 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
                 .on_click(move |_, _, cx| share.update(cx, |s, cx| s.set_call_screen(!sharing, cx))),
         )
     };
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(capture)]
     let row = {
         let (camera, camera_on) = (store.clone(), call.camera);
         row.child(
@@ -1828,12 +1828,18 @@ fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::
 }
 
 /// What our camera sees now, on Linux & Windows.
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "windows"))]
 fn own_camera(store: &Entity<Store>, fit: gpui::ObjectFit, radius: gpui::Pixels, cx: &mut App) -> Option<AnyElement> {
     use gpui::StyledImage as _;
     let (seq, frame) = store.read(cx).call_live.as_ref()?.camera.as_ref()?.latest()?;
     let image = crate::picture::image(crate::call::OWN_CAMERA, seq, &frame, true, cx)?;
     Some(gpui::img(image).size_full().object_fit(fit).rounded(radius).into_any_element())
+}
+
+/// Where there's no camera to start (the phones, for now), nothing.
+#[cfg(not(capture))]
+fn own_camera(_store: &Entity<Store>, _fit: gpui::ObjectFit, _radius: gpui::Pixels, _cx: &mut App) -> Option<AnyElement> {
+    None
 }
 
 /// Whether the call has anything to look at: a camera or a shared screen,

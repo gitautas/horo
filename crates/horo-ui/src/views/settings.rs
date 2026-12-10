@@ -71,12 +71,12 @@ pub struct Settings {
     /// True while listening for the next keypress to bind as Push-to-Talk.
     recording_ptt: bool,
     /// The chosen camera, likewise; and the cameras there are.
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(capture)]
     camera: Option<Preview<crate::camera::Camera>>,
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(capture)]
     cameras: Option<Vec<DeviceInfo>>,
     /// We've asked for the camera (the system asks the user once).
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(capture)]
     camera_asked: bool,
 }
 
@@ -257,11 +257,11 @@ impl Settings {
             loopback: None,
             recording_ptt: false,
             sensitivity,
-            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            #[cfg(capture)]
             camera: None,
-            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            #[cfg(capture)]
             cameras: None,
-            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+            #[cfg(capture)]
             camera_asked: false,
         };
         settings.list_devices(cx);
@@ -615,7 +615,7 @@ impl Settings {
                 cx,
             ));
         }
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        #[cfg(capture)]
         {
             if self.cameras.is_none() {
                 self.cameras = Some(Vec::new());
@@ -648,7 +648,7 @@ impl Settings {
     fn stop_previews(&mut self) {
         self.meter = None;
         self.loopback = None;
-        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        #[cfg(capture)]
         {
             self.camera = None;
         }
@@ -1055,7 +1055,7 @@ impl Settings {
     }
 
     /// The camera picker, with what the chosen camera sees.
-    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    #[cfg(capture)]
     fn camera_card(&mut self, prefs: &Prefs, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let cameras = self.cameras.clone().unwrap_or_default();
         let picture: AnyElement = match crate::camera::allowed() {
@@ -1116,7 +1116,7 @@ impl Settings {
         )
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(capture))]
     fn camera_card(&mut self, _prefs: &Prefs, _palette: &Palette, _cx: &mut Context<Self>) -> Option<AnyElement> {
         None
     }
@@ -1476,7 +1476,9 @@ impl Settings {
 }
 
 /// The camera preview's size: 16:9.
+#[cfg(capture)]
 const PREVIEW_W: f32 = 320.;
+#[cfg(capture)]
 const PREVIEW_H: f32 = 180.;
 
 /// What the camera sees, as a mirror shows it, filling the preview.
@@ -1495,6 +1497,7 @@ fn preview_picture(camera: &mut crate::camera::Camera, cx: &mut gpui::App) -> Op
 }
 
 /// A quiet line in the preview's place.
+#[cfg(capture)]
 fn message(palette: &Palette, text: &str) -> AnyElement {
     div().p_4().text_xs().text_center().text_color(palette.text_tertiary).child(text.to_owned()).into_any_element()
 }

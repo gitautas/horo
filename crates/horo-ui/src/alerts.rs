@@ -156,6 +156,7 @@ pub fn clicks() -> tokio::sync::mpsc::UnboundedReceiver<String> {
     rx
 }
 
+#[cfg(target_os = "macos")]
 fn clicked(room_id: String) {
     if let Some(tx) = CLICKED.lock().ok().and_then(|c| c.clone()) {
         let _ = tx.send(room_id);
@@ -183,14 +184,20 @@ pub fn show(alert: Alert) {
         return;
     }
     // Off the UI thread: the call can block.
-    let spawned = std::thread::Builder::new().name("horo-notify".into()).spawn(move || {
-        if let Err(e) = notify_rust::Notification::new().summary(&alert.title).body(&alert.body).show() {
+    #[cfg(desktop)]
+    {
+        let spawned = std::thread::Builder::new().name("horo-notify".into()).spawn(move || {
+            if let Err(e) = notify_rust::Notification::new().summary(&alert.title).body(&alert.body).show() {
+                tracing::warn!("couldn't show a notification: {e}");
+            }
+        });
+        if let Err(e) = spawned {
             tracing::warn!("couldn't show a notification: {e}");
         }
-    });
-    if let Err(e) = spawned {
-        tracing::warn!("couldn't show a notification: {e}");
     }
+    // A phone's banners arrive by push, not from the app (Phase 5).
+    #[cfg(not(desktop))]
+    let _ = alert;
 }
 
 /// The User Notifications side: a delegate that hears clicks, and banners
