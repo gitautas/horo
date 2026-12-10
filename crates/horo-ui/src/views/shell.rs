@@ -80,6 +80,9 @@ pub struct Shell {
     /// gliding to rest after it.
     #[cfg(not(desktop))]
     swiping_back: Option<Swipe>,
+    /// A phone's search field is a button until it's tapped.
+    #[cfg(not(desktop))]
+    searching: bool,
     /// Rooms in the open space's hierarchy (for listing unjoined channels),
     /// keyed by `(space_id, children_snapshot)`.
     space_hierarchy: Option<(String, Vec<String>, Vec<PublicRoom>)>,
@@ -132,7 +135,7 @@ impl Shell {
             }
         })
         .detach();
-        let mut shell = Shell { store, timeline: None, info: None, explore: None, create: None, room_settings: None, invite: None, space_menu: None, room_menu: None, room_menu_can_delete: None, category_menu: None, category_dialog: None, invite_to_space: None, space_settings: None, leave_space: None, browse: None, settings: None, quick_switcher: None, status_menu: None, status_input, profile: None, focus, search, filter: Filter::All, filters_open: false, space_hierarchy: None, joining: HashSet::new(), inbox_open: false, inbox_tab: InboxTab::Unreads, shortcuts_open: false, #[cfg(not(desktop))] swiping_back: None };
+        let mut shell = Shell { store, timeline: None, info: None, explore: None, create: None, room_settings: None, invite: None, space_menu: None, room_menu: None, room_menu_can_delete: None, category_menu: None, category_dialog: None, invite_to_space: None, space_settings: None, leave_space: None, browse: None, settings: None, quick_switcher: None, status_menu: None, status_input, profile: None, focus, search, filter: Filter::All, filters_open: false, space_hierarchy: None, joining: HashSet::new(), inbox_open: false, inbox_tab: InboxTab::Unreads, shortcuts_open: false, #[cfg(not(desktop))] swiping_back: None, #[cfg(not(desktop))] searching: false };
         shell.follow_room(window, cx);
         shell.follow_space(cx);
         shell.follow_settings(window, cx);
@@ -1565,11 +1568,11 @@ impl Shell {
             .gap(space(12.))
             .pt(if cfg!(target_os = "macos") { zpx(44.) } else { space(14.) })
             .pb(zpx(16.))
-            .bg(palette.card)
-            .border_r_1()
-            .border_color(palette.border_subtle)
+            // A phone's rail is the darker ground the list's sheet sits on,
+            // and has no window to drag.
+            .map(|d| if cfg!(desktop) { d.bg(palette.card).border_r_1().border_color(palette.border_subtle) } else { d.bg(ground(palette)) })
             // The window's title bar is gone; its top is where you drag it.
-            .child(drag_strip(zpx(40.)))
+            .when(cfg!(desktop), |d| d.child(drag_strip(zpx(40.))))
             .child(home)
             .child(div().w(zpx(32.)).h(zpx(2.)).rounded_full().bg(palette.border_subtle).flex_none())
             .child(
@@ -1633,18 +1636,23 @@ impl Shell {
             (info.clone(), shown, label)
         };
         let name = info.display_name.clone().unwrap_or_else(|| info.user_id.clone());
-        let face = avatar(&info.user_id, &name, info.avatar_url.as_deref(), zpx(32.), cx);
+        // A phone's floats over the bottom of the list, a pill with room for
+        // a thumb; the desktop's is a strip under it.
+        let (face_size, button, glyph, ground) = if cfg!(desktop) { (32., 28., 16., palette.inset) } else { (40., 40., 20., palette.raised) };
+        let face = avatar(&info.user_id, &name, info.avatar_url.as_deref(), zpx(face_size), cx);
 
         Some(
             h_flex()
                 .flex_none()
                 .items_center()
                 .gap(space(6.))
-                .px(space(10.))
-                .py(space(8.))
-                .bg(palette.inset)
-                .border_t_1()
-                .border_color(palette.border_subtle)
+                .map(|d| {
+                    if cfg!(desktop) {
+                        d.px(space(10.)).py(space(8.)).bg(ground).border_t_1().border_color(palette.border_subtle)
+                    } else {
+                        d.absolute().left(zpx(10.)).right(zpx(10.)).bottom(zpx(6.)).p(zpx(6.)).rounded(zpx(30.)).bg(ground).border_1().border_color(palette.border_subtle).shadow_lg()
+                    }
+                })
                 .child(
                     h_flex()
                         .id("user-bar-me")
@@ -1661,19 +1669,19 @@ impl Shell {
                             this.status_menu = if this.status_menu.is_some() { None } else { Some(click.position()) };
                             cx.notify();
                         }))
-                        .child(with_presence(face, Some(shown), palette.inset, palette))
+                        .child(with_presence(face, Some(shown), ground, palette))
                         .child(
                             v_flex()
                                 .flex_1()
                                 .min_w_0()
-                                .child(div().truncate().text_size(text(12.5)).font_weight(FontWeight::BOLD).text_color(palette.text).child(name))
-                                .child(div().truncate().text_xs().text_color(palette.text_tertiary).child(status_label)),
+                                .child(div().truncate().text_size(text(if cfg!(desktop) { 12.5 } else { 15. })).font_weight(FontWeight::BOLD).text_color(palette.text).child(name))
+                                .child(div().truncate().text_size(text(if cfg!(desktop) { 12. } else { 13. })).text_color(palette.text_tertiary).child(status_label)),
                         ),
                 )
                 .child(
                     div()
                         .id("user-bar-audio")
-                        .size(zpx(28.))
+                        .size(zpx(button))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1682,13 +1690,13 @@ impl Shell {
                         .text_color(palette.text_tertiary)
                         .hover(|d| d.bg(palette.raised).text_color(palette.text))
                         .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("voice & media settings").build(window, cx))
-                        .child(voice::icon("icons/headphones.svg").size(zpx(16.)).text_color(palette.text_tertiary))
+                        .child(voice::icon("icons/headphones.svg").size(zpx(glyph)).text_color(palette.text_tertiary))
                         .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.show_settings(Some(SettingsSection::Voice), cx)))),
                 )
                 .child(
                     div()
                         .id("rail-settings")
-                        .size(zpx(28.))
+                        .size(zpx(button))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1698,7 +1706,7 @@ impl Shell {
                         .tooltip(|window, cx| {
                             gpui_component::tooltip::Tooltip::new(if cfg!(target_os = "macos") { "settings (⌘,)" } else { "settings (ctrl+,)" }).build(window, cx)
                         })
-                        .child(Icon::new(IconName::Settings).size(zpx(16.)).text_color(palette.text_tertiary))
+                        .child(Icon::new(IconName::Settings).size(zpx(glyph)).text_color(palette.text_tertiary))
                         .on_click(cx.listener(|this, _, _, cx| this.open_settings(cx))),
                 )
                 .into_any_element(),
@@ -1915,6 +1923,7 @@ impl Shell {
         let search = self.search.read(cx).value().to_string();
         let hide_muted = open_space.as_ref().is_some_and(|s| store.prefs.hide_muted_in_spaces.contains(&s.id));
         let visible = rooms::filter(&rooms, &View { space: open_space.as_ref(), spaces: &spaces, filter: self.filter, search: &search, hide_muted });
+        #[cfg(desktop)]
         let unread_total: u64 = visible.iter().map(|r| r.notification_count).sum();
         let joined_groups = rooms::group(visible, &order);
         let hierarchy = open_space
@@ -2216,6 +2225,7 @@ impl Shell {
             Some(SyncState::Error) => Some("connection trouble"),
             Some(SyncState::Idle | SyncState::Terminated) => Some("connecting…"),
         };
+        #[cfg(desktop)]
         let caught_up = match status {
             Some(status) => status.to_owned(),
             None if unread_total > 0 => format!("{unread_total} unread"),
@@ -2224,10 +2234,10 @@ impl Shell {
 
         let filtered = self.filter != Filter::All;
         let search_box = h_flex()
-            .mt(zpx(12.))
+            .when(cfg!(desktop), |d| d.mt(zpx(12.)))
             .gap(space(8.))
             .px(space(14.))
-            .py(space(6.))
+            .py(space(if cfg!(desktop) { 6. } else { 9. }))
             .rounded_full()
             .bg(palette.inset)
             .border_1()
@@ -2307,25 +2317,10 @@ impl Shell {
         });
         let has_banner = space_banner.is_some();
 
-        // The desktop's is a column of the user's width; a phone's is the
-        // screen, beside the rail.
+        // The desktop's header: title, how things stand, its buttons, and
+        // the search field under them.
         #[cfg(desktop)]
-        let column = v_flex()
-            .relative()
-            .w(zpx(store_width(&self.store, Pane::RoomList, cx)))
-            .flex_none()
-            .child(resize_handle(Pane::RoomList, palette))
-            .border_r_1()
-            .border_color(palette.border_subtle);
-        #[cfg(not(desktop))]
-        let column = v_flex().relative().flex_1().min_w_0();
-        column
-            .h_full()
-            .bg(palette.card)
-            .children(space_banner)
-            .child(drag_strip(zpx(18.)))
-            .child(
-                v_flex()
+        let top = v_flex()
                     .relative()
                     .px(space(18.))
                     .pt(if has_banner { zpx(76.) } else { space(18.) })
@@ -2395,11 +2390,97 @@ impl Shell {
                             ),
                     )
                     .child(search_box)
-                    .children(chips),
-            )
-            .child(list)
-            .children(voice::panel(&self.store, palette, cx))
-            .children(self.user_bar(palette, cx))
+                    .children(chips);
+        // A phone's: the title beside round buttons, and search behind one of
+        // them until it's wanted, so the rooms start near the top.
+        #[cfg(not(desktop))]
+        let top = {
+            let searching = self.searching || !search.is_empty() || self.filters_open || filtered;
+            let round = |id: &'static str| {
+                div().id(id).size(zpx(38.)).flex().flex_none().items_center().justify_center().rounded_full().cursor_pointer().bg(palette.raised).active(|d| d.bg(palette.inset))
+            };
+            v_flex()
+                .px(space(16.))
+                .pt(if has_banner { zpx(76.) } else { zpx(14.) })
+                .pb(space(10.))
+                .gap(zpx(12.))
+                .child(
+                    h_flex()
+                        .gap(zpx(8.))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().font_weight(FontWeight::BOLD).text_size(zpx(22.)).text_color(palette.text).child(title))
+                                .children(status.map(|s| div().text_size(zpx(12.)).text_color(palette.idle).child(s))),
+                        )
+                        .when_some(open_space.clone(), |row, sp| {
+                            row.child(
+                                round("space-settings-btn")
+                                    .child(Icon::new(IconName::Settings).size(zpx(18.)).text_color(palette.text_secondary))
+                                    .on_click(cx.listener(move |this, _, window, cx| this.open_space_settings(sp.id.clone(), sp.name.clone(), SpaceSection::Profile, window, cx))),
+                            )
+                        })
+                        .when(!searching, |row| {
+                            row.child(round("open-search").child(Icon::new(IconName::Search).size(zpx(18.)).text_color(palette.text_secondary)).on_click(cx.listener(|this, _, window, cx| {
+                                this.searching = true;
+                                this.search.update(cx, |s, cx| s.focus(window, cx));
+                                cx.notify();
+                            })))
+                        })
+                        .child(
+                            round("create-room")
+                                .bg(palette.accent)
+                                .active(|d| d.opacity(0.85))
+                                .child(voice::icon("icons/plus.svg").size(zpx(18.)).text_color(palette.text_on_accent))
+                                .on_click(cx.listener(|this, _, window, cx| this.open_create(window, cx))),
+                        ),
+                )
+                .when(searching, |d| {
+                    d.child(
+                        h_flex().gap(zpx(12.)).child(search_box.flex_1()).child(
+                            div().id("search-cancel").py(zpx(8.)).text_size(zpx(15.)).text_color(palette.accent).cursor_pointer().child("cancel").on_click(cx.listener(|this, _, window, cx| {
+                                this.searching = false;
+                                this.filters_open = false;
+                                this.filter = Filter::All;
+                                this.search.update(cx, |s, cx| s.set_value("", window, cx));
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            })),
+                        ),
+                    )
+                })
+                .children(chips)
+        };
+
+        // The desktop's is a column of the user's width; a phone's is the
+        // screen beside the rail, a sheet with its corner rounded over the
+        // rail's ground.
+        #[cfg(desktop)]
+        let column = v_flex()
+            .relative()
+            .w(zpx(store_width(&self.store, Pane::RoomList, cx)))
+            .flex_none()
+            .child(resize_handle(Pane::RoomList, palette))
+            .border_r_1()
+            .border_color(palette.border_subtle);
+        #[cfg(not(desktop))]
+        let column = v_flex().relative().flex_1().min_w_0().rounded_tl(zpx(20.)).border_t_1().border_l_1().border_color(palette.border_subtle);
+        let column = column
+            .h_full()
+            .bg(palette.card)
+            .children(space_banner)
+            .when(cfg!(desktop), |d| d.child(drag_strip(zpx(18.))))
+            .child(top);
+        // A phone's own bar floats over the bottom of the list, which runs on
+        // under it far enough for the last room to clear it.
+        #[cfg(desktop)]
+        let column = column.child(list).children(voice::panel(&self.store, palette, cx)).children(self.user_bar(palette, cx));
+        #[cfg(not(desktop))]
+        let column = column
+            .child(div().relative().flex_1().min_h_0().flex().flex_col().child(list.pb(zpx(84.))).children(self.user_bar(palette, cx)))
+            .children(voice::panel(&self.store, palette, cx));
+        column
     }
 
     /// The top of a room, as ChatPane.tsx: its face, name and lock, the
@@ -2808,8 +2889,8 @@ impl Shell {
         let screen = h_flex().id("phone-screen").relative().items_stretch().flex_1().min_w_0().mt(-top).mb(-bottom);
         let rooms = |this: &Self, screen: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>| {
             screen
-                .child(column(this.rail(palette, cx).into_any_element(), div().bg(palette.card).border_r_1().border_color(palette.border_subtle), div().bg(palette.card).border_r_1().border_color(palette.border_subtle)).flex_none())
-                .child(column(this.room_list(palette, cx).into_any_element(), div().bg(palette.card), div().bg(palette.inset)).flex_1().min_w_0())
+                .child(column(this.rail(palette, cx).into_any_element(), div().bg(ground(palette)), div().bg(ground(palette))).flex_none().bg(ground(palette)))
+                .child(column(this.room_list(palette, cx).into_any_element(), div().bg(ground(palette)), div().bg(palette.card).border_l_1().border_color(palette.border_subtle)).flex_1().min_w_0().bg(ground(palette)))
         };
         let open = match (self.invite.clone(), room_open) {
             (Some(invite), true) => Some(column(
@@ -3673,6 +3754,12 @@ mod tests {
         assert_eq!(opened_message(2, 0), "opened 2 rooms to the space");
         assert_eq!(opened_message(1, 3), "opened 1 room to the space; 3 rooms need someone with more power");
     }
+}
+
+/// What a phone's rail and the room list's sheet sit on: a shade darker than
+/// the app's own, so the sheet's edge and corner show against it.
+fn ground(palette: &Palette) -> Hsla {
+    Hsla { l: (palette.app.l - 0.04).max(0.), ..palette.app }
 }
 
 /// Where a phone's swipe back is: following the finger (how far the room has
