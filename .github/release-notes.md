@@ -1,16 +1,9 @@
-## What's new in v0.12.53
+## What's new in v0.12.54
 
-### Much less disk activity
+### TIFF and BMP pictures show up
 
-horo no longer writes to disk constantly while it sits open. Before, an
-idle horo wrote close to 1 MB every second (several GB a day) to its local
-database, which could make the whole computer sluggish, especially on
-Linux. It now writes only when something actually changes.
-
-### Smoother video
-
-Video in calls is redrawn only when a new picture arrives, so watching
-video uses less CPU.
+Pictures sent as TIFF or BMP files now appear in chat. Before, they
+stayed on "loading…" forever.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
