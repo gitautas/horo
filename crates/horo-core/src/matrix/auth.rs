@@ -19,6 +19,7 @@ use matrix_sdk::{
     },
     store::RoomLoadSettings,
 };
+use matrix_sdk::cross_process_lock::CrossProcessLockConfig;
 use matrix_sdk_ui::sync_service::SyncService;
 use tokio::sync::Mutex;
 
@@ -78,6 +79,19 @@ fn encryption_settings() -> EncryptionSettings {
         auto_enable_backups: true,
     }
 }
+
+// Why every store is opened with `CrossProcessLockConfig::SingleProcess`.
+//
+// The SDK's default is a cross-process lock: a lease row in the crypto and
+// event-cache databases, renewed every 50 ms for as long as it is held. Each
+// renewal is a SQLite transaction, so an idle horo committed ~20 times a
+// second around the clock: ~0.8 MB/s of WAL writes and checkpoints, several
+// GB a day, enough to make a Linux desktop stall on I/O.
+//
+// The lock bought nothing: it only keeps out a *different* holder name, and
+// every horo process used the same default one ("main"), so two instances on
+// one store were never kept apart by it anyway. One app, one process, one
+// client per store: there is nobody to lock against.
 
 /// Ask a homeserver what it is and how one signs in to it.
 pub async fn discover(server: &str) -> Result<HomeserverInfo> {
@@ -536,6 +550,7 @@ async fn finish_login(
         .sqlite_store(&store_path, Some(&passphrase))
         .user_agent(user_agent())
         .with_encryption_settings(encryption_settings())
+        .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
         .handle_refresh_tokens()
         .build()
         .await?;
@@ -572,6 +587,7 @@ pub async fn restore(
         .sqlite_store(&restored.store_path, Some(&restored.store_passphrase))
         .user_agent(user_agent())
         .with_encryption_settings(encryption_settings())
+        .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
         .handle_refresh_tokens()
         .build()
         .await?;
