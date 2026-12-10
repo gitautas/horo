@@ -1,0 +1,13 @@
+--- a/src/platform.rs
++++ b/src/platform.rs
+@@ -2551,6 +2551,10 @@
+     pub suggestions: bool,
+     /// The action advertised on a software keyboard's confirm ("enter") key.
+     pub input_action: TextInputAction,
++    /// Whether the text is secret (a password): software keyboards then turn
++    /// off dictation, suggestions and their learned-word memory, and the
++    /// platform keeps the text out of screen captures.
++    pub secure: bool,
+ }
+ 
+ /// Automatic capitalization applied by software keyboards.

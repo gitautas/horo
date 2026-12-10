@@ -1,0 +1,70 @@
+--- a/src/input/base/state.rs
++++ b/src/input/base/state.rs
+@@ -512,6 +512,9 @@
+     pub(crate) readonly: bool,
+     pub(crate) text_align: TextAlign,
+     pub(super) masked: bool,
++    /// Made masked (a password): its keyboard stays a secure one while the
++    /// text is shown too.
++    pub(super) secret: bool,
+     pub(super) clean_on_escape: bool,
+     pub(super) submit_on_enter: bool,
+     /// Overrides for [`Self::text_input_configuration`].
+@@ -1014,6 +1017,7 @@
+             readonly: false,
+             text_align: TextAlign::Left,
+             masked: false,
++            secret: false,
+             clean_on_escape: false,
+             submit_on_enter: false,
+             input_action: None,
+@@ -1565,6 +1569,10 @@
+             autocapitalize: self.autocapitalize.unwrap_or(Autocapitalize::None),
+             suggestions: autocorrect,
+             input_action,
++            // A password keeps the secure keyboard (no dictation, no
++            // suggestions, nothing learned) while it's shown, too: showing it
++            // is for checking what was typed, not for typing it differently.
++            secure: self.secret || self.masked,
+         }
+     }
+ 
+@@ -4646,6 +4654,12 @@
+ }
+ 
+ impl<M: InputModeKind> EntityInputHandler for InputBaseState<M> {
++    /// The document's length for the platform's text input. UIKit will not
++    /// make an input first responder (so no keyboard, no typing) without it.
++    fn text_length_utf16(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<usize> {
++        Some(self.offset_to_utf16(self.text.len()))
++    }
++
+     fn text_for_range(
+         &mut self,
+         range_utf16: Range<usize>,
+@@ -4738,6 +4752,17 @@
+     ) {
+         let requested_intent = self.undo_manager.take_pending_intent();
+         if !self.is_editable() {
++            return;
++        }
++        // A software keyboard's return key arrives as inserted text, not as an
++        // Enter keystroke. Where Enter submits, it must submit here too.
++        if new_text == "\n"
++            && self.submit_on_enter
++            && self.ime_marked_range.is_none()
++            && !self.replaying_history
++        {
++            self.undo_manager.break_transaction_coalescing();
++            cx.emit(InputEvent::PressEnter { secondary: false, shift: false });
+             return;
+         }
+         let selection_before = *self.active_selection();
+@@ -13175,6 +13200,7 @@
+     /// Set with password masked state.
+     pub fn masked(mut self, masked: bool) -> Self {
+         self.masked = masked;
++        self.secret = masked;
+         self
+     }
+ 

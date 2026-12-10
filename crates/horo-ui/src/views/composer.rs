@@ -215,6 +215,9 @@ impl Composer {
             }
         })
         .detach();
+        // Ready to type into on the desktop. A phone opens a room to read it:
+        // the keyboard comes up when the box is tapped.
+        #[cfg(desktop)]
         input.update(cx, |state, cx| state.focus(window, cx));
         cx.subscribe(&input, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         // Leaving the room mustn't leave us "typing" there for everyone

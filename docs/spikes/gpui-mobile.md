@@ -49,7 +49,7 @@ Checked by you on the iPhone 13, all eight passed:
 
 gpui-component is desktop-first. Its input (in `gpui-base`) fails on iOS in
 two ways, both fixed by
-[`gpui-base-ios.patch`](../../spikes/gpui-mobile/ios/gpui-base-ios.patch).
+[`gpui-base-ios.patch`](../../apps/ios/ios/gpui-base-ios.patch).
 [`build.sh`](../../spikes/gpui-mobile/ios/build.sh) applies it to a copy of
 the registry source for the spike build only.
 

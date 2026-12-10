@@ -1188,6 +1188,14 @@ impl Store {
         cx.notify();
     }
 
+    /// Back from the open room to the list of them (a phone's back button).
+    pub fn back_to_rooms(&mut self, cx: &mut Context<Self>) {
+        self.room = None;
+        self.thread = None;
+        self.thread_preview = None;
+        cx.notify();
+    }
+
     /// Stop showing `room_id` (it was just left).
     pub fn close_room(&mut self, room_id: &str, cx: &mut Context<Self>) {
         if self.room.as_deref() == Some(room_id) {

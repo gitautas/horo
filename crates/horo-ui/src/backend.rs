@@ -80,11 +80,12 @@ impl Backend {
         let base = std::env::var_os("HORO_DATA").map(PathBuf::from);
         base.unwrap_or_else(|| {
             let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from).unwrap_or_default();
-            #[cfg(target_os = "macos")]
+            // iOS's HOME is the app's own container.
+            #[cfg(any(target_os = "macos", target_os = "ios"))]
             let dir = home.join("Library/Application Support");
             #[cfg(target_os = "windows")]
             let dir = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or(home);
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
             let dir = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local/share"));
             dir.join(IDENTIFIER)
         })

@@ -107,7 +107,17 @@ impl Render for AppView {
         // Any touch of the window counts as being here, for presence.
         let root = v_flex()
             .size_full()
-            .bg(palette.app)
+            .bg(palette.app);
+        // A phone draws under the notch, the home indicator and the keyboard:
+        // keep the app inside what's left. (The keyboard covers the home
+        // indicator, so only the larger of the two counts.)
+        #[cfg(not(desktop))]
+        let root = {
+            let insets = window.insets();
+            let safe = insets.safe_area;
+            root.pt(safe.top).pb(safe.bottom.max(insets.ime.bottom)).pl(safe.left).pr(safe.right)
+        };
+        let root = root
             .text_color(palette.text)
             .font_family(palette.body_font.clone())
             .on_mouse_move(cx.listener(|this, _: &gpui::MouseMoveEvent, _, cx| this.store.update(cx, |s, cx| s.activity(cx))))

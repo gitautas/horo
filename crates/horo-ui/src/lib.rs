@@ -3,7 +3,9 @@
 //!
 //! An app calls [`init`] with a [`Backend`], then [`open_window`].
 
-use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
+use gpui::{App, AppContext, WindowOptions};
+#[cfg(desktop)]
+use gpui::{Bounds, TitlebarOptions, WindowBounds, px, size};
 
 pub mod alerts;
 pub mod backend;
@@ -280,6 +282,7 @@ fn menus() -> Vec<gpui::Menu> {
 }
 
 /// The main window.
+#[cfg(desktop)]
 pub fn open_window(cx: &mut App) -> anyhow::Result<()> {
     // Where it was before a restart into an update, if that's still on a screen.
     let saved = cx.try_global::<resume::Pending>().and_then(|p| p.0.as_ref()?.window).filter(|w| resume::on_a_display(w, cx));
@@ -302,6 +305,18 @@ pub fn open_window(cx: &mut App) -> anyhow::Result<()> {
         ..Default::default()
     };
     let handle = cx.open_window(options, |window, cx| {
+        let view = cx.new(|cx| views::app::AppView::new(window, cx));
+        cx.new(|cx| gpui_component::Root::new(view, window, cx))
+    })?;
+    cx.set_global(resume::MainWindow(handle.into()));
+    cx.activate(true);
+    Ok(())
+}
+
+/// Open horo's window: on a phone, the screen.
+#[cfg(not(desktop))]
+pub fn open_window(cx: &mut App) -> anyhow::Result<()> {
+    let handle = cx.open_window(WindowOptions::default(), |window, cx| {
         let view = cx.new(|cx| views::app::AppView::new(window, cx));
         cx.new(|cx| gpui_component::Root::new(view, window, cx))
     })?;

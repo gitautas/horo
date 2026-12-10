@@ -3899,6 +3899,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "horo-ios"
+version = "0.12.54"
+dependencies = [
+ "gpui-pre",
+ "gpui-pre-ios",
+ "gpui-pre-platform",
+ "horo-core",
+ "horo-ui",
+ "rustls",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "horo-rtc"
 version = "0.12.54"
 dependencies = [

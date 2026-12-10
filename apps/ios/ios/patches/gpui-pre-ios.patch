@@ -1,0 +1,20 @@
+--- a/src/ios/text_input.rs
++++ b/src/ios/text_input.rs
+@@ -224,6 +224,8 @@
+     unsafe impl UITextInputTraits for TextInputView {
+         #[unsafe(method(keyboardType))]
+         fn keyboard_type(&self) -> UIKeyboardType { UIKeyboardType::Default }
++        #[unsafe(method(isSecureTextEntry))]
++        fn is_secure_text_entry(&self) -> bool { self.ivars().configuration.borrow().secure }
+         #[unsafe(method(autocorrectionType))]
+         fn autocorrection_type(&self) -> UITextAutocorrectionType {
+             if self.ivars().configuration.borrow().autocorrect { UITextAutocorrectionType::Yes } else { UITextAutocorrectionType::No }
+@@ -882,7 +884,8 @@
+             autocapitalize: Autocapitalize::Sentences,
+             suggestions: true,
+             input_action: TextInputAction::Search,
++            secure: true,
+         });
+         assert_eq!(view.autocorrectionType(), UITextAutocorrectionType::Yes);
+         assert_eq!(
+             view.autocapitalizationType(),

@@ -2303,16 +2303,21 @@ impl Shell {
         });
         let has_banner = space_banner.is_some();
 
-        let width = store_width(&self.store, Pane::RoomList, cx);
-        v_flex()
+        // The desktop's is a column of the user's width; a phone's is the
+        // screen, beside the rail.
+        #[cfg(desktop)]
+        let column = v_flex()
             .relative()
-            .w(zpx(width))
-            .h_full()
+            .w(zpx(store_width(&self.store, Pane::RoomList, cx)))
             .flex_none()
-            .bg(palette.card)
             .child(resize_handle(Pane::RoomList, palette))
             .border_r_1()
-            .border_color(palette.border_subtle)
+            .border_color(palette.border_subtle);
+        #[cfg(not(desktop))]
+        let column = v_flex().relative().flex_1().min_w_0();
+        column
+            .h_full()
+            .bg(palette.card)
             .children(space_banner)
             .child(drag_strip(zpx(18.)))
             .child(
@@ -2571,16 +2576,42 @@ impl Shell {
             .child(voice::icon("icons/info.svg").size(zpx(17.)).text_color(if info_open { palette.accent } else { palette.text_secondary }))
             .on_click(move |_, _, cx| store.update(cx, |s, cx| s.update_prefs(|p| p.show_info_panel = !p.show_info_panel, cx)));
 
+        // A phone: the way back to the list first, and of the buttons only
+        // the call; the rest wait for the room's own info screen.
+        #[cfg(not(desktop))]
+        let _ = (mute_button, pins_button, search_button, inbox_button, info_button);
+        #[cfg(not(desktop))]
+        let (back, buttons) = (
+            Some(back_button("room-back", palette).on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.back_to_rooms(cx))))),
+            h_flex().ml_auto().child(call_button),
+        );
+        #[cfg(desktop)]
+        let (back, buttons) = (
+            None::<gpui::Stateful<gpui::Div>>,
+            h_flex()
+                .ml_auto()
+                .gap(space(8.))
+                .child(div().mr(zpx(4.)).font_family(palette.mono_font.clone()).text_size(text(11.)).text_color(palette.text_tertiary).child(room.member_count.to_string()))
+                .child(mute_button)
+                .child(pins_button)
+                .child(search_button)
+                .child(call_button)
+                .child(inbox_button)
+                .child(info_button),
+        );
+
         h_flex()
             .relative()
             .flex_none()
-            .gap(space(14.))
-            .px(space(22.))
-            .py(space(14.))
+            .gap(space(if cfg!(desktop) { 14. } else { 10. }))
+            .pl(space(if cfg!(desktop) { 22. } else { 6. }))
+            .pr(space(if cfg!(desktop) { 22. } else { 14. }))
+            .py(space(if cfg!(desktop) { 14. } else { 10. }))
             .border_b_1()
             .border_color(palette.border_subtle)
             .bg(Hsla { a: 0.6, ..palette.card })
             .child(drag_strip(zpx(12.)))
+            .children(back)
             .child(face)
             .child(
                 v_flex()
@@ -2601,18 +2632,7 @@ impl Shell {
                     )
                     .children(subtitle),
             )
-            .child(
-                h_flex()
-                    .ml_auto()
-                    .gap(space(8.))
-                    .child(div().mr(zpx(4.)).font_family(palette.mono_font.clone()).text_size(text(11.)).text_color(palette.text_tertiary).child(room.member_count.to_string()))
-                    .child(mute_button)
-                    .child(pins_button)
-                    .child(search_button)
-                    .child(call_button)
-                    .child(inbox_button)
-                    .child(info_button),
-            )
+            .child(buttons)
             .into_any_element()
     }
 
@@ -2748,6 +2768,63 @@ impl Shell {
     }
 }
 
+impl Shell {
+    /// The rail, the room list and the open room side by side, with the
+    /// room's info beside them when it's open.
+    #[cfg(desktop)]
+    fn screens(&self, shell: gpui::Stateful<gpui::Div>, palette: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        shell.child(self.rail(palette, cx)).child(self.room_list(palette, cx)).map(|d| match self.invite.clone() {
+            Some(invite) => d.child(invite),
+            None => d.child(self.room_pane(palette, cx)).when(self.store.read(cx).prefs.show_info_panel, |d| d.children(self.info.clone())),
+        })
+    }
+
+    /// A phone shows one screen at a time: the rooms (with the spaces
+    /// rail), or the open room, or the invite to it, each with the way back.
+    #[cfg(not(desktop))]
+    fn screens(&self, shell: gpui::Stateful<gpui::Div>, palette: &Palette, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let room_open = self.store.read(cx).room.is_some();
+        match (self.invite.clone(), room_open) {
+            (Some(invite), true) => shell.child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(palette.app)
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .px(space(6.))
+                            .py(space(10.))
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
+                            .child(back_button("invite-back", palette).on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.back_to_rooms(cx))))),
+                    )
+                    .child(div().flex_1().min_h_0().flex().child(invite)),
+            ),
+            (None, true) => shell.child(self.room_pane(palette, cx)),
+            _ => shell.child(self.rail(palette, cx)).child(self.room_list(palette, cx)),
+        }
+    }
+}
+
+/// A phone's way back to the screen before, as a chevron sized for a thumb.
+#[cfg(not(desktop))]
+fn back_button(id: &'static str, palette: &Palette) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(zpx(40.))
+        .rounded_full()
+        .cursor_pointer()
+        .text_color(palette.accent)
+        .active(|d| d.bg(palette.raised))
+        .child(voice::icon("icons/chevron-left.svg").size(zpx(24.)))
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = cx.global::<Palette>().clone();
@@ -2755,10 +2832,11 @@ impl Render for Shell {
         // keyboard, and with nothing focused ⌘, (or any action) has no path
         // to the shell's handlers. Take it back: the room's composer, so
         // typing just works, or the shell itself.
+        // (Not the composer on a phone: focusing it brings the keyboard up.)
         if window.focused(cx).is_none() {
             match &self.timeline {
-                Some((_, _, composer)) => composer.update(cx, |c, cx| c.focus(window, cx)),
-                None => self.focus.focus(window, cx),
+                Some((_, _, composer)) if cfg!(desktop) => composer.update(cx, |c, cx| c.focus(window, cx)),
+                _ => self.focus.focus(window, cx),
             }
         }
         h_flex()
@@ -2947,13 +3025,7 @@ impl Render for Shell {
             .on_drop(cx.listener(|this, _: &voice::ResizedCallPip, _, cx| {
                 this.store.update(cx, |s, cx| s.end_call_pip_resize(cx));
             }))
-            .child(self.rail(&palette, cx))
-            .child(self.room_list(&palette, cx))
-            .map(|d| match self.invite.clone() {
-                Some(invite) => d.child(invite),
-                None => d
-                    .child(self.room_pane(&palette, cx)).when(self.store.read(cx).prefs.show_info_panel, |d| d.children(self.info.clone())),
-            })
+            .map(|d| self.screens(d, &palette, cx))
             .relative()
             .children(voice::floating(&self.store, &palette, window, cx))
             .children(voice::fullscreen(&self.store, &palette, window, cx))

@@ -1,0 +1,24 @@
+[package]
+name = "horo-ios"
+description = "horo on iPhone and iPad"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[[bin]]
+name = "horo"
+path = "src/main.rs"
+
+# iOS only: on any other target this is an empty binary, so a workspace build
+# on the desktop compiles nothing extra (and gpui_platform's features for
+# iOS never unify into the desktop app's).
+[target.'cfg(target_os = "ios")'.dependencies]
+horo-ui = { path = "../../crates/horo-ui" }
+horo-core.workspace = true
+gpui.workspace = true
+# runtime_shaders: Xcode 27 ships without the offline Metal compiler.
+gpui_platform = { workspace = true, features = ["runtime_shaders"] }
+gpui_ios = { package = "gpui-pre-ios", version = "=0.3.12" }
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }

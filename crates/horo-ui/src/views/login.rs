@@ -21,6 +21,8 @@ use horo_core::{
     matrix::auth,
 };
 
+#[cfg(not(desktop))]
+use gpui_component::Sizable;
 use crate::theme::zpx;
 use crate::{
     backend::Backend,
@@ -295,18 +297,51 @@ impl Login {
     }
 }
 
-/// A rounded field with its icon, as the WebView build's `Field`.
-fn field(input: &Entity<InputState>, icon_path: &'static str, masked: bool, palette: &Palette) -> impl IntoElement {
+/// A rounded field with its icon, as the WebView build's `Field`. A tap
+/// anywhere on it types into it; a masked one has an eye to show what's typed.
+fn field(input: &Entity<InputState>, icon_path: &'static str, masked: bool, palette: &Palette, cx: &App) -> impl IntoElement {
+    let shown = masked && !input.read(cx).presentation().is_masked();
     h_flex()
+        .id(gpui::ElementId::View(input.entity_id()))
         .gap(space(10.))
-        .px(space(16.))
+        .pl(space(16.))
+        .pr(space(if masked { 4. } else { 16. }))
         .py(space(6.))
         .rounded_full()
         .bg(palette.inset)
         .border_1()
         .border_color(palette.border_subtle)
+        .cursor_text()
+        .on_click({
+            let input = input.clone();
+            move |_, window, cx| input.update(cx, |state, cx| state.focus(window, cx))
+        })
         .child(icon(icon_path).size(zpx(14.)).text_color(palette.text_tertiary))
-        .child(div().flex_1().text_size(text(14.)).child(Input::new(input).appearance(false).when(masked, |i| i.mask_toggle())))
+        .child(div().flex_1().text_size(text(14.)).child(Input::new(input).appearance(false)))
+        .when(masked, |row| {
+            // Sized for a fingertip and drawn like the field's own icon, not
+            // as a button inside the field. Leaves the focus where it was, so
+            // the keyboard stays up.
+            let input = input.clone();
+            row.child(
+                div()
+                    .id("mask-toggle")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(zpx(36.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_color(if shown { palette.text_secondary } else { palette.text_tertiary })
+                    .active(|d| d.bg(palette.border_subtle))
+                    .child(icon(if shown { "icons/eye-off.svg" } else { "icons/eye.svg" }).size(zpx(16.)))
+                    .on_click(move |_, window, cx| {
+                        cx.stop_propagation();
+                        input.update(cx, |state, cx| state.toggle_masked(window, cx));
+                    }),
+            )
+        })
 }
 
 fn hint(words: impl Into<SharedString>, palette: &Palette) -> impl IntoElement {
@@ -331,13 +366,13 @@ impl Login {
         match self.next() {
             Next::Details => v_flex()
                 .gap(zpx(10.))
-                .child(field(&self.username, "icons/user.svg", false, palette))
-                .child(field(&self.password, "icons/lock.svg", true, palette))
-                .child(field(&self.confirm, "icons/lock.svg", true, palette))
+                .child(field(&self.username, "icons/user.svg", false, palette, cx))
+                .child(field(&self.password, "icons/lock.svg", true, palette, cx))
+                .child(field(&self.confirm, "icons/lock.svg", true, palette, cx))
                 .into_any_element(),
             Next::Token => v_flex()
                 .child(hint("this server is invite-only. paste the registration token you were given.", palette))
-                .child(field(&self.token, "icons/ticket.svg", false, palette))
+                .child(field(&self.token, "icons/ticket.svg", false, palette, cx))
                 .into_any_element(),
             Next::Terms => {
                 let policies = self.challenge.as_ref().map(|c| c.policies.clone()).unwrap_or_default();
@@ -371,7 +406,7 @@ impl Login {
             }
             Next::Email if self.email_token.is_none() => v_flex()
                 .child(hint("this server wants an email address for your account. we'll send it a link.", palette))
-                .child(field(&self.email, "icons/mail.svg", false, palette))
+                .child(field(&self.email, "icons/mail.svg", false, palette, cx))
                 .into_any_element(),
             Next::Email => {
                 let busy = self.busy;
@@ -416,7 +451,7 @@ impl Login {
         let Some(info) = self.info.clone() else { return div().into_any_element() };
         let mut body = v_flex();
         if info.supports_password {
-            body = body.gap(zpx(10.)).child(field(&self.username, "icons/user.svg", false, palette)).child(field(&self.password, "icons/lock.svg", true, palette));
+            body = body.gap(zpx(10.)).child(field(&self.username, "icons/user.svg", false, palette, cx)).child(field(&self.password, "icons/lock.svg", true, palette, cx));
         }
         if info.supports_sso {
             let providers: Vec<(Option<String>, String)> = if info.sso_providers.is_empty() {
@@ -485,7 +520,7 @@ impl Render for Login {
 
         let body: AnyElement = match self.stage {
             Stage::Server => v_flex()
-                .child(field(&self.server, "icons/globe.svg", false, &palette))
+                .child(field(&self.server, "icons/globe.svg", false, &palette, cx))
                 .child(
                     div()
                         .mt(zpx(8.))
@@ -521,7 +556,66 @@ impl Render for Login {
             _ => None,
         };
 
-        div().size_full().flex().items_center().justify_center().bg(palette.app).child(
+        let tagline = div().mt(zpx(10.)).text_size(text(13.5)).text_color(palette.text_secondary).child("a cute matrix client~");
+        let form = v_flex()
+            .mt(zpx(26.))
+            .child(div().mb(zpx(8.)).text_size(text(11.)).font_weight(FontWeight::BOLD).text_color(palette.text_tertiary).child(caption))
+            .child(body);
+        let error = error.map(|e| {
+            div()
+                .mt(zpx(16.))
+                .px(space(14.))
+                .py(space(10.))
+                .rounded(corner(14.))
+                .bg(gpui::Hsla { a: 0.12, ..palette.danger })
+                .border_1()
+                .border_color(gpui::Hsla { a: 0.35, ..palette.danger })
+                .text_size(text(12.5))
+                .line_height(gpui::relative(1.5))
+                .text_color(palette.danger)
+                .child(e)
+        });
+        let submit = show_submit.then(|| {
+            let button = Button::new("login-submit")
+                .primary()
+                .w_full()
+                .label(if self.busy { "one moment…" } else { submit_label })
+                .loading(self.busy)
+                .disabled(!can_submit)
+                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx)));
+            // A thumb-sized button on a phone.
+            #[cfg(not(desktop))]
+            let button = button.large();
+            h_flex().mt(zpx(22.)).child(button)
+        });
+        let switch = switch.map(|(prompt, action, target)| {
+            h_flex()
+                .mt(zpx(14.))
+                .gap_1()
+                .text_size(text(12.5))
+                .text_color(palette.text_tertiary)
+                .child(prompt)
+                .child(
+                    div()
+                        .id("login-switch")
+                        .cursor_pointer()
+                        .text_color(palette.accent_quaternary)
+                        .child(action)
+                        .on_click(cx.listener(move |this, _, window, cx| this.go_to(target, window, cx))),
+                )
+        });
+        let keys_note = h_flex()
+            .mt(zpx(20.))
+            .gap(space(8.))
+            .font_family(palette.mono_font.clone())
+            .text_size(text(10.5))
+            .text_color(palette.text_tertiary)
+            .child(icon("icons/shield-check.svg").size(zpx(12.)).text_color(palette.accent))
+            .child("keys stay on this device, in your system keychain");
+
+        // The desktop: a card in the middle of the window.
+        #[cfg(desktop)]
+        let screen = div().size_full().flex().items_center().justify_center().bg(palette.app).child(
             v_flex()
                 .w(zpx(396.))
                 .p(space(30.))
@@ -531,66 +625,41 @@ impl Render for Login {
                 .border_color(palette.border_subtle)
                 .shadow_lg()
                 .child(img(crate::views::shell::logo(&palette)).w(zpx(40. * 830.3 / 295.9)).h(zpx(40.)))
-                .child(div().mt(zpx(10.)).text_size(text(13.5)).text_color(palette.text_secondary).child("a cute matrix client~"))
-                .child(
+                .child(tagline)
+                .child(form)
+                .children(error)
+                .children(submit)
+                .children(switch)
+                .child(keys_note),
+        );
+
+        // A phone: the whole screen, no card. The form scrolls under the
+        // top; the button stays at the bottom, where the thumb is and where
+        // the keyboard pushes it up to.
+        #[cfg(not(desktop))]
+        let screen = v_flex()
+            .size_full()
+            .bg(palette.app)
+            .child(
+                div().id("login-scroll").flex_1().min_h_0().overflow_y_scroll().child(
                     v_flex()
-                        .mt(zpx(26.))
-                        .child(div().mb(zpx(8.)).text_size(text(11.)).font_weight(FontWeight::BOLD).text_color(palette.text_tertiary).child(caption))
-                        .child(body),
-                )
-                .children(error.map(|e| {
-                    div()
-                        .mt(zpx(16.))
-                        .px(space(14.))
-                        .py(space(10.))
-                        .rounded(corner(14.))
-                        .bg(gpui::Hsla { a: 0.12, ..palette.danger })
-                        .border_1()
-                        .border_color(gpui::Hsla { a: 0.35, ..palette.danger })
-                        .text_size(text(12.5))
-                        .line_height(gpui::relative(1.5))
-                        .text_color(palette.danger)
-                        .child(e)
-                }))
-                .when(show_submit, |d| {
-                    d.child(
-                        h_flex().mt(zpx(22.)).child(
-                            Button::new("login-submit")
-                                .primary()
-                                .w_full()
-                                .label(if self.busy { "one moment…" } else { submit_label })
-                                .loading(self.busy)
-                                .disabled(!can_submit)
-                                .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                        ),
-                    )
-                })
-                .children(switch.map(|(prompt, action, target)| {
-                    h_flex()
-                        .mt(zpx(14.))
-                        .gap_1()
-                        .text_size(text(12.5))
-                        .text_color(palette.text_tertiary)
-                        .child(prompt)
-                        .child(
-                            div()
-                                .id("login-switch")
-                                .cursor_pointer()
-                                .text_color(palette.accent_quaternary)
-                                .child(action)
-                                .on_click(cx.listener(move |this, _, window, cx| this.go_to(target, window, cx))),
-                        )
-                }))
-                .child(
-                    h_flex()
-                        .mt(zpx(20.))
-                        .gap(space(8.))
-                        .font_family(palette.mono_font.clone())
-                        .text_size(text(10.5))
-                        .text_color(palette.text_tertiary)
-                        .child(icon("icons/shield-check.svg").size(zpx(12.)).text_color(palette.accent))
-                        .child("keys stay on this device, in your system keychain"),
+                        .px(space(24.))
+                        .pt(zpx(56.))
+                        .pb(zpx(16.))
+                        .child(img(crate::views::shell::logo(&palette)).w(zpx(52. * 830.3 / 295.9)).h(zpx(52.)))
+                        .child(tagline)
+                        .child(form.mt(zpx(40.)))
+                        .children(error)
+                        .child(keys_note),
                 ),
-        )
+            )
+            .child(
+                v_flex()
+                    .px(space(24.))
+                    .pb(zpx(12.))
+                    .children(submit.map(|s| s.mt(zpx(8.))))
+                    .children(switch.map(|s| s.justify_center())),
+            );
+        screen
     }
 }
