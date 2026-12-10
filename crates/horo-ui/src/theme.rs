@@ -547,7 +547,11 @@ pub struct Palette {
     pub radius_md: Pixels,
     pub radius_lg: Pixels,
     pub body_font: SharedString,
+    /// The theme's own heading face; on a phone, the body's, as its apps have
+    /// one face throughout.
     pub heading_font: SharedString,
+    /// What "horo" itself is written in, on a phone too.
+    pub wordmark_font: SharedString,
     pub mono_font: SharedString,
 }
 
@@ -598,8 +602,9 @@ impl Palette {
             radius_sm: px(b.radii[0]),
             radius_md: px(b.radii[1]),
             radius_lg: px(b.radii[2]),
+            heading_font: if cfg!(desktop) { b.heading_font.into() } else { body.clone().into() },
+            wordmark_font: b.heading_font.into(),
             body_font: body.into(),
-            heading_font: b.heading_font.into(),
             mono_font: MONO_FONT.into(),
         }
     }
@@ -638,9 +643,13 @@ impl Palette {
         color!(overlay);
         if let Some(f) = file.fonts.body.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             self.body_font = f.to_owned().into();
+            if cfg!(not(desktop)) {
+                self.heading_font = self.body_font.clone();
+            }
         }
         if let Some(f) = file.fonts.heading.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             self.heading_font = f.to_owned().into();
+            self.wordmark_font = self.heading_font.clone();
         }
         if let Some(f) = file.fonts.mono.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             self.mono_font = f.to_owned().into();
@@ -792,7 +801,12 @@ pub fn apply(appearance: &Appearance, data_dir: Option<&std::path::Path>, cx: &m
     for (slot, colour) in NAME_COLOURS.iter().zip(name_hex) {
         slot.store(colour, Ordering::Relaxed);
     }
-    let scales = b.scales;
+    let mut scales = b.scales;
+    if cfg!(not(desktop)) {
+        // Those make up for how small the serif runs, and a phone has none.
+        scales.heading = scales.heading.min(1.);
+        scales.label = scales.label.min(1.25);
+    }
     write(&TEXT_SCALE, scales.text);
     write(&HEADING_SCALE, scales.heading);
     write(&LABEL_SCALE, scales.label);

@@ -2549,13 +2549,14 @@ impl Shell {
             .when(!room.is_direct, |d| d.child(channel_badge(room.is_video_room, 18., palette.app, palette)))
             .children(shown.as_ref().map(|(s, _)| presence_dot(*s, zpx(13.), palette.app, palette)));
 
+        let small = if cfg!(desktop) { palette.mono_font.clone() } else { palette.body_font.clone() };
         let subtitle: Option<AnyElement> = if room.dm_user_id.is_some() {
             shown.map(|(state, dto)| {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or_default();
                 h_flex()
                     .mt(zpx(3.))
                     .gap(space(6.))
-                    .font_family(palette.mono_font.clone())
+                    .font_family(small)
                     .text_size(text(11.5))
                     .text_color(palette.text_tertiary)
                     .child(div().size(zpx(7.)).rounded_full().flex_none().bg(match state {
@@ -2574,7 +2575,7 @@ impl Shell {
                     .min_w_0()
                     .children(room.topic.clone().map(|t| div().truncate().text_size(text(12.5)).text_color(palette.text_secondary).child(t.replace('\n', " "))))
                     .children(room.canonical_alias.clone().map(|a| {
-                        div().flex_none().font_family(palette.mono_font.clone()).text_size(text(11.5)).text_color(palette.text_tertiary).child(a)
+                        div().flex_none().font_family(small).text_size(text(11.5)).text_color(palette.text_tertiary).child(a)
                     }))
                     .into_any_element()
             })

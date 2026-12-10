@@ -1456,7 +1456,7 @@ impl Settings {
             .child(heading(palette, "about"))
             .child(
                 card(palette)
-                    .child(div().font_family(palette.heading_font.clone()).text_size(zpx(36.)).text_color(palette.accent).child("horo"))
+                    .child(div().font_family(palette.wordmark_font.clone()).text_size(zpx(36.)).text_color(palette.accent).child("horo"))
                     .child(div().text_sm().text_color(palette.text_secondary).child("a cute matrix client~"))
                     .child(
                         v_flex()

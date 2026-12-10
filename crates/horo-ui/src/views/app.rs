@@ -147,7 +147,7 @@ impl Render for AppView {
         } else {
             root.child(
                 div().flex_1().min_h_0().w_full().flex().items_center().justify_center().child(
-                    div().font_family(palette.heading_font.clone()).text_size(zpx(40.)).text_color(palette.text_tertiary).child("horo"),
+                    div().font_family(palette.wordmark_font.clone()).text_size(zpx(40.)).text_color(palette.text_tertiary).child("horo"),
                 ),
             )
         };
