@@ -76,6 +76,10 @@ pub struct Shell {
     search: Entity<InputState>,
     filter: Filter,
     filters_open: bool,
+    /// A phone's swipe back from the open room, while it's under way: how
+    /// far the room has been pulled toward the right edge, 0 to 1.
+    #[cfg(not(desktop))]
+    swiping_back: Option<f32>,
     /// Rooms in the open space's hierarchy (for listing unjoined channels),
     /// keyed by `(space_id, children_snapshot)`.
     space_hierarchy: Option<(String, Vec<String>, Vec<PublicRoom>)>,
@@ -128,7 +132,7 @@ impl Shell {
             }
         })
         .detach();
-        let mut shell = Shell { store, timeline: None, info: None, explore: None, create: None, room_settings: None, invite: None, space_menu: None, room_menu: None, room_menu_can_delete: None, category_menu: None, category_dialog: None, invite_to_space: None, space_settings: None, leave_space: None, browse: None, settings: None, quick_switcher: None, status_menu: None, status_input, profile: None, focus, search, filter: Filter::All, filters_open: false, space_hierarchy: None, joining: HashSet::new(), inbox_open: false, inbox_tab: InboxTab::Unreads, shortcuts_open: false };
+        let mut shell = Shell { store, timeline: None, info: None, explore: None, create: None, room_settings: None, invite: None, space_menu: None, room_menu: None, room_menu_can_delete: None, category_menu: None, category_dialog: None, invite_to_space: None, space_settings: None, leave_space: None, browse: None, settings: None, quick_switcher: None, status_menu: None, status_input, profile: None, focus, search, filter: Filter::All, filters_open: false, space_hierarchy: None, joining: HashSet::new(), inbox_open: false, inbox_tab: InboxTab::Unreads, shortcuts_open: false, #[cfg(not(desktop))] swiping_back: None };
         shell.follow_room(window, cx);
         shell.follow_space(cx);
         shell.follow_settings(window, cx);
@@ -2801,36 +2805,61 @@ impl Shell {
         let header_strip = || div().bg(palette.app).child(div().size_full().bg(Hsla { a: 0.6, ..palette.card }));
         let room_open = self.store.read(cx).room.is_some();
         // (Stretched, not centred as h_flex has it: the columns run top to bottom.)
-        let screen = h_flex().items_stretch().flex_1().min_w_0().mt(-top).mb(-bottom);
-        let screen = match (self.invite.clone(), room_open) {
-            (Some(invite), true) => screen.child(
-                column(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .bg(palette.app)
-                        .child(
-                            h_flex()
-                                .flex_none()
-                                .px(space(6.))
-                                .py(space(10.))
-                                .border_b_1()
-                                .border_color(palette.border_subtle)
-                                .child(back_button("invite-back", palette).on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.back_to_rooms(cx))))),
-                        )
-                        .child(div().flex_1().min_h_0().flex().child(invite))
-                        .into_any_element(),
-                    div().bg(palette.app),
-                    div().bg(palette.app),
-                )
-                .flex_1()
-                .min_w_0(),
-            ),
-            (None, true) => screen.child(column(self.room_pane(palette, cx).into_any_element(), header_strip(), div().bg(palette.app)).flex_1().min_w_0()),
-            _ => screen
-                .child(column(self.rail(palette, cx).into_any_element(), div().bg(palette.card).border_r_1().border_color(palette.border_subtle), div().bg(palette.card).border_r_1().border_color(palette.border_subtle)).flex_none())
-                .child(column(self.room_list(palette, cx).into_any_element(), div().bg(palette.card), div().bg(palette.inset)).flex_1().min_w_0()),
+        let screen = h_flex().id("phone-screen").relative().items_stretch().flex_1().min_w_0().mt(-top).mb(-bottom);
+        let rooms = |this: &Self, screen: gpui::Stateful<gpui::Div>, cx: &mut Context<Self>| {
+            screen
+                .child(column(this.rail(palette, cx).into_any_element(), div().bg(palette.card).border_r_1().border_color(palette.border_subtle), div().bg(palette.card).border_r_1().border_color(palette.border_subtle)).flex_none())
+                .child(column(this.room_list(palette, cx).into_any_element(), div().bg(palette.card), div().bg(palette.inset)).flex_1().min_w_0())
+        };
+        let open = match (self.invite.clone(), room_open) {
+            (Some(invite), true) => Some(column(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(palette.app)
+                    .child(
+                        h_flex()
+                            .flex_none()
+                            .px(space(6.))
+                            .py(space(10.))
+                            .border_b_1()
+                            .border_color(palette.border_subtle)
+                            .child(back_button("invite-back", palette).on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.back_to_rooms(cx))))),
+                    )
+                    .child(div().flex_1().min_h_0().flex().child(invite))
+                    .into_any_element(),
+                div().bg(palette.app),
+                div().bg(palette.app),
+            )),
+            (None, true) => Some(column(self.room_pane(palette, cx).into_any_element(), header_strip(), div().bg(palette.app))),
+            _ => None,
+        };
+        let Some(open) = open else { return shell.items_stretch().child(rooms(self, screen, cx)) };
+        // The swipe from the left edge back to the rooms. iOS hands every
+        // step of it to where the finger started, so the screen (which stays
+        // put) takes it, not the room (which moves with the finger).
+        let screen = screen.on_back_gesture(cx.listener(|this, event: &gpui::BackGestureEvent, _, cx| {
+            match event.phase {
+                gpui::BackGesturePhase::Started | gpui::BackGesturePhase::Progressed => this.swiping_back = Some(event.progress.clamp(0., 1.)),
+                gpui::BackGesturePhase::Committed => {
+                    this.swiping_back = None;
+                    this.store.update(cx, |s, cx| s.back_to_rooms(cx));
+                }
+                gpui::BackGesturePhase::Cancelled => this.swiping_back = None,
+            }
+            cx.notify();
+        }));
+        let screen = match self.swiping_back {
+            // Mid-swipe, the rooms are underneath, a little dimmed, and the
+            // room is pulled across them with its shadow on their side.
+            Some(progress) => {
+                let width = window.viewport_size().width;
+                rooms(self, screen, cx)
+                    .child(div().absolute().inset_0().bg(Hsla { a: 0.25 * (1. - progress), ..gpui::black() }))
+                    .child(div().absolute().top_0().bottom_0().left(width * progress).w_full().flex().shadow_lg().child(open.flex_1().min_w_0()))
+            }
+            None => screen.child(open.flex_1().min_w_0()),
         };
         shell.items_stretch().child(screen)
     }
