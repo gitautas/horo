@@ -36,6 +36,7 @@ media = [
   "dep:windows",
   "dep:libloading",
   "dep:objc2",
+  "dep:block2",
   "dep:objc2-foundation",
   "dep:objc2-audio-toolbox",
   "dep:objc2-core-audio-types",
@@ -161,7 +162,9 @@ libloading = { version = "0.8", optional = true }
 # for the microphone and loudspeaker together (src/devices/ios.rs).
 [target.'cfg(target_os = "ios")'.dependencies]
 objc2 = { version = "0.6", optional = true }
-objc2-foundation = { version = "0.3.2", optional = true, features = ["NSError", "NSString"] }
+# The session's notifications (interruptions, route changes) arrive in blocks.
+block2 = { version = "0.6", optional = true }
+objc2-foundation = { version = "0.3.2", optional = true, features = ["NSError", "NSObject", "NSString", "NSNotification", "NSOperation", "NSDictionary", "NSValue", "block2"] }
 objc2-audio-toolbox = { version = "0.3.2", optional = true, features = ["AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnitProperties", "objc2-core-audio-types"] }
 objc2-core-audio-types = { version = "0.3.2", optional = true, features = ["CoreAudioBaseTypes"] }
 objc2-avf-audio = { version = "0.3.2", optional = true, features = ["AVAudioSession", "AVAudioSessionTypes"] }

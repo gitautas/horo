@@ -16,22 +16,40 @@
 //! lock-free rings; a thread of [`Duplex`]'s own converts them to and from
 //! 48 kHz frames and calls the call's code.
 //!
-//! Not handled yet: interruptions (a phone call, Siri) and route changes
-//! that change the session's rate (Bluetooth headsets); both end in
-//! silence until the call's audio is started again. The app must have
-//! asked for the microphone first, and its Info.plist must say why
-//! (`NSMicrophoneUsageDescription`), or VPIO records silence.
+//! The session's notifications keep a call going through what iOS does to
+//! it ([`Observers`]):
+//! - an interruption (a phone call, Siri, an alarm) stops the unit; when it
+//!   ends, the session and unit are opened again;
+//! - a route change that moves the hardware rate (a Bluetooth headset runs
+//!   at 16 kHz) opens them again at the new rate; one that keeps it is the
+//!   unit's to follow;
+//! - the media services restarting (rare, but it happens) means everything
+//!   audio was is gone, so it's all opened again.
+//!
+//! Reopening that fails (another app still holds the audio) is tried again
+//! every 300 ms until it works or the call ends.
+//!
+//! The app must have asked for the microphone first, and its Info.plist
+//! must say why (`NSMicrophoneUsageDescription`), or VPIO records silence.
 
 use std::{
     ffi::c_void,
     ptr::NonNull,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
     thread::JoinHandle,
+    time::Instant,
 };
+
+use block2::RcBlock;
+use objc2::{
+    rc::Retained,
+    runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
+};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSNumber};
 
 use objc2_audio_toolbox::{
     AURenderCallbackStruct, AudioComponentDescription, AudioComponentFindNext, AudioComponentInstanceDispose,
@@ -42,8 +60,10 @@ use objc2_audio_toolbox::{
     kAudioUnitScope_Input, kAudioUnitScope_Output, kAudioUnitSubType_VoiceProcessingIO, kAudioUnitType_Output,
 };
 use objc2_avf_audio::{
-    AVAudioSession, AVAudioSessionCategoryOptions, AVAudioSessionCategoryPlayAndRecord, AVAudioSessionModeDefault,
-    AVAudioSessionModeVoiceChat, AVAudioSessionSetActiveOptions,
+    AVAudioSession, AVAudioSessionCategoryOptions, AVAudioSessionCategoryPlayAndRecord, AVAudioSessionInterruptionNotification,
+    AVAudioSessionInterruptionType, AVAudioSessionInterruptionTypeKey, AVAudioSessionMediaServicesWereResetNotification,
+    AVAudioSessionModeDefault, AVAudioSessionModeVoiceChat, AVAudioSessionRouteChangeNotification,
+    AVAudioSessionSetActiveOptions,
 };
 use objc2_core_audio_types::{
     AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, kAudioFormatFlagIsFloat,
@@ -54,7 +74,7 @@ use ringbuf::{
     traits::{Consumer, Observer, Producer, Split},
 };
 
-use super::{DeviceError, DeviceStats, FRAME, FromFrames, POLL, Result, SAMPLE_RATE, ToFrames};
+use super::{DeviceError, DeviceStats, FRAME, FromFrames, POLL, REOPEN_AFTER, Result, SAMPLE_RATE, ToFrames};
 
 /// `'rioc'`: not exported by objc2-audio-toolbox.
 const SUBTYPE_REMOTE_IO: u32 = 0x7269_6f63;
@@ -75,8 +95,11 @@ pub struct Duplex {
     /// Loudspeaker frames requested, and samples played as silence because
     /// the ring ran dry.
     pub playback_stats: Arc<DeviceStats>,
-    /// The session's hardware rate, before conversion.
-    pub device_rate: u32,
+    /// The session's hardware rate, before conversion: it can change while
+    /// the call runs (see [`Duplex::device_rate`]).
+    rate: Arc<AtomicU32>,
+    /// How often the session and unit were opened again (see [`Duplex::reopens`]).
+    reopens: Arc<AtomicU64>,
 }
 
 impl Duplex {
@@ -93,18 +116,46 @@ impl Duplex {
         let capture_stats = Arc::new(DeviceStats::default());
         let playback_stats = Arc::new(DeviceStats::default());
         let (ready_tx, ready_rx) = mpsc::channel();
+        let rate = Arc::new(AtomicU32::new(0));
+        let reopens = Arc::new(AtomicU64::new(0));
         let thread = {
-            let (stop, capture_stats, playback_stats) = (stop.clone(), capture_stats.clone(), playback_stats.clone());
+            let shared = Shared {
+                stop: stop.clone(),
+                capture_stats: capture_stats.clone(),
+                playback_stats: playback_stats.clone(),
+                rate: rate.clone(),
+                reopens: reopens.clone(),
+            };
             std::thread::Builder::new()
                 .name("horo-voice-io".into())
-                .spawn(move || {
-                    duplex_thread(voice_processing, on_frame, next_frame, stop, capture_stats, playback_stats, ready_tx)
-                })
+                .spawn(move || duplex_thread(voice_processing, on_frame, next_frame, shared, ready_tx))
                 .map_err(|e| DeviceError::Cpal(e.to_string()))?
         };
-        let device_rate = ready_rx.recv().map_err(|_| DeviceError::Cpal("audio unit thread died".into()))??;
-        Ok(Duplex { stop, thread: Some(thread), capture_stats, playback_stats, device_rate })
+        ready_rx.recv().map_err(|_| DeviceError::Cpal("audio unit thread died".into()))??;
+        Ok(Duplex { stop, thread: Some(thread), capture_stats, playback_stats, rate, reopens })
     }
+
+    /// The session's hardware rate now, before conversion; 0 while the
+    /// unit is being opened again.
+    pub fn device_rate(&self) -> u32 {
+        self.rate.load(Ordering::Relaxed)
+    }
+
+    /// How often iOS made the call's audio start over: an interruption
+    /// ending, a route change that moved the rate, the media services
+    /// restarting.
+    pub fn reopens(&self) -> u64 {
+        self.reopens.load(Ordering::Relaxed)
+    }
+}
+
+/// What [`Duplex`] shares with its thread.
+struct Shared {
+    stop: Arc<AtomicBool>,
+    capture_stats: Arc<DeviceStats>,
+    playback_stats: Arc<DeviceStats>,
+    rate: Arc<AtomicU32>,
+    reopens: Arc<AtomicU64>,
 }
 
 impl Drop for Duplex {
@@ -120,55 +171,202 @@ fn duplex_thread(
     voice_processing: bool,
     mut on_frame: impl FnMut(&[f32; FRAME]),
     mut next_frame: impl FnMut(&mut [f32; FRAME]),
-    stop: Arc<AtomicBool>,
-    capture_stats: Arc<DeviceStats>,
-    playback_stats: Arc<DeviceStats>,
-    ready: mpsc::Sender<Result<u32>>,
+    shared: Shared,
+    ready: mpsc::Sender<Result<()>>,
 ) {
-    let opened = activate_session(voice_processing).and_then(|rate| {
-        // Half a second of headroom each way, as on the desktop.
-        let (mic, from_mic) = HeapRb::<f32>::new(rate as usize / 2).split();
-        let (mut to_speaker, speaker) = HeapRb::<f32>::new(rate as usize / 2).split();
-        let to_frames = ToFrames::new(rate).map_err(DeviceError::Resampler)?;
-        let mut from_frames = FromFrames::new(rate).map_err(DeviceError::Resampler)?;
-        // Prime the loudspeaker before the unit starts, so its first
-        // callback isn't empty.
-        let target = (rate as usize / 1000) * 40;
-        fill(&mut to_speaker, &mut from_frames, target, &mut next_frame, &playback_stats);
-        let unit = Unit::start(
-            voice_processing,
-            rate,
-            Io { unit: std::ptr::null_mut(), mic, speaker, scratch: vec![0.0; MAX_SLICE], capture_stats: capture_stats.clone(), playback_stats: playback_stats.clone() },
-        )?;
-        Ok((unit, from_mic, to_speaker, to_frames, from_frames, rate, target))
-    });
-    let (unit, mut from_mic, mut to_speaker, mut to_frames, mut from_frames, rate, target) = match opened {
-        Ok(opened) => opened,
+    let Shared { stop, capture_stats, playback_stats, rate, reopens } = shared;
+    // Listening before the first open, so nothing in between is missed.
+    let events = Arc::new(Events::default());
+    let _observers = Observers::register(&events);
+    let mut current = match open(voice_processing, &mut next_frame, &capture_stats, &playback_stats) {
+        Ok(opened) => Some(opened),
         Err(e) => {
             deactivate_session();
             let _ = ready.send(Err(e));
             return;
         }
     };
-    let _ = ready.send(Ok(rate));
+    rate.store(current.as_ref().map_or(0, |o| o.rate), Ordering::Relaxed);
+    let _ = ready.send(Ok(()));
 
-    let mut scratch = vec![0f32; rate as usize / 10];
+    // When to open again, while there's nothing open.
+    let mut retry_at: Option<Instant> = None;
+    let mut scratch = vec![0f32; 4096];
     while !stop.load(Ordering::Relaxed) {
-        loop {
-            let n = from_mic.pop_slice(&mut scratch);
-            if n == 0 {
-                break;
-            }
-            to_frames.push(&scratch[..n], |frame| {
-                capture_stats.frames.fetch_add(1, Ordering::Relaxed);
-                on_frame(frame);
-            });
+        if let Some(why) = events.take_reopen(current.as_ref().map(|o| o.rate)) {
+            tracing::info!("call audio: {why}; opening it again");
+            reopens.fetch_add(1, Ordering::Relaxed);
+            current = None;
+            rate.store(0, Ordering::Relaxed);
+            retry_at = Some(Instant::now());
         }
-        fill(&mut to_speaker, &mut from_frames, target, &mut next_frame, &playback_stats);
+        if current.is_none() && retry_at.is_some_and(|at| Instant::now() >= at) {
+            match open(voice_processing, &mut next_frame, &capture_stats, &playback_stats) {
+                Ok(opened) => {
+                    rate.store(opened.rate, Ordering::Relaxed);
+                    current = Some(opened);
+                    retry_at = None;
+                }
+                Err(e) => {
+                    tracing::warn!("call audio: still can't open it: {e}");
+                    retry_at = Some(Instant::now() + REOPEN_AFTER);
+                }
+            }
+        }
+        if let Some(o) = &mut current {
+            loop {
+                let n = o.from_mic.pop_slice(&mut scratch);
+                if n == 0 {
+                    break;
+                }
+                o.to_frames.push(&scratch[..n], |frame| {
+                    capture_stats.frames.fetch_add(1, Ordering::Relaxed);
+                    on_frame(frame);
+                });
+            }
+            fill(&mut o.to_speaker, &mut o.from_frames, o.target, &mut next_frame, &playback_stats);
+        }
         std::thread::sleep(POLL);
     }
-    drop(unit);
+    drop(current);
     deactivate_session();
+}
+
+/// The session and the unit, opened at the rate the session had then, with
+/// the rings and resamplers for that rate. Dropping it stops the unit.
+struct Open {
+    /// Held for its `Drop`, which stops the unit.
+    _unit: Unit,
+    from_mic: HeapCons<f32>,
+    to_speaker: HeapProd<f32>,
+    to_frames: ToFrames,
+    from_frames: FromFrames,
+    rate: u32,
+    /// How much to keep queued for the loudspeaker: 40 ms.
+    target: usize,
+}
+
+fn open(
+    voice_processing: bool,
+    next_frame: &mut impl FnMut(&mut [f32; FRAME]),
+    capture_stats: &Arc<DeviceStats>,
+    playback_stats: &Arc<DeviceStats>,
+) -> Result<Open> {
+    let rate = activate_session(voice_processing)?;
+    // Half a second of headroom each way, as on the desktop.
+    let (mic, from_mic) = HeapRb::<f32>::new(rate as usize / 2).split();
+    let (mut to_speaker, speaker) = HeapRb::<f32>::new(rate as usize / 2).split();
+    let to_frames = ToFrames::new(rate).map_err(DeviceError::Resampler)?;
+    let mut from_frames = FromFrames::new(rate).map_err(DeviceError::Resampler)?;
+    // Prime the loudspeaker before the unit starts, so its first callback
+    // isn't empty.
+    let target = (rate as usize / 1000) * 40;
+    fill(&mut to_speaker, &mut from_frames, target, next_frame, playback_stats);
+    let io = Io {
+        unit: std::ptr::null_mut(),
+        mic,
+        speaker,
+        scratch: vec![0.0; MAX_SLICE],
+        capture_stats: capture_stats.clone(),
+        playback_stats: playback_stats.clone(),
+    };
+    let unit = Unit::start(voice_processing, rate, io)?;
+    Ok(Open { _unit: unit, from_mic, to_speaker, to_frames, from_frames, rate, target })
+}
+
+/// What the session's notifications said, for the thread to act on. Set
+/// from whatever thread posts them; taken by the Duplex's.
+#[derive(Default)]
+struct Events {
+    /// An interruption began: the unit has stopped.
+    interrupted: AtomicBool,
+    /// It ended: open again.
+    resumed: AtomicBool,
+    /// The route changed: open again if the rate moved.
+    route_changed: AtomicBool,
+    /// The media services restarted: open again.
+    reset: AtomicBool,
+}
+
+impl Events {
+    /// Whether to open the session and unit again, and why. `open_rate` is
+    /// the rate of what's open now, if anything is.
+    fn take_reopen(&self, open_rate: Option<u32>) -> Option<String> {
+        if self.interrupted.swap(false, Ordering::Relaxed) {
+            tracing::info!("call audio: interrupted");
+        }
+        // Read all of them, so none is left to fire later for nothing.
+        let (resumed, reset) = (self.resumed.swap(false, Ordering::Relaxed), self.reset.swap(false, Ordering::Relaxed));
+        let route_changed = self.route_changed.swap(false, Ordering::Relaxed);
+        if reset {
+            return Some("the media services restarted".into());
+        }
+        if resumed {
+            return Some("the interruption is over".into());
+        }
+        if route_changed && let Some(was) = open_rate {
+            let now = session_rate();
+            if now != was {
+                return Some(format!("the route changed the rate from {was} to {now} Hz"));
+            }
+        }
+        None
+    }
+}
+
+/// The session's notifications, observed for as long as this lives.
+struct Observers(Vec<Retained<ProtocolObject<dyn NSObjectProtocol>>>);
+
+impl Observers {
+    fn register(events: &Arc<Events>) -> Observers {
+        let center = NSNotificationCenter::defaultCenter();
+        let mut tokens = Vec::new();
+        let mut observe = |name: Option<&'static objc2_foundation::NSNotificationName>, on: Box<dyn Fn(&NSNotification)>| {
+            let Some(name) = name else { return };
+            let block = RcBlock::new(move |n: NonNull<NSNotification>| on(unsafe { n.as_ref() }));
+            // No queue: the block runs on the posting thread, and only
+            // stores a flag.
+            tokens.push(unsafe { center.addObserverForName_object_queue_usingBlock(Some(name), None, None, &block) });
+        };
+        let e = events.clone();
+        observe(
+            unsafe { AVAudioSessionInterruptionNotification },
+            Box::new(move |n| match interruption_type(n) {
+                Some(AVAudioSessionInterruptionType::Began) => e.interrupted.store(true, Ordering::Relaxed),
+                Some(AVAudioSessionInterruptionType::Ended) => e.resumed.store(true, Ordering::Relaxed),
+                _ => {}
+            }),
+        );
+        let e = events.clone();
+        observe(unsafe { AVAudioSessionRouteChangeNotification }, Box::new(move |_| e.route_changed.store(true, Ordering::Relaxed)));
+        let e = events.clone();
+        observe(unsafe { AVAudioSessionMediaServicesWereResetNotification }, Box::new(move |_| e.reset.store(true, Ordering::Relaxed)));
+        Observers(tokens)
+    }
+}
+
+impl Drop for Observers {
+    fn drop(&mut self) {
+        let center = NSNotificationCenter::defaultCenter();
+        for token in &self.0 {
+            let token: &AnyObject = token.as_ref();
+            unsafe { center.removeObserver(token) };
+        }
+    }
+}
+
+/// Whether an interruption notification says one began or ended.
+fn interruption_type(n: &NSNotification) -> Option<AVAudioSessionInterruptionType> {
+    let info = n.userInfo()?;
+    let key: &AnyObject = unsafe { AVAudioSessionInterruptionTypeKey }?.as_ref();
+    let value = info.objectForKey(key)?;
+    let number = value.downcast::<NSNumber>().ok()?;
+    Some(AVAudioSessionInterruptionType(number.unsignedIntegerValue()))
+}
+
+/// The session's hardware rate now.
+fn session_rate() -> u32 {
+    unsafe { AVAudioSession::sharedInstance().sampleRate() }.round() as u32
 }
 
 /// Keep `target` samples queued for the loudspeaker.
@@ -215,7 +413,7 @@ fn activate_session(voice_processing: bool) -> Result<u32> {
         let _ = session.setPreferredSampleRate_error(SAMPLE_RATE as f64);
         let _ = session.setPreferredIOBufferDuration_error(0.01);
         session.setActive_error(true).map_err(|e| failed("activation", e))?;
-        Ok(session.sampleRate().round() as u32)
+        Ok(session_rate())
     }
 }
 
@@ -415,7 +613,7 @@ mod tests {
             .expect("the audio unit starts");
             std::thread::sleep(Duration::from_secs(1));
             let (captured, played) = (heard.load(Ordering::Relaxed), duplex.playback_stats.frames.load(Ordering::Relaxed));
-            let rate = duplex.device_rate;
+            let rate = duplex.device_rate();
             let (mic_glitches, speaker_glitches) =
                 (duplex.capture_stats.glitches.load(Ordering::Relaxed), duplex.playback_stats.glitches.load(Ordering::Relaxed));
             drop(duplex);
@@ -426,5 +624,56 @@ mod tests {
             assert!(captured >= 30, "microphone delivered {captured} frames");
             assert!(played >= 30, "loudspeaker asked for {played} frames");
         }
+    }
+
+    /// Post a session notification the way iOS does.
+    fn post(name: Option<&'static objc2_foundation::NSNotificationName>, interruption: Option<AVAudioSessionInterruptionType>) {
+        use objc2_foundation::{NSDictionary, NSString};
+        let center = NSNotificationCenter::defaultCenter();
+        let info = interruption.map(|kind| {
+            let key: &NSString = unsafe { AVAudioSessionInterruptionTypeKey }.unwrap();
+            let value = NSNumber::numberWithUnsignedInteger(kind.0);
+            let dict = NSDictionary::<NSString, NSNumber>::from_slices(&[key], &[&*value]);
+            unsafe { Retained::cast_unchecked::<NSDictionary>(dict) }
+        });
+        unsafe { center.postNotificationName_object_userInfo(name.unwrap(), None, info.as_deref()) };
+    }
+
+    /// Frames the microphone delivers in `wait`.
+    fn heard_in(duplex: &Duplex, wait: Duration) -> u64 {
+        let before = duplex.capture_stats.frames.load(Ordering::Relaxed);
+        std::thread::sleep(wait);
+        duplex.capture_stats.frames.load(Ordering::Relaxed) - before
+    }
+
+    /// What iOS posts, posted by hand: an interruption and its end, the
+    /// media services restarting, and a route change that keeps the rate.
+    /// The first two open the session and unit again, the last doesn't,
+    /// and audio flows after each.
+    #[test]
+    #[ignore = "opens the device's audio"]
+    fn duplex_starts_over_when_ios_says_so() {
+        let duplex = Duplex::start(true, |_: &[f32; FRAME]| {}, |frame: &mut [f32; FRAME]| frame.fill(0.0)).expect("the audio unit starts");
+        assert!(heard_in(&duplex, Duration::from_millis(500)) >= 15, "audio flows at the start");
+
+        post(unsafe { AVAudioSessionInterruptionNotification }, Some(AVAudioSessionInterruptionType::Began));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(duplex.reopens(), 0, "an interruption beginning doesn't reopen");
+        post(unsafe { AVAudioSessionInterruptionNotification }, Some(AVAudioSessionInterruptionType::Ended));
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(duplex.reopens(), 1, "its end does");
+        assert!(heard_in(&duplex, Duration::from_millis(500)) >= 15, "audio flows after the interruption");
+
+        post(unsafe { AVAudioSessionMediaServicesWereResetNotification }, None);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(duplex.reopens(), 2, "a media services reset reopens");
+        assert!(heard_in(&duplex, Duration::from_millis(500)) >= 15, "audio flows after the reset");
+
+        post(unsafe { AVAudioSessionRouteChangeNotification }, None);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(duplex.reopens(), 2, "a route change at the same rate doesn't");
+        assert!(duplex.device_rate() > 0);
+        eprintln!("rate={} reopens={}", duplex.device_rate(), duplex.reopens());
+
     }
 }
