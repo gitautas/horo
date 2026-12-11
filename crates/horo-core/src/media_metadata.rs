@@ -1,4 +1,4 @@
-//! Taking the location out of a picture before it's uploaded.
+//! Taking the location out of a picture or a video before it's uploaded.
 //!
 //! A phone writes where a photo was taken into the file, in up to four places
 //! (the EXIF GPS tags, XMP, IPTC, and whatever the maker keeps in its own
@@ -7,18 +7,23 @@
 //! and drops every other piece of metadata, the date and camera with it. What
 //! stays is the colour profile and, from EXIF, the orientation and colour
 //! space. The compressed picture itself is copied as it is, never re-encoded.
+//! JPEG, PNG, WebP and HEIC/AVIF are treated this way, and MP4 and MOV videos
+//! too: they keep their pictures, sound and subtitles.
 //!
-//! JPEG, PNG, WebP and HEIC/AVIF are covered. Anything else comes back
-//! untouched: notably TIFF, GIF, camera raw files, and video.
+//! TIFF is the exception. Camera raw files (DNG, NEF, CR2, ARW) are TIFFs as
+//! well, and unreadable without their maker's notes, so there only the GPS
+//! tags, XMP and IPTC go.
+//!
+//! Anything else comes back untouched: notably GIF, WebM/MKV, and sound.
 
 use crate::error::{Error, Result};
 
-/// `bytes` without the metadata that can say where a picture was taken.
+/// `bytes` without the metadata that can say where a picture or video was taken.
 ///
 /// Goes by what the file holds, not its name, so it's safe to hand it any
-/// file. Every path that uploads a picture must pass through here. It only
-/// fails on a HEIC/AVIF whose metadata can't be found to be removed: better
-/// not sent than sent with a location in it.
+/// file. Every path that uploads a file must pass through here. It only fails
+/// on a HEIC/AVIF or a video whose metadata can't be found to be removed:
+/// better not sent than sent with a location in it.
 pub fn strip_location(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         Ok(jpeg(&bytes))
@@ -28,6 +33,10 @@ pub fn strip_location(bytes: Vec<u8>) -> Result<Vec<u8>> {
         Ok(webp(&bytes))
     } else if is_heif(&bytes) {
         heif(bytes).ok_or_else(|| Error::Other("couldn't remove the location from that picture".into()))
+    } else if is_video(&bytes) {
+        video(bytes).ok_or_else(|| Error::Other("couldn't remove the location from that video".into()))
+    } else if let Some(order) = ByteOrder::of_tiff(&bytes) {
+        Ok(tiff(bytes, order))
     } else {
         Ok(bytes)
     }
@@ -48,6 +57,45 @@ const ASCII: u16 = 2;
 const SHORT: u16 = 3;
 const LONG: u16 = 4;
 
+/// Which end of a number a TIFF block writes first.
+#[derive(Clone, Copy)]
+enum ByteOrder {
+    Big,
+    Little,
+}
+
+impl ByteOrder {
+    /// From how the block starts; `None` if it isn't one.
+    fn of_tiff(block: &[u8]) -> Option<ByteOrder> {
+        match block.get(..4)? {
+            b"MM\0*" => Some(ByteOrder::Big),
+            b"II*\0" => Some(ByteOrder::Little),
+            _ => None,
+        }
+    }
+
+    fn short(self, b: [u8; 2]) -> u16 {
+        match self {
+            ByteOrder::Big => u16::from_be_bytes(b),
+            ByteOrder::Little => u16::from_le_bytes(b),
+        }
+    }
+
+    fn short_bytes(self, n: u16) -> [u8; 2] {
+        match self {
+            ByteOrder::Big => n.to_be_bytes(),
+            ByteOrder::Little => n.to_le_bytes(),
+        }
+    }
+
+    fn long(self, b: [u8; 4]) -> u32 {
+        match self {
+            ByteOrder::Big => u32::from_be_bytes(b),
+            ByteOrder::Little => u32::from_le_bytes(b),
+        }
+    }
+}
+
 /// The EXIF that changes how a picture is drawn.
 #[derive(Debug, Default, PartialEq)]
 struct Exif {
@@ -62,13 +110,8 @@ impl Exif {
     /// Whatever can't be read is left out.
     fn read(block: &[u8]) -> Exif {
         let tiff = block.strip_prefix(EXIF_HEADER).unwrap_or(block);
-        let big = match tiff.get(..4) {
-            Some(b"MM\0*") => true,
-            Some(b"II*\0") => false,
-            _ => return Exif::default(),
-        };
-        let short = |b: [u8; 2]| if big { u16::from_be_bytes(b) } else { u16::from_le_bytes(b) };
-        let long = |b: [u8; 4]| if big { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) };
+        let Some(order) = ByteOrder::of_tiff(tiff) else { return Exif::default() };
+        let (short, long) = (|b| order.short(b), |b| order.long(b));
         let find = |ifd: u32, tag: u16, kind: u16| -> Option<[u8; 4]> {
             let ifd = tiff.get(ifd as usize..)?;
             let count = short(*ifd.first_chunk()?) as usize;
@@ -409,14 +452,22 @@ fn heif(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
     // Other boxes beside the picture are the maker's own: a motion photo's
     // video, for one.
     for b in &top {
-        if !matches!(&b.kind, b"ftyp" | b"meta" | b"mdat" | b"moov" | b"moof" | b"mfra" | b"sidx" | b"styp" | b"free" | b"skip") {
-            bytes[b.start + 4..b.start + 8].copy_from_slice(b"free");
-            bytes[b.contents.clone()].fill(0);
+        match &b.kind {
+            // An animated one is also a video.
+            b"moov" => movie(&mut bytes, b, &top)?,
+            b"ftyp" | b"meta" | b"mdat" | b"moof" | b"mfra" | b"sidx" | b"styp" | b"free" | b"skip" => {}
+            _ => free(&mut bytes, b),
         }
     }
     // Nor does anything that isn't a box belong at the end.
     bytes.truncate(top.last()?.contents.end);
     Some(bytes)
+}
+
+/// Turn a box into blank space of the same size.
+fn free(bytes: &mut [u8], b: &Boxed) {
+    bytes[b.start + 4..b.start + 8].copy_from_slice(b"free");
+    bytes[b.contents.clone()].fill(0);
 }
 
 type Places = Vec<std::ops::Range<usize>>;
@@ -461,6 +512,214 @@ fn item_places(iloc: &[u8], idat: Option<std::ops::Range<usize>>, file_size: usi
         items.push((id, places));
     }
     Some(items)
+}
+
+// ---------------------------------------------------------------------------
+// MP4 and MOV
+// ---------------------------------------------------------------------------
+
+/// Whether this is an MP4 or MOV with a picture in it. Sound alone keeps its
+/// tags: in music they're the title, artist and cover.
+fn is_video(bytes: &[u8]) -> bool {
+    // Old MOVs start without an `ftyp`.
+    matches!(bytes.get(4..8), Some(b"ftyp" | b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"pnot"))
+        && boxes(bytes, 0..bytes.len())
+            .iter()
+            .filter(|b| b.kind == *b"moov")
+            .flat_map(|moov| boxes(bytes, moov.contents.clone()))
+            .any(|b| b.kind == *b"trak" && track_kind(bytes, &b) == Some(*b"vide"))
+}
+
+/// The contents of the box found by going down `path` from `range`.
+fn descend(bytes: &[u8], mut range: std::ops::Range<usize>, path: &[&[u8; 4]]) -> Option<std::ops::Range<usize>> {
+    for kind in path {
+        range = boxes(bytes, range).into_iter().find(|b| b.kind == **kind)?.contents;
+    }
+    Some(range)
+}
+
+/// `vide`, `soun`, `meta`…
+fn track_kind(bytes: &[u8], track: &Boxed) -> Option<[u8; 4]> {
+    let handler = descend(bytes, track.contents.clone(), &[b"mdia", b"hdlr"])?;
+    bytes[handler].get(8..12)?.first_chunk().copied()
+}
+
+/// Blanks the metadata where it lies: as in a HEIC, nothing may move.
+fn video(mut bytes: Vec<u8>) -> Option<Vec<u8>> {
+    let top = boxes(&bytes, 0..bytes.len());
+    for b in &top {
+        match &b.kind {
+            b"moov" => movie(&mut bytes, b, &top)?,
+            b"ftyp" | b"mdat" | b"moof" | b"mfra" | b"sidx" | b"styp" | b"wide" => {}
+            // `free` too: dashcams keep their GPS log in the blank space.
+            _ => free(&mut bytes, b),
+        }
+    }
+    // A picture cut short still plays as far as it goes; any other leftover
+    // isn't part of the video.
+    let end = top.last()?.contents.end;
+    if bytes.get(end + 4..end + 8) != Some(b"mdat") {
+        bytes.truncate(end);
+    }
+    Some(bytes)
+}
+
+/// Blanks what a `moov` says beyond how to play it, along with the tracks
+/// that record where the camera was as it filmed. `None` if one of those
+/// can't be made out.
+fn movie(bytes: &mut [u8], moov: &Boxed, top: &[Boxed]) -> Option<()> {
+    for b in boxes(bytes, moov.contents.clone()) {
+        match &b.kind {
+            b"trak" if track_kind(bytes, &b) == Some(*b"meta") => {
+                // In a fragmented file the samples are listed elsewhere.
+                if top.iter().any(|b| b.kind == *b"moof") {
+                    return None;
+                }
+                for place in sample_places(bytes, &b)? {
+                    bytes[place].fill(0);
+                }
+                free(bytes, &b);
+            }
+            b"trak" => {
+                for b in boxes(bytes, b.contents.clone()) {
+                    if !matches!(&b.kind, b"tkhd" | b"mdia" | b"edts" | b"tref" | b"trgr" | b"tapt" | b"load" | b"clip" | b"matt" | b"imap") {
+                        free(bytes, &b);
+                    }
+                }
+            }
+            b"mvhd" | b"mvex" | b"iods" | b"pssh" | b"cmov" | b"rmra" | b"ctab" | b"clip" => {}
+            _ => free(bytes, &b),
+        }
+    }
+    Some(())
+}
+
+/// Where a track's samples lie in the file, chunk by chunk.
+fn sample_places(bytes: &[u8], track: &Boxed) -> Option<Places> {
+    let table = descend(bytes, track.contents.clone(), &[b"mdia", b"minf", b"stbl"])?;
+    let find = |kind| descend(bytes, table.clone(), &[kind]).map(|range| Reader(&bytes[range]));
+
+    let mut sizes = find(b"stsz")?;
+    sizes.number(4)?;
+    // One size for all of them, or 0 and a list.
+    let same = sizes.number(4)? as usize;
+    let mut left = sizes.number(4)? as usize;
+
+    // Runs of chunks with as many samples each: (first chunk, samples, _).
+    let mut runs = find(b"stsc")?;
+    runs.number(4)?;
+    let count = runs.number(4)? as usize;
+    let mut runs = runs.0.as_chunks::<12>().0.iter().take(count).map(|run| {
+        let long = |at: usize| u32::from_be_bytes([run[at], run[at + 1], run[at + 2], run[at + 3]]) as usize;
+        (long(0), long(4))
+    }).peekable();
+
+    let (mut offsets, width) = match find(b"stco") {
+        Some(offsets) => (offsets, 4),
+        None => (find(b"co64")?, 8),
+    };
+    offsets.number(4)?;
+    let mut places = Vec::new();
+    let mut per_chunk = 0;
+    for chunk in 1..=offsets.number(4)? as usize {
+        let start = usize::try_from(offsets.number(width)?).ok()?;
+        while let Some((_, samples)) = runs.next_if(|(first, _)| *first <= chunk) {
+            per_chunk = samples;
+        }
+        let samples = per_chunk.min(left);
+        left -= samples;
+        let size = if same > 0 {
+            same.checked_mul(samples)?
+        } else {
+            let (these, rest) = sizes.0.split_at_checked(samples.checked_mul(4)?)?;
+            sizes.0 = rest;
+            these.as_chunks::<4>().0.iter().map(|s| u32::from_be_bytes(*s) as usize).sum()
+        };
+        // A file cut short has nothing there to blank.
+        places.push(start.min(bytes.len())..start.checked_add(size)?.min(bytes.len()));
+    }
+    // Samples no chunk holds would be left behind.
+    (left == 0).then_some(places)
+}
+
+// ---------------------------------------------------------------------------
+// TIFF
+// ---------------------------------------------------------------------------
+
+/// Takes the GPS tags, XMP and IPTC out where they lie; nothing else moves.
+fn tiff(mut bytes: Vec<u8>, order: ByteOrder) -> Vec<u8> {
+    const GPS_IFD: u16 = 0x8825;
+    const SUB_IFDS: u16 = 0x014A;
+    const XMP: u16 = 0x02BC;
+    const IPTC: u16 = 0x83BB;
+    const PHOTOSHOP: u16 = 0x8649;
+
+    let long_at = |bytes: &[u8], at: usize| Some(order.long(*bytes.get(at..)?.first_chunk()?) as usize);
+    // How many entries the list at `ifd` has, if all of them are there.
+    let count_at = |bytes: &[u8], ifd: usize| {
+        let count = order.short(*bytes.get(ifd..)?.first_chunk()?) as usize;
+        (ifd + 2 + 12 * count + 4 <= bytes.len()).then_some(count)
+    };
+    // Where an entry's value is: in the entry itself if it fits in 4 bytes.
+    let value_of = |bytes: &[u8], entry: usize| {
+        let unit = match order.short([bytes[entry + 2], bytes[entry + 3]]) {
+            3 | 8 => 2,
+            4 | 9 | 11 | 13 => 4,
+            5 | 10 | 12 => 8,
+            _ => 1,
+        };
+        let size = long_at(bytes, entry + 4)?.checked_mul(unit)?;
+        let start = if size <= 4 { entry + 8 } else { long_at(bytes, entry + 8)? };
+        let end = start.checked_add(size)?;
+        (end <= bytes.len()).then_some(start..end)
+    };
+
+    let mut seen = Vec::new();
+    let mut waiting: Vec<usize> = long_at(&bytes, 4).into_iter().collect();
+    while let Some(ifd) = waiting.pop() {
+        if ifd == 0 || seen.contains(&ifd) {
+            continue;
+        }
+        seen.push(ifd);
+        let Some(mut count) = count_at(&bytes, ifd) else { continue };
+        waiting.extend(long_at(&bytes, ifd + 2 + 12 * count));
+        let mut at = 0;
+        while at < count {
+            let entry = ifd + 2 + 12 * at;
+            let tag = order.short([bytes[entry], bytes[entry + 1]]);
+            let value = value_of(&bytes, entry);
+            match tag {
+                EXIF_IFD => waiting.extend(long_at(&bytes, entry + 8)),
+                SUB_IFDS => waiting.extend(value.iter().flat_map(|v| bytes[v.clone()].as_chunks::<4>().0).map(|b| order.long(*b) as usize)),
+                _ => {}
+            }
+            if !matches!(tag, GPS_IFD | XMP | IPTC | PHOTOSHOP) {
+                at += 1;
+                continue;
+            }
+            if tag == GPS_IFD
+                && let Some(gps) = long_at(&bytes, entry + 8)
+                && let Some(count) = count_at(&bytes, gps)
+            {
+                for entry in (0..count).map(|i| gps + 2 + 12 * i) {
+                    if let Some(value) = value_of(&bytes, entry) {
+                        bytes[value].fill(0);
+                    }
+                }
+                bytes[gps..gps + 2 + 12 * count + 4].fill(0);
+            }
+            if let Some(value) = value {
+                bytes[value].fill(0);
+            }
+            // Close the gap, the pointer to the next list moving up too.
+            let end = ifd + 2 + 12 * count + 4;
+            bytes.copy_within(entry + 12..end, entry);
+            bytes[end - 12..end].fill(0);
+            count -= 1;
+            bytes[ifd..ifd + 2].copy_from_slice(&order.short_bytes(count as u16));
+        }
+    }
+    bytes
 }
 
 #[cfg(test)]
@@ -652,6 +911,109 @@ mod tests {
         assert!(strip_location(heic(2)).is_err());
     }
 
+    /// A video, its GPS in the header twice and in a track of its own, with
+    /// the track's samples laid out as `tables` says.
+    fn video_with(tables: &[Vec<u8>], brand: &[u8]) -> Vec<u8> {
+        let ftyp = boxed(b"ftyp", &[brand, &[0; 4], brand].concat());
+        let track = |kind: &[u8], more: &[u8]| {
+            let handler = boxed(b"hdlr", &[&[0; 8], kind, &[0; 12]].concat());
+            boxed(b"trak", &[boxed(b"tkhd", b"turned sideways"), boxed(b"mdia", &[&handler, more].concat())].concat())
+        };
+        let samples = boxed(b"minf", &boxed(b"stbl", &tables.concat()));
+        let place = boxed(b"udta", &boxed(b"\xA9xyz", b"+54.6870+025.2800/"));
+        let moov = [boxed(b"mvhd", b"how long it is"), track(b"vide", b""), track(b"meta", &samples), boxed(b"meta", b"+54.6870+025.2800/"), place].concat();
+        // The data first, so that where it starts doesn't depend on the rest.
+        [ftyp, boxed(b"mdat", b"PICTUREgps1PICTUREgps2gps3PICTURE"), boxed(b"free", b"freeGPS log"), boxed(b"moov", &moov)].concat()
+    }
+
+    fn numbers(numbers: &[u32]) -> Vec<u8> {
+        numbers.iter().flat_map(|n| n.to_be_bytes()).collect()
+    }
+
+    #[test]
+    fn video_loses_its_location_with_nothing_moved() {
+        // `ftyp` is 20 bytes and `mdat`'s header 8, so the samples are at 35
+        // and 46: one in the first chunk, two in the second.
+        let stsc = boxed(b"stsc", &numbers(&[0, 2, 1, 1, 1, 2, 2, 1]));
+        let listed = boxed(b"stsz", &numbers(&[0, 0, 3, 4, 4, 4]));
+        let same = boxed(b"stsz", &numbers(&[0, 4, 3]));
+        let stco = boxed(b"stco", &numbers(&[0, 2, 35, 46]));
+        let co64 = boxed(b"co64", &numbers(&[0, 2, 0, 35, 0, 46]));
+        for tables in [[stsc.clone(), listed, stco], [stsc, same, co64]] {
+            let before = video_with(&tables, b"qt  ");
+            let after = strip_location(before.clone()).unwrap();
+            assert_eq!(after.len(), before.len());
+            assert!(!has(&after, b"+54.") && !has(&after, b"gps") && !has(&after, b"GPS"));
+            assert!(has(&after, b"PICTURE\0\0\0\0PICTURE\0\0\0\0\0\0\0\0PICTURE"));
+            assert!(has(&after, b"turned sideways") && has(&after, b"how long it is"));
+            assert_eq!(strip_location(after.clone()).unwrap(), after, "a second pass changes nothing");
+        }
+    }
+
+    #[test]
+    fn video_with_a_gps_track_it_cant_read_is_refused() {
+        assert!(strip_location(video_with(&[], b"isom")).is_err());
+    }
+
+    #[test]
+    fn music_keeps_its_tags() {
+        let handler = boxed(b"hdlr", b"\0\0\0\0\0\0\0\0soun\0\0\0\0");
+        let track = boxed(b"trak", &boxed(b"mdia", &handler));
+        let song = [boxed(b"ftyp", b"M4A \0\0\0\0"), boxed(b"moov", &[track, boxed(b"udta", b"a title")].concat())].concat();
+        assert_eq!(strip_location(song.clone()).unwrap(), song);
+    }
+
+    /// A TIFF whose list of tags also has where it was taken, as `image`
+    /// can't write that itself.
+    fn tiff_with_location() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        image::codecs::tiff::TiffEncoder::new(std::io::Cursor::new(&mut bytes)).write_image(&picture(), 24, 16, image::ExtendedColorType::Rgb8).unwrap();
+        let order = ByteOrder::of_tiff(&bytes).unwrap();
+        assert!(matches!(order, ByteOrder::Little));
+        let ifd = order.long(*bytes[4..].first_chunk().unwrap()) as usize;
+        let count = order.short(*bytes[ifd..].first_chunk().unwrap()) as usize;
+        let mut entries: Vec<[u8; 12]> = bytes[ifd + 2..].as_chunks::<12>().0[..count].to_vec();
+        let mut entry = |tag: u16, kind: u16, count: usize, value: usize| {
+            let mut e = [0; 12];
+            e[..2].copy_from_slice(&tag.to_le_bytes());
+            e[2..4].copy_from_slice(&kind.to_le_bytes());
+            e[4..8].copy_from_slice(&(count as u32).to_le_bytes());
+            e[8..].copy_from_slice(&(value as u32).to_le_bytes());
+            entries.push(e);
+            e
+        };
+        entry(ORIENTATION, SHORT, 1, 6);
+        entry(0x02BC, 1, XMP.len(), bytes.len());
+        bytes.extend(XMP);
+        let latitude = entry(0x0002, 5, 3, bytes.len());
+        bytes.extend(LATITUDE);
+        entry(0x8825, LONG, 1, bytes.len());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(latitude);
+        bytes.extend([0; 4]);
+        entries.retain(|e| *e != latitude);
+        entries.sort_by_key(|e| u16::from_le_bytes([e[0], e[1]]));
+        let start = bytes.len() as u32;
+        bytes.extend((entries.len() as u16).to_le_bytes());
+        bytes.extend(entries.concat());
+        bytes.extend([0; 4]);
+        bytes[4..8].copy_from_slice(&start.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn tiff_loses_its_location() {
+        let before = tiff_with_location();
+        assert!(has(&before, &LATITUDE) && has(&before, b"GPSLatitude"));
+        let after = strip_location(before.clone()).unwrap();
+        assert!(!has(&after, &LATITUDE) && !has(&after, b"GPSLatitude"));
+        assert_eq!(after.len(), before.len());
+        assert_eq!(Exif::read(&after).orientation, Some(6));
+        let pixels = |b: &[u8]| DynamicImage::from_decoder(image::codecs::tiff::TiffDecoder::new(std::io::Cursor::new(b)).unwrap()).unwrap();
+        assert_eq!(pixels(&after), pixels(&before));
+        assert_eq!(strip_location(after.clone()).unwrap(), after, "a second pass changes nothing");
+    }
+
     #[test]
     fn exif_keeps_only_what_changes_the_picture() {
         for exif in [
@@ -685,6 +1047,13 @@ mod tests {
                 if let Ok(after) = strip_location(whole[..end].to_vec()) {
                     assert!(!has(&after, &LATITUDE), "cut at {end}");
                 }
+            }
+        }
+        // A cut-off TIFF or video may keep what its lost index pointed at,
+        // but must not bring horo down.
+        for whole in [tiff_with_location(), video_with(&[], b"isom")] {
+            for end in 0..whole.len() {
+                let _ = strip_location(whole[..end].to_vec());
             }
         }
     }

@@ -30,8 +30,8 @@ use crate::{
     },
     error::{Error, Result},
     events::{Event, Host, emit, spawn_typing_task},
-    image_metadata::strip_location,
     matrix::{MatrixCore, core::OpenTimeline},
+    media_metadata::strip_location,
 };
 
 /// How many events a single "load older messages" step fetches.

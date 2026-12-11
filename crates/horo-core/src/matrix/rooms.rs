@@ -20,8 +20,8 @@ use crate::{
     },
     error::{Error, Result},
     events::{Event, Host},
-    image_metadata::strip_location,
     matrix::MatrixCore,
+    media_metadata::strip_location,
 };
 
 /// How many rooms the sliding-sync window holds at once. Large enough that a

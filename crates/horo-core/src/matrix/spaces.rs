@@ -22,8 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dto::{RoomMemberDto, RoomMembership, Verification},
     error::{Error, Result},
-    image_metadata::strip_location,
     matrix::{MatrixCore, directory, roles, rooms},
+    media_metadata::strip_location,
 };
 
 pub const PROFILE_EVENT_TYPE: &str = "im.horo.space_profile";

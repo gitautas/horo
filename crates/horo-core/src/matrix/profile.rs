@@ -23,8 +23,8 @@ use serde_json::{Value, json};
 use crate::{
     dto::Verification,
     error::{Error, Result},
-    image_metadata::strip_location,
     matrix::MatrixCore,
+    media_metadata::strip_location,
 };
 
 const BIO_KEY: &str = "chat.commet.profile_bio";

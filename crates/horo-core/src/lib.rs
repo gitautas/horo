@@ -8,9 +8,9 @@
 pub mod dto;
 pub mod error;
 pub mod events;
-pub mod image_metadata;
 pub mod link_preview;
 pub mod matrix;
+pub mod media_metadata;
 pub mod update;
 pub mod verification;
 
