@@ -64,6 +64,35 @@ jobs:
       # The CLI as a user would build it.
       - run: cargo build -p horo-rtc --bin horo-call
 
+  # The iPhone and iPad app (apps/ios): on any other target horo-ios is an
+  # empty binary, so nothing else here compiles it. Builds it the way
+  # docs/ios.md does, with the gpui patches applied and packed into an
+  # ad-hoc signed simulator .app, so a change that breaks the iOS build, or
+  # a patch that stops applying, fails here instead of on someone's phone.
+  # A device build needs a provisioning profile, which CI doesn't have.
+  ios:
+    name: horo-ios (simulator)
+    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:')) }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        # horo-rtc builds libvpx from third_party/libvpx.
+        with:
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: ci-ios
+
+      - uses: ./.github/actions/build-deps
+
+      - run: apps/ios/ios/build.sh sim
+
   rust:
     name: linux · full workspace + integration
     if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:')) }}
