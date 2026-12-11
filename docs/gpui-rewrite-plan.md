@@ -2,7 +2,7 @@
 
 Status: draft, 2026-11-18. Baseline: v0.11.0 (`9ebf79b`).
 
-## Where it stands (2026-11-27)
+## Where it stands (2026-12-11)
 
 **Decided: desktop first, then iOS on gpui.** The iOS and Android builds
 stopped with the Tauri app. The phone spike (spike 1 in
@@ -15,13 +15,13 @@ WebView-only (`webrtc_diagnosis`), phone-only (photos, haptics), served by
 the app's own streams, or unused by the React app too (pinned events, mark
 unread).
 
-**Switch-over, done (committed, not yet run in CI):**
+**Switch-over, done (shipped in v0.12.0):**
 
 - Packaging with `cargo-packager`: `[package.metadata.packager]` in
   `apps/desktop/Cargo.toml`, assets in `apps/desktop/packaging/`. macOS
   `.app`/`.dmg` built and checked locally (ad hoc signed, hardened runtime,
   entitlements, `codesign --verify --deep --strict` passes). Windows NSIS and
-  Linux deb/AppImage never built yet.
+  Linux deb/AppImage are built and signed by `release.yml`.
 - In-app updates: `crates/horo-ui/src/updater.rs` (cargo-packager-updater)
   installs from the banner/settings: install → installing… → restart, on a
   packaged `.app`, an NSIS install or an AppImage; a `.deb` or dev build
@@ -42,40 +42,23 @@ unread).
   and CI's `frontend` job and WebKit apt packages are gone. `target/` is back
   at the workspace root, and `[profile.release]` uses `lto = "thin"`.
 
+**Shipped.** The switch-over above went out as v0.12.0 (2026-11-27): all
+five `release.yml` rows build and sign, Tauri installs updated into the gpui
+app, and releases have been tagged from it since (v0.12.55 on 2026-12-11).
+iOS is back as `apps/ios` (see [ios.md](ios.md)): the phone layout, call
+audio through Apple's voice processing, and photo/file picking run on a real
+iPhone.
+
 **Next, in order:**
 
-1. Confirm all five `release.yml` `workflow_dispatch` rows pass and produce
-   `.sig` files (macOS and Linux already pass with signed bundles; Windows
-   `libvpx` MSYS2 + `/p:WholeProgramOptimization=false` fix is running in CI).
-2. Test an update end to end before tagging: an installed Tauri build and an
-   installed gpui build each taking a newer gpui bundle. Watch Windows: the
-   Tauri NSIS install and the cargo-packager one must agree on install
-   directory and uninstall registry key, or users end up with two copies.
-
-   Checked against the sources (tauri-plugin-updater 2.10.1, cargo-packager
-   0.11.8, cargo-packager-updater 0.2.3), 2026-11-27; what's left is
-   running it:
-   - Windows: same install directory (`%LOCALAPPDATA%\horo`), same uninstall
-     key (`…\Uninstall\horo`), same binary (`horo.exe`). The manufacturer
-     key (`HKCU\Software\<publisher>\horo`, where a custom install directory
-     is remembered) differed: Tauri derived `uwu` from the identifier, the
-     packager config said `uwu.lt`. Now `publisher = "uwu"`. Tauri's updater
-     runs the installer with `/P /R /UPDATE /ARGS`; the packager's NSIS
-     template honours `/P` (passive) and `/R` (relaunch) and ignores the rest.
-   - macOS: the packager's `.app.tar.gz` has `horo.app/` at its root, which
-     is what Tauri's updater expects (it drops the first path component).
-   - Linux: Tauri picks `linux-<arch>-appimage`, then `linux-<arch>`; both
-     land on the AppImage. A Tauri `.deb` install gets the AppImage too and
-     refuses it (`InvalidUpdaterFormat`), as before: the old manifest had no
-     deb entries either. Adding `linux-<arch>-deb` would migrate those, but
-     cargo-packager-updater rejects any `format` it doesn't know (`deb`), and
-     one bad entry fails the whole manifest for every gpui install.
-   - Signatures: both sides use base64-wrapped minisign boxes from the same
-     key format, so the Tauri secret signs for both updaters.
-   - CI: the Intel Mac row cross-builds libvpx with `--as=nasm` (now installed
-     via Homebrew), and Windows builds libvpx via MSYS2 `bash`/`make` + MSBuild
-     with `/p:WholeProgramOptimization=false`.
-3. Tag a release (bump `version` in `Cargo.toml`, commit, push `v*`).
+1. iOS in CI: a job that at least builds `apps/ios` for the simulator, so
+   gpui or dependency bumps can't break the phone build unnoticed. Shipping
+   an `.ipa` still needs a paid Apple team (§8).
+2. Finish Phase 5 on iOS: camera in calls, background audio and
+   notifications, SSO deep links; then the broadcast extension.
+3. Android: run spike (1) on a real device before any Android work.
+4. Hardware video through FFmpeg ([ffmpeg-video-plan.md](ffmpeg-video-plan.md)),
+   still a draft: review it, then start.
 
 ## 1. Why, and what "done" means
 
