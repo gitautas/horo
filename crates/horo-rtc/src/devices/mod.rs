@@ -52,6 +52,8 @@ pub enum DeviceError {
     Cpal(String),
     #[error("unsupported sample format {0:?}")]
     UnsupportedFormat(cpal::SampleFormat),
+    #[error("horo isn't allowed to use it — allow the microphone for horo in the phone's settings")]
+    NotAllowed,
     #[error("resampler: {0}")]
     Resampler(String),
 }
@@ -265,9 +267,21 @@ fn capture_thread(
     stats: Arc<DeviceStats>,
     ready: mpsc::Sender<Result<u32>>,
 ) {
+    // iOS has no microphone until the app's audio session is one that
+    // records. (Declared before the stream, so given back after it stops.)
+    #[cfg(target_os = "ios")]
+    let session = match ios::Microphone::claim() {
+        Ok(session) => session,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
     let lost = Arc::new(AtomicBool::new(false));
     let open = |device_id: Option<&str>| {
         lost.store(false, Ordering::Relaxed);
+        #[cfg(target_os = "ios")]
+        session.activate()?;
         let device = find(Direction::Input, device_id)?;
         let config = device.default_input_config()?;
         let rate = config.sample_rate();

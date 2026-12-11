@@ -29,14 +29,20 @@
 //! Reopening that fails (another app still holds the audio) is tried again
 //! every 300 ms until it works or the call ends.
 //!
-//! The app must have asked for the microphone first, and its Info.plist
-//! must say why (`NSMicrophoneUsageDescription`), or VPIO records silence.
+//! The app's Info.plist must say why it wants the microphone
+//! (`NSMicrophoneUsageDescription`). The first use asks the user. A call
+//! doesn't wait for the answer: you hear it, and VPIO records silence until
+//! the microphone is allowed, when it's opened again.
+//!
+//! Outside a call (a voice message, the settings' meter) the microphone is
+//! cpal's, as on the desktop, but the session is still this module's:
+//! [`Microphone`] asks, and holds the session open for recording.
 
 use std::{
     ffi::c_void,
     ptr::NonNull,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
@@ -47,7 +53,7 @@ use std::{
 use block2::RcBlock;
 use objc2::{
     rc::Retained,
-    runtime::{AnyObject, NSObjectProtocol, ProtocolObject},
+    runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject},
 };
 use objc2_foundation::{NSNotification, NSNotificationCenter, NSNumber};
 
@@ -62,7 +68,7 @@ use objc2_audio_toolbox::{
 use objc2_avf_audio::{
     AVAudioSession, AVAudioSessionCategoryOptions, AVAudioSessionCategoryPlayAndRecord, AVAudioSessionInterruptionNotification,
     AVAudioSessionInterruptionType, AVAudioSessionInterruptionTypeKey, AVAudioSessionMediaServicesWereResetNotification,
-    AVAudioSessionModeDefault, AVAudioSessionModeVoiceChat, AVAudioSessionRouteChangeNotification,
+    AVAudioSessionModeDefault, AVAudioSessionModeVoiceChat, AVAudioSessionRecordPermission, AVAudioSessionRouteChangeNotification,
     AVAudioSessionSetActiveOptions,
 };
 use objc2_core_audio_types::{
@@ -149,6 +155,109 @@ impl Duplex {
     }
 }
 
+/// How many calls and microphones have the app's one audio session in use.
+/// A call's setup suits a microphone too, so a microphone leaves it be, and
+/// only the last of them gives the session back.
+struct Users {
+    calls: usize,
+    microphones: usize,
+}
+
+static USERS: Mutex<Users> = Mutex::new(Users { calls: 0, microphones: 0 });
+
+fn users() -> MutexGuard<'static, Users> {
+    USERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Give the session back if nothing uses it, on a thread of its own: it
+/// takes iOS a moment, and whoever stopped may be drawing the window.
+fn release_session() {
+    std::thread::spawn(|| {
+        let users = users();
+        if users.calls == 0 && users.microphones == 0 {
+            deactivate_session();
+        }
+    });
+}
+
+/// A call's hold on the session.
+struct Call;
+
+impl Call {
+    fn claim() -> Call {
+        users().calls += 1;
+        Call
+    }
+}
+
+impl Drop for Call {
+    fn drop(&mut self) {
+        users().calls -= 1;
+        release_session();
+    }
+}
+
+/// A hold on the session for a microphone outside a call.
+pub(super) struct Microphone;
+
+impl Microphone {
+    /// Ask for the microphone if that hasn't been done, waiting for the
+    /// answer.
+    pub(super) fn claim() -> Result<Microphone> {
+        let allowed = match permission() {
+            Some(allowed) => allowed,
+            None => {
+                let (tx, rx) = mpsc::channel();
+                ask(move |allowed| {
+                    let _ = tx.send(allowed);
+                });
+                rx.recv().unwrap_or(false)
+            }
+        };
+        if !allowed {
+            return Err(DeviceError::NotAllowed);
+        }
+        users().microphones += 1;
+        Ok(Microphone)
+    }
+
+    /// Set the session up to record, unless a call has it already. Again
+    /// after the stream was lost: an interruption ends the session too.
+    pub(super) fn activate(&self) -> Result<()> {
+        let users = users();
+        if users.calls == 0 {
+            activate_session(false)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Microphone {
+    fn drop(&mut self) {
+        users().microphones -= 1;
+        release_session();
+    }
+}
+
+/// Whether the user allowed the microphone, if they've been asked.
+// This and asking have newer homes on AVAudioApplication, from iOS 17; horo
+// runs on 15.
+#[allow(deprecated)]
+fn permission() -> Option<bool> {
+    match unsafe { AVAudioSession::sharedInstance().recordPermission() } {
+        AVAudioSessionRecordPermission::Granted => Some(true),
+        AVAudioSessionRecordPermission::Denied => Some(false),
+        _ => None,
+    }
+}
+
+/// Ask the user for the microphone; `answered` runs on a thread of iOS's.
+#[allow(deprecated)]
+fn ask(answered: impl Fn(bool) + Send + 'static) {
+    let block = RcBlock::new(move |allowed: Bool| answered(allowed.as_bool()));
+    unsafe { AVAudioSession::sharedInstance().requestRecordPermission(&block) };
+}
+
 /// What [`Duplex`] shares with its thread.
 struct Shared {
     stop: Arc<AtomicBool>,
@@ -178,10 +287,18 @@ fn duplex_thread(
     // Listening before the first open, so nothing in between is missed.
     let events = Arc::new(Events::default());
     let _observers = Observers::register(&events);
+    let _session = Call::claim();
+    match permission() {
+        Some(true) => {}
+        Some(false) => tracing::warn!("call audio: not allowed the microphone; nobody will hear it"),
+        None => {
+            let events = events.clone();
+            ask(move |allowed| events.allowed.store(allowed, Ordering::Relaxed));
+        }
+    }
     let mut current = match open(voice_processing, &mut next_frame, &capture_stats, &playback_stats) {
         Ok(opened) => Some(opened),
         Err(e) => {
-            deactivate_session();
             let _ = ready.send(Err(e));
             return;
         }
@@ -228,8 +345,6 @@ fn duplex_thread(
         }
         std::thread::sleep(POLL);
     }
-    drop(current);
-    deactivate_session();
 }
 
 /// The session and the unit, opened at the rate the session had then, with
@@ -286,6 +401,9 @@ struct Events {
     route_changed: AtomicBool,
     /// The media services restarted: open again.
     reset: AtomicBool,
+    /// The user allowed the microphone: open again, as what's open hears
+    /// silence.
+    allowed: AtomicBool,
 }
 
 impl Events {
@@ -298,11 +416,15 @@ impl Events {
         // Read all of them, so none is left to fire later for nothing.
         let (resumed, reset) = (self.resumed.swap(false, Ordering::Relaxed), self.reset.swap(false, Ordering::Relaxed));
         let route_changed = self.route_changed.swap(false, Ordering::Relaxed);
+        let allowed = self.allowed.swap(false, Ordering::Relaxed);
         if reset {
             return Some("the media services restarted".into());
         }
         if resumed {
             return Some("the interruption is over".into());
+        }
+        if allowed {
+            return Some("the microphone was allowed".into());
         }
         if route_changed && let Some(was) = open_rate {
             let now = session_rate();

@@ -41,7 +41,7 @@
 		</dict>
 	</dict>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>horo uses the microphone for voice calls.</string>
+	<string>horo uses the microphone for calls and voice messages.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiresFullScreen</key>
