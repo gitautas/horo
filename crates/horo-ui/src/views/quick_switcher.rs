@@ -172,7 +172,7 @@ fn collect_entries(all_rooms: &[RoomSummary], spaces: &[SpaceSummary], needle: &
                     id: space.id.clone(),
                     name: space.name.clone(),
                     avatar_url: space.avatar_url.clone(),
-                    unread: space.notification_count,
+                    unread: rooms::unread(rooms::in_space(all_rooms, spaces, &space.id)).count,
                 },
             ));
         }

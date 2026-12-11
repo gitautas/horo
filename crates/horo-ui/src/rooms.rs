@@ -43,6 +43,27 @@ pub fn in_space<'r>(rooms: &'r [RoomSummary], spaces: &[SpaceSummary], space_id:
     rooms.iter().filter(|r| !r.is_space && r.membership == RoomMembership::Joined && is_in_space(r, space)).collect()
 }
 
+/// What's new in some rooms, for one mark over all of them.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Unread {
+    /// Something is, if only a room marked unread by hand, or an invite.
+    pub any: bool,
+    /// The messages you'd be notified of, as the rooms' own rows count them.
+    pub count: u64,
+    /// One of them mentions you.
+    pub mentioned: bool,
+}
+
+/// The [`Unread`] of `rooms`. A space has none of its own to go by: nobody
+/// writes in a space, only in its rooms.
+pub fn unread<'r>(rooms: impl IntoIterator<Item = &'r RoomSummary>) -> Unread {
+    rooms.into_iter().fold(Unread::default(), |sum, room| Unread {
+        any: sum.any || room.has_unread || room.membership == RoomMembership::Invited,
+        count: sum.count + room.notification_count,
+        mentioned: sum.mentioned || room.highlight_count > 0,
+    })
+}
+
 /// The joined rooms in a space and in no other space you're in: the ones
 /// it's safe to offer to leave with it. Leaving one space shouldn't empty
 /// another.
@@ -409,6 +430,24 @@ mod tests {
             notification_count: 0,
             highlight_count: 0,
         }
+    }
+
+    #[test]
+    fn a_space_is_as_unread_as_its_rooms() {
+        let mut rooms = vec![room("!quiet", "quiet"), room("!busy", "busy"), room("!pinged", "pinged"), room("!elsewhere", "elsewhere")];
+        let spaces = [space("!s", &["!quiet", "!busy", "!pinged"])];
+        let of = |rooms: &[RoomSummary]| unread(in_space(rooms, &spaces, "!s"));
+        assert_eq!(of(&rooms), Unread::default());
+
+        (rooms[3].has_unread, rooms[3].notification_count) = (true, 9);
+        assert_eq!(of(&rooms), Unread::default(), "another space's rooms are no matter");
+
+        rooms[0].has_unread = true;
+        assert_eq!(of(&rooms), Unread { any: true, count: 0, mentioned: false }, "marked unread by hand");
+
+        (rooms[1].has_unread, rooms[1].notification_count) = (true, 3);
+        (rooms[2].has_unread, rooms[2].notification_count, rooms[2].highlight_count) = (true, 2, 1);
+        assert_eq!(of(&rooms), Unread { any: true, count: 5, mentioned: true });
     }
 
     fn ids(rooms: &[&RoomSummary]) -> Vec<String> {

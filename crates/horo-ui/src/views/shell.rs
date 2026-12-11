@@ -11,7 +11,7 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     v_flex,
 };
-use std::{collections::HashSet, future::Future, pin::Pin, sync::Arc};
+use std::{collections::{HashMap, HashSet}, future::Future, pin::Pin, sync::Arc};
 
 use horo_core::{
     dto::{NotifyMode, RoomSummary, SyncState},
@@ -1466,18 +1466,21 @@ impl Shell {
         spaces.sort_by_key(|s| saved_order.iter().position(|id| id == &s.id).unwrap_or(usize::MAX));
 
         let home_rooms = rooms::filter(&store.rooms, &View { spaces: &spaces, ..Default::default() });
-        let home_badge: u64 = home_rooms.iter().map(|r| r.notification_count).sum();
+        let home_unread = rooms::unread(home_rooms.iter().copied());
         let home_call = home_rooms.iter().any(|r| r.has_active_call);
-        // Spaces with a call going in one of their rooms: people are talking there.
-        let calling: HashSet<String> = spaces
+        // What's new in each space's rooms, and whether there's a call going in
+        // one: people are talking there.
+        let inside: HashMap<String, (rooms::Unread, bool)> = spaces
             .iter()
-            .filter(|s| rooms::in_space(&store.rooms, &store.spaces, &s.id).iter().any(|r| r.has_active_call))
-            .map(|s| s.id.clone())
+            .map(|s| {
+                let rooms = rooms::in_space(&store.rooms, &store.spaces, &s.id);
+                (s.id.clone(), (rooms::unread(rooms.iter().copied()), rooms.iter().any(|r| r.has_active_call)))
+            })
             .collect();
         let home_active = open.is_none();
         let home = rail_pill(
             home_active,
-            home_badge > 0,
+            home_unread.any,
             palette,
             div()
                 .id("space-home")
@@ -1504,19 +1507,19 @@ impl Shell {
                         })
                         .child(img(logo(palette)).w(zpx(34.)).h(zpx(34. * 295.9 / 830.3)).flex_none()),
                 )
-                .when(home_badge > 0, |d| d.child(unread_badge(home_badge, palette)))
+                // What's here is written to you, mention or not.
+                .when(home_unread.count > 0, |d| d.child(unread_badge(home_unread.count, true, palette)))
                 .when(home_call, |d| d.child(call_badge(palette)))
                 .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.open_space(None, cx)))),
         );
         let mut tiles = Vec::new();
         for space in spaces {
             let id = space.id.clone();
-            let badge = space.notification_count;
             let active = open.as_deref() == Some(&space.id);
-            let call = calling.contains(&space.id);
+            let (unread, call) = inside.get(&space.id).copied().unwrap_or_default();
             let tile = rail_pill(
                 active,
-                badge > 0,
+                unread.any,
                 palette,
                 space_tile(
                     SharedString::from(format!("space-{}", space.id)),
@@ -1524,7 +1527,7 @@ impl Shell {
                     space.avatar_url.as_deref(),
                     active,
                     accent_for(&space.id),
-                    badge,
+                    unread,
                     call,
                     palette,
                     cx,
@@ -1594,6 +1597,10 @@ impl Shell {
                     .items_center()
                     .gap(space(10.))
                     .overflow_y_scroll()
+                    // Room for the first one's badge, which sticks out, and
+                    // which scrolling would clip.
+                    .mt(zpx(-5.))
+                    .pt(zpx(5.))
                     .children(tiles)
                     .child(
                         div()
@@ -3559,7 +3566,9 @@ fn rail_pill(active: bool, unread: bool, palette: &Palette, child: impl IntoElem
         .child(child)
 }
 
-fn unread_badge(badge: u64, palette: &Palette) -> impl IntoElement {
+/// How many messages, in a mention's colour or a plain one, as on a room's
+/// row.
+fn unread_badge(count: u64, mentioned: bool, palette: &Palette) -> impl IntoElement {
     div()
         .absolute()
         .top(zpx(-4.))
@@ -3568,16 +3577,16 @@ fn unread_badge(badge: u64, palette: &Palette) -> impl IntoElement {
         .h(zpx(18.))
         .px(space(5.))
         .rounded_full()
-        .bg(palette.accent_secondary)
+        .bg(if mentioned { palette.accent_secondary } else { palette.accent })
         .text_color(palette.text_on_accent)
         .border_2()
-        .border_color(palette.card)
+        .border_color(rail_colour(palette))
         .flex()
         .items_center()
         .justify_center()
         .text_size(text(9.))
         .font_weight(FontWeight::EXTRA_BOLD)
-        .child(if badge > 99 { "99+".to_owned() } else { badge.to_string() })
+        .child(if count > 99 { "99+".to_owned() } else { count.to_string() })
 }
 
 // A rail tile's whole look comes from its caller; bundling the flags into a
@@ -3589,7 +3598,7 @@ fn space_tile(
     mxc: Option<&str>,
     active: bool,
     accent: Hsla,
-    badge: u64,
+    unread: rooms::Unread,
     call: bool,
     palette: &Palette,
     cx: &mut gpui::App,
@@ -3643,7 +3652,7 @@ fn space_tile(
         .flex_none()
         .cursor_pointer()
         .child(tile)
-        .when(badge > 0, |d| d.child(unread_badge(badge, palette)))
+        .when(unread.count > 0, |d| d.child(unread_badge(unread.count, unread.mentioned, palette)))
         .when(call, |d| d.child(call_badge(palette)))
 }
 
@@ -3658,7 +3667,7 @@ fn call_badge(palette: &Palette) -> impl IntoElement {
         .rounded_full()
         .bg(palette.online)
         .border_2()
-        .border_color(palette.card)
+        .border_color(rail_colour(palette))
         .flex()
         .items_center()
         .justify_center()
@@ -3771,6 +3780,11 @@ mod tests {
         assert_eq!(opened_message(2, 0), "opened 2 rooms to the space");
         assert_eq!(opened_message(1, 3), "opened 1 room to the space; 3 rooms need someone with more power");
     }
+}
+
+/// What the rail's badges sit on, which rings them.
+fn rail_colour(palette: &Palette) -> Hsla {
+    if cfg!(desktop) { palette.card } else { ground(palette) }
 }
 
 /// What a phone's rail and the room list's sheet sit on: a shade darker than
