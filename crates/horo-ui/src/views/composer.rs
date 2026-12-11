@@ -1256,16 +1256,7 @@ impl Render for Composer {
                             })),
                     )
 )
-            .children(self.picker.as_ref().map(|(at, picker)| {
-                gpui::deferred(
-                    gpui::anchored()
-                        .position(*at)
-                        .anchor(gpui::Anchor::BottomRight)
-                        .snap_to_window_with_margin(zpx(10.))
-                        .child(picker.clone()),
-                )
-                .with_priority(1)
-            }))
+            .children(self.picker.as_ref().map(|(at, picker)| super::menu::place_picker(*at, gpui::Anchor::BottomRight, picker.clone())))
             .when(!self.encrypted, |d| {
                 d.child(
                     h_flex()

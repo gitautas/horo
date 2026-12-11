@@ -1529,9 +1529,11 @@ impl Shell {
                     palette,
                     cx,
                 )
-                .tooltip({
+                // (On a phone it would take the long press that opens the
+                // menu, which has the name at its head.)
+                .when(cfg!(desktop), |d| {
                     let name = space.name.clone();
-                    move |window, cx| gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx)
+                    d.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(name.clone()).build(window, cx))
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let id = id.clone();
@@ -1541,6 +1543,7 @@ impl Shell {
                     let (id, name) = (space.id.clone(), space.name.clone());
                     cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                         this.space_menu = Some((id.clone(), name.clone(), event.position));
+                        cx.stop_propagation();
                         cx.notify();
                     })
                 })
@@ -2089,6 +2092,7 @@ impl Shell {
                                         this.space_menu = None;
                                         this.room_menu = None;
                                         this.category_menu = Some((sid.clone(), cid.clone(), event.position));
+                                        cx.stop_propagation();
                                         cx.notify();
                                     }),
                                 )

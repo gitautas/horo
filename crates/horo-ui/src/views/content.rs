@@ -255,6 +255,12 @@ fn decorate_mentions(inline: &Inline) -> Inline {
     Inline { text, spans, links, images: inline.images.clone() }
 }
 
+/// `inner` made selectable, but not on a phone: there a long press would
+/// select a word rather than open the message's menu, which copies it all.
+fn selectable(id: ElementId, text: impl Into<SharedString>, layout: gpui::TextLayout, inner: impl IntoElement, colour: gpui::Hsla) -> AnyElement {
+    if cfg!(desktop) { super::selectable::selectable(id, text, layout, inner, colour).into_any_element() } else { inner.into_any_element() }
+}
+
 /// Styled runs, selectable, with links, mentions and spoilers clickable.
 fn words(id: &str, inline: &Inline, colour: Hsla, rich_ctx: &RichContext, palette: &Palette) -> AnyElement {
     let decorated = decorate_mentions(inline);
@@ -263,7 +269,7 @@ fn words(id: &str, inline: &Inline, colour: Hsla, rich_ctx: &RichContext, palett
     let styled = StyledText::new(inline.text.clone()).with_runs(runs);
     let layout = styled.layout().clone();
     let select = |inner: AnyElement| {
-        super::selectable::selectable(ElementId::Name(SharedString::from(format!("select/{id}"))), inline.text.clone(), layout.clone(), inner, selection(palette))
+        selectable(ElementId::Name(SharedString::from(format!("select/{id}"))), inline.text.clone(), layout.clone(), inner, selection(palette))
     };
 
     let mut ranges = Vec::new();
@@ -329,7 +335,7 @@ pub fn plain(id: impl Into<SharedString>, text: impl Into<SharedString>, palette
     let text: SharedString = text.into();
     let styled = StyledText::new(text.clone());
     let layout = styled.layout().clone();
-    super::selectable::selectable(ElementId::Name(id.into()), text, layout, styled, selection(palette)).into_any_element()
+    selectable(ElementId::Name(id.into()), text, layout, styled, selection(palette)).into_any_element()
 }
 
 /// Runs covering all of `inline.text`, one per change of style.

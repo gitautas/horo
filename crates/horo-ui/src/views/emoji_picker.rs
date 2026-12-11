@@ -116,7 +116,14 @@ impl EmojiPicker {
         .detach();
         // A tone change redraws every hand.
         cx.observe(&store, |this, _, cx| this.rebuild(cx)).detach();
-        search.update(cx, |s, cx| s.focus(window, cx));
+        // (Not on a phone, where that brings the keyboard up over the emoji;
+        // taking it from the composer puts the keyboard away.)
+        let focus = cx.focus_handle();
+        if cfg!(desktop) {
+            search.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            focus.focus(window, cx);
+        }
         let mut picker = EmojiPicker {
             store,
             search,
@@ -124,7 +131,7 @@ impl EmojiPicker {
             rows: Rc::new(Vec::new()),
             sections: Vec::new(),
             hovered: None,
-            focus: cx.focus_handle(),
+            focus,
             stickers,
         };
         picker.rebuild(cx);
@@ -359,14 +366,16 @@ impl Render for EmojiPicker {
             // Clicks stop here rather than reaching the timeline under it.
             .occlude()
             .track_focus(&self.focus)
-            .w(zpx(WIDTH))
             .h(zpx(HEIGHT))
             .overflow_hidden()
-            .rounded(corner(20.))
-            .border_1()
-            .border_color(palette.border)
-            .bg(palette.raised)
-            .shadow_lg()
+            // On a phone it's in a sheet, which is its card.
+            .map(|d| {
+                if cfg!(desktop) {
+                    d.w(zpx(WIDTH)).rounded(corner(20.)).border_1().border_color(palette.border).bg(palette.raised).shadow_lg()
+                } else {
+                    d.w_full()
+                }
+            })
             .text_color(palette.text)
             .font_family(palette.body_font.clone())
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(PickerEvent::Close)))

@@ -1260,7 +1260,7 @@ pub fn participant_menu(store: &Entity<Store>, palette: &Palette, window: &mut g
     let at = target.at;
 
     let card = menu::frame("call-participant-menu", palette)
-        .w(zpx(248.))
+        .when(cfg!(desktop), |d| d.w(zpx(248.)))
         .on_mouse_down_out(move |_, _, cx| close_out.update(cx, |s, cx| s.close_participant_menu(cx)))
         .child(
             v_flex()

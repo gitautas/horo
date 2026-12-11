@@ -1742,16 +1742,7 @@ impl Render for Timeline {
             .children(self.pins_popover(&palette, cx))
             .children(self.forward_modal(&palette, cx))
             .children(self.message_menu(&palette, cx))
-            .children(self.picker.as_ref().map(|(_, at, picker)| {
-                gpui::deferred(
-                    gpui::anchored()
-                        .position(*at)
-                        .anchor(gpui::Anchor::TopRight)
-                        .snap_to_window_with_margin(zpx(10.))
-                        .child(picker.clone()),
-                )
-                .with_priority(1)
-            }))
+            .children(self.picker.as_ref().map(|(_, at, picker)| menu::place_picker(*at, gpui::Anchor::TopRight, picker.clone())))
             .children(self.notice.clone().map(|notice| {
                 h_flex()
                     .id("timeline-notice")
