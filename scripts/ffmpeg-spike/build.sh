@@ -4,7 +4,8 @@
 #
 #   scripts/ffmpeg-spike/build.sh linux|macos WORKDIR
 #
-# Needs in WORKDIR: ffmpeg/ (tag n9.1), and on Linux nv-codec-headers/ and
+# Needs in WORKDIR: ffmpeg/ (tag n9.1), and on Linux nv-codec-headers/ (tag
+# n12.0.16.1: master needs NVIDIA driver 610+) and
 # Vulkan-Headers/ (tag v1.4.369: v1.4.370+ dropped
 # VK_KHR_PORTABILITY_SUBSET_EXTENSION_NAME, which FFmpeg 9.1 uses) plus libva
 # headers on the system.
