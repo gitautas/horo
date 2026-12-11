@@ -77,22 +77,8 @@ pub struct Settings {
     /// We've asked for the camera (the system asks the user once).
     #[cfg(capture)]
     camera_asked: bool,
-    /// A phone's settings opened at the list, so that's where a section's way
-    /// back leads. Opened at a section, it leads out.
     #[cfg(not(desktop))]
-    from_list: bool,
-    #[cfg(not(desktop))]
-    swiping_back: Option<super::swipe::Swipe>,
-    /// How far down its page a phone's open section is.
-    #[cfg(not(desktop))]
-    scroll: (SettingsSection, gpui::ScrollHandle),
-    /// How high up the screen the keyboard reached at the last look, and
-    /// where the page was last tapped: a field that was there would end up
-    /// behind the keyboard it brings up.
-    #[cfg(not(desktop))]
-    keyboard: gpui::Pixels,
-    #[cfg(not(desktop))]
-    tapped: gpui::Pixels,
+    pages: super::pages::Pages,
 }
 
 /// A device opened for a preview: which, and how it went.
@@ -254,15 +240,7 @@ impl Settings {
         let from_list = store.read(cx).settings_list;
         let mut settings = Settings {
             #[cfg(not(desktop))]
-            from_list,
-            #[cfg(not(desktop))]
-            swiping_back: None,
-            #[cfg(not(desktop))]
-            scroll: (SettingsSection::Account, gpui::ScrollHandle::new()),
-            #[cfg(not(desktop))]
-            keyboard: gpui::px(0.),
-            #[cfg(not(desktop))]
-            tapped: gpui::px(0.),
+            pages: super::pages::Pages::new(from_list),
             store,
             focus,
             search,
@@ -1796,106 +1774,15 @@ impl Settings {
         .into_any_element()
     }
 
-    /// The whole screen: the list of sections, or one of them with the way
-    /// back. A swipe from the left edge pulls either away from what's under
-    /// it, a section from the list and the list from the app.
+    /// The whole screen: the list of sections, or one of them.
     #[cfg(not(desktop))]
     fn frame(&mut self, section: SettingsSection, body: AnyElement, session: Option<SessionInfo>, palette: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        use super::swipe;
+        use super::pages::{self, Page};
         let listing = self.store.read(cx).settings_list;
-        let insets = window.insets();
-        let safe = insets.safe_area;
-        // The app keeps clear of the notch, and of the home indicator or the
-        // keyboard. This reaches back under them all (the keyboard's corners
-        // are round, and the rooms would show in them); what's in it scrolls
-        // under the home indicator, but stops at the keyboard.
-        let keyboard = if insets.ime.bottom > safe.bottom { insets.ime.bottom } else { gpui::px(0.) };
-        let under = if keyboard > gpui::px(0.) { gpui::px(0.) } else { safe.bottom };
-        let progress = swipe::progress(self.swiping_back, window);
-        // A section opens at its top.
-        if listing || self.scroll.0 != section {
-            self.scroll = (section, gpui::ScrollHandle::new());
-        }
-        if keyboard > self.keyboard {
-            // Scroll what was tapped clear of it, with a little to spare.
-            let hidden = self.tapped - (window.viewport_size().height - keyboard - zpx(72.));
-            if !listing && hidden > gpui::px(0.) {
-                let scroll = &self.scroll.1;
-                scroll.set_offset(scroll.offset() - gpui::point(gpui::px(0.), hidden));
-                self.tapped -= hidden;
-            }
-        }
-        self.keyboard = keyboard;
-        let screen = |bar: gpui::Div, content: gpui::Stateful<gpui::Div>| {
-            v_flex()
-                .size_full()
-                .pt(safe.top)
-                .pb(keyboard)
-                .bg(palette.app)
-                .text_color(palette.text)
-                .child(bar)
-                .child(content.flex_1().min_h_0().w_full().overflow_y_scroll().px(zpx(16.)).pb(under + zpx(24.)))
-        };
-        let bar = |id: &'static str, label: Option<&'static str>, cx: &mut Context<Self>| {
-            h_flex()
-                .flex_none()
-                .h(zpx(48.))
-                .px(zpx(6.))
-                .child(super::shell::back_button(id, palette).on_click(cx.listener(|this, _, _, cx| this.back(cx))))
-                .children(label.map(|l| div().text_size(zpx(16.)).text_color(palette.accent).child(l)))
-        };
-
-        let list = (listing || (progress.is_some() && self.from_list)).then(|| {
-            let bar = bar("settings-out", None, cx);
-            let content = self.list(session, palette, cx);
-            screen(bar, div().id("settings-list").child(content))
-        });
-        let page = (!listing).then(|| {
-            let bar = bar("settings-back", self.from_list.then_some("settings"), cx);
-            let page = div().id("settings-page").track_scroll(&self.scroll.1).child(body);
-            screen(bar, page.capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, _| this.tapped = event.position.y)))
-        });
-        let (under_it, top) = match page {
-            Some(page) => (list, Some(page)),
-            None => (None, list),
-        };
-
-        div()
-            .id("settings")
-            .track_focus(&self.focus)
-            .occlude()
-            .absolute()
-            .left_0()
-            .right_0()
-            .top(-safe.top)
-            .bottom(-safe.bottom.max(keyboard))
-            .on_back_gesture(cx.listener(|this, event: &gpui::BackGestureEvent, _, cx| {
-                swipe::follow(this, event, |this| &mut this.swiping_back, Self::back, cx)
-            }))
-            .children(progress.and(under_it).map(|s| div().absolute().inset_0().child(s)))
-            .children(progress.map(|p| div().absolute().inset_0().bg(Hsla { a: 0.25 * (1. - p), ..gpui::black() })))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .left(window.viewport_size().width * progress.unwrap_or(0.))
-                    .w_full()
-                    .when(progress.is_some(), |d| d.shadow_lg())
-                    .children(top),
-            )
-            .into_any_element()
-    }
-
-    /// From a section to the list, if that's where it was opened; otherwise
-    /// out of settings.
-    #[cfg(not(desktop))]
-    fn back(&mut self, cx: &mut Context<Self>) {
-        if self.from_list && !self.store.read(cx).settings_list {
-            self.store.update(cx, |s, cx| s.list_settings(cx));
-        } else {
-            self.close(cx);
-        }
+        let list = self.pages.shows_list(listing).then(|| self.list(session, palette, cx));
+        let page = (!listing).then(|| Page { name: section.label().into(), up: self.pages.from_list.then(|| "settings".into()), body });
+        let focus = self.focus.clone();
+        pages::frame(self, "settings", &focus, page, list, palette, window, cx).into_any_element()
     }
 
     /// A phone's list of sections: you, then the rest, with a search over
@@ -1903,19 +1790,17 @@ impl Settings {
     #[cfg(not(desktop))]
     fn list(&self, session: Option<SessionInfo>, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
         let query = self.search.read(cx).value().trim().to_lowercase();
-        let pressed = Hsla { a: 0.1, ..palette.text };
-        let group = || v_flex().rounded(zpx(16.)).bg(palette.card).border_1().border_color(palette.border_subtle).overflow_hidden();
-        let chevron = || Icon::new(IconName::ChevronRight).size(zpx(16.)).flex_none().text_color(palette.text_tertiary);
+        use super::pages::{chevron, group, pressed, row};
         let you = session.filter(|_| query.is_empty()).map(|info| {
             let name = info.display_name.clone().unwrap_or_else(|| info.user_id.clone());
             let face = avatar(&info.user_id, &name, info.avatar_url.as_deref(), zpx(52.), cx);
-            group().child(
+            group(palette).child(
                 h_flex()
                     .id("settings-you")
                     .gap(zpx(12.))
                     .p(zpx(12.))
                     .rounded(zpx(15.))
-                    .active(|d| d.bg(pressed))
+                    .active(|d| d.bg(pressed(palette)))
                     .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.show_settings(Some(SettingsSection::Account), cx))))
                     .child(face)
                     .child(
@@ -1925,32 +1810,21 @@ impl Settings {
                             .child(div().truncate().text_size(zpx(17.)).child(name))
                             .child(div().truncate().text_size(zpx(13.)).text_color(palette.text_tertiary).child(info.user_id.clone())),
                     )
-                    .child(chevron()),
+                    .child(chevron(palette)),
             )
         });
         let sections: Vec<SettingsSection> = SettingsSection::ALL
             .into_iter()
             .filter(|s| if query.is_empty() { *s != SettingsSection::Account } else { section_matches(*s, &query) })
             .collect();
-        let last = sections.len().saturating_sub(1);
+        let count = sections.len();
         let rows = if sections.is_empty() {
             div().py(zpx(12.)).text_center().text_size(zpx(14.)).text_color(palette.text_tertiary).child("nothing by that name").into_any_element()
         } else {
-            group()
+            group(palette)
                 .children(sections.into_iter().enumerate().map(|(i, entry)| {
-                    h_flex()
-                        .id(SharedString::from(format!("settings-{}", entry.label())))
-                        .gap(zpx(14.))
-                        .h(zpx(52.))
-                        .px(zpx(16.))
-                        // Rounded itself: gpui clips children to a rectangle.
-                        .when(i == 0, |d| d.rounded_t(zpx(15.)))
-                        .when(i == last, |d| d.rounded_b(zpx(15.)))
-                        .active(|d| d.bg(pressed))
+                    row(entry.label(), section_icon(entry), i, count, palette)
                         .on_click(cx.listener(move |this, _, _, cx| this.store.update(cx, |s, cx| s.show_settings(Some(entry), cx))))
-                        .child(section_icon(entry).size(zpx(20.)).flex_none().text_color(palette.accent))
-                        .child(div().flex_1().truncate().text_size(zpx(16.)).child(entry.label()))
-                        .child(chevron())
                 }))
                 .into_any_element()
         };
@@ -1970,6 +1844,21 @@ impl Settings {
             .children(you)
             .child(rows)
             .into_any_element()
+    }
+}
+
+#[cfg(not(desktop))]
+impl super::pages::Paged for Settings {
+    fn pages(&mut self) -> &mut super::pages::Pages {
+        &mut self.pages
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if self.pages.from_list && !self.store.read(cx).settings_list {
+            self.store.update(cx, |s, cx| s.list_settings(cx));
+        } else {
+            self.close(cx);
+        }
     }
 }
 

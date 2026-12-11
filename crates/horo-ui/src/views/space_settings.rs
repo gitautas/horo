@@ -4,7 +4,7 @@
 //! - Moderation: Bans (list & unban)
 
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement,
+    AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
     Render, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img, linear_color_stop, linear_gradient, prelude::FluentBuilder,
 };
 use gpui_component::{
@@ -78,7 +78,42 @@ pub enum SpaceSection {
     Bans,
 }
 
+#[cfg(not(desktop))]
+impl SpaceSection {
+    fn label(self) -> &'static str {
+        match self {
+            SpaceSection::Profile => "space profile",
+            SpaceSection::Voice => "voice & video",
+            SpaceSection::Emojis => "emotes & stickers",
+            SpaceSection::Members => "members",
+            SpaceSection::Roles => "roles",
+            SpaceSection::Access => "access & invites",
+            SpaceSection::Bans => "bans",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            SpaceSection::Profile => "icons/pencil.svg",
+            SpaceSection::Voice => "icons/headphones.svg",
+            SpaceSection::Emojis => "icons/smile.svg",
+            SpaceSection::Members => "icons/users.svg",
+            SpaceSection::Roles => "icons/badge-check.svg",
+            SpaceSection::Access => "icons/mail.svg",
+            SpaceSection::Bans => "icons/hand.svg",
+        }
+    }
+}
+
+/// Rows that fit a desktop's window side by side wrap on a phone.
+const PHONE: bool = cfg!(not(desktop));
+
 pub struct SpaceSettings {
+    #[cfg(not(desktop))]
+    pages: super::pages::Pages,
+    /// The list of sections shows, not the open one.
+    #[cfg(not(desktop))]
+    listing: bool,
     store: Entity<Store>,
     space_id: String,
     space_name: String,
@@ -122,6 +157,22 @@ pub struct SpaceSettings {
 }
 
 impl EventEmitter<Closed> for SpaceSettings {}
+
+#[cfg(not(desktop))]
+impl super::pages::Paged for SpaceSettings {
+    fn pages(&mut self) -> &mut super::pages::Pages {
+        &mut self.pages
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if self.pages.from_list && !self.listing {
+            self.listing = true;
+            cx.notify();
+        } else {
+            cx.emit(Closed);
+        }
+    }
+}
 
 impl SpaceSettings {
     pub fn new(store: Entity<Store>, space_id: String, space_name: String, section: SpaceSection, window: &mut Window, cx: &mut Context<Self>) -> SpaceSettings {
@@ -197,6 +248,12 @@ impl SpaceSettings {
         focus.focus(window, cx);
 
         let view = SpaceSettings {
+            // "Settings" opens them at their first section, which on a phone
+            // is the list of them.
+            #[cfg(not(desktop))]
+            pages: super::pages::Pages::new(section == SpaceSection::Profile),
+            #[cfg(not(desktop))]
+            listing: section == SpaceSection::Profile,
             store,
             space_id,
             space_name,
@@ -827,12 +884,14 @@ impl SpaceSettings {
         let live_traits = self.draft_traits(cx);
 
         let preview_banner = {
+            // Rounded themselves: gpui clips children to a rectangle.
+            let round = corner(16.) - gpui::px(1.);
             let base = if let Some(image) = self.banner_url.as_deref().and_then(|mxc| Media::image(mxc, Some((640, 260)), cx)) {
-                div().relative().h(zpx(96.)).w_full().overflow_hidden().child(img(image).size_full().object_fit(gpui::ObjectFit::Cover))
+                div().relative().h(zpx(96.)).w_full().overflow_hidden().child(img(image).size_full().rounded_t(round).object_fit(gpui::ObjectFit::Cover))
             } else if let Some((a, b)) = self.banner.as_deref().and_then(banner_gradient) {
-                div().relative().h(zpx(96.)).w_full().bg(linear_gradient(135., linear_color_stop(gpui::rgb(a), 0.), linear_color_stop(gpui::rgb(b), 1.)))
+                div().relative().h(zpx(96.)).w_full().rounded_t(round).bg(linear_gradient(135., linear_color_stop(gpui::rgb(a), 0.), linear_color_stop(gpui::rgb(b), 1.)))
             } else {
-                div().relative().h(zpx(96.)).w_full().bg(palette.raised)
+                div().relative().h(zpx(96.)).w_full().rounded_t(round).bg(palette.raised)
             };
             base.child(
                 div()
@@ -848,7 +907,7 @@ impl SpaceSettings {
 
         let preview_card = v_flex()
             .flex_none()
-            .w(zpx(230.))
+            .map(|d| if PHONE { d.w_full() } else { d.w(zpx(230.)) })
             .rounded(corner(16.))
             .overflow_hidden()
             .bg(palette.app)
@@ -1049,7 +1108,8 @@ impl SpaceSettings {
                         .border_color(palette.accent)
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(text(12.)).text_color(palette.text).child("careful — you have unsaved changes!"))
+                        .gap(space(10.))
+                        .child(div().min_w_0().text_size(text(12.)).text_color(palette.text).child("careful — you have unsaved changes!"))
                         .child(
                             accent_button("space-profile-save", if self.saving_profile { "saving…" } else { "save changes" }, !self.saving_profile, true, palette)
                                 .on_click(cx.listener(|this, _, _, cx| this.save_profile(cx))),
@@ -1057,6 +1117,9 @@ impl SpaceSettings {
                 )
             });
 
+        if PHONE {
+            return v_flex().gap(zpx(20.)).child(preview_card).child(form).into_any_element();
+        }
         h_flex().items_start().gap(space(20.)).child(form).child(preview_card).into_any_element()
     }
 
@@ -1386,7 +1449,8 @@ impl SpaceSettings {
                         .border_color(palette.accent)
                         .items_center()
                         .justify_between()
-                        .child(div().text_size(text(12.)).text_color(palette.text).child("unsaved voice & video changes"))
+                        .gap(space(10.))
+                        .child(div().min_w_0().text_size(text(12.)).text_color(palette.text).child("unsaved voice & video changes"))
                         .child(
                             accent_button("space-rtc-save", if self.saving_rtc { "saving…" } else { "save changes" }, !self.saving_rtc, true, palette)
                                 .on_click(cx.listener(|this, _, _, cx| this.save_rtc_config(cx))),
@@ -1433,6 +1497,7 @@ impl SpaceSettings {
                     .id(("sp-mem", ix))
                     .items_center()
                     .justify_between()
+                    .when(PHONE, |d| d.flex_wrap())
                     .gap(space(10.))
                     .px(space(10.))
                     .py(space(8.))
@@ -1444,6 +1509,8 @@ impl SpaceSettings {
                         h_flex()
                             .gap(space(10.))
                             .min_w_0()
+                            // The buttons go under who they're about.
+                            .when(PHONE && !is_me && member.power_level < 100 && (can_power || can_kick || can_ban), |d| d.w_full())
                             .child(avatar(&member.user_id, &name, member.avatar_url.as_deref(), zpx(30.), cx))
                             .child(
                                 v_flex()
@@ -1522,12 +1589,12 @@ impl SpaceSettings {
                         .child(div().flex_1().child(well(palette).child(div().flex_1().child(Input::new(&self.new_role_name).appearance(false)))))
                         .child(accent_button("role-create", "create", can_create, true, palette).on_click(cx.listener(|this, _, window, cx| this.create_role(window, cx)))),
                 )
-                .child(h_flex().gap(space(6.)).children(ROLE_COLORS.into_iter().enumerate().map(|(ix, hex)| {
+                .child(h_flex().gap(space(if PHONE { 12. } else { 6. })).children(ROLE_COLORS.into_iter().enumerate().map(|(ix, hex)| {
                     let picked = self.new_role_color == hex;
                     let c: Hsla = gpui::rgb(hex).into();
                     div()
                         .id(("new-role-color", ix))
-                        .size(zpx(18.))
+                        .size(zpx(if PHONE { 28. } else { 18. }))
                         .rounded_full()
                         .cursor_pointer()
                         .bg(c)
@@ -1630,6 +1697,7 @@ impl SpaceSettings {
                     h_flex()
                         .justify_between()
                         .items_center()
+                        .when(PHONE, |d| d.flex_wrap().gap(space(10.)))
                         .child(
                             h_flex()
                                 .gap(space(8.))
@@ -1638,12 +1706,12 @@ impl SpaceSettings {
                                 .child(div().text_size(text(13.)).font_weight(FontWeight::BOLD).text_color(c).child(format!("@{}", role.name))),
                         )
                         .when(can_manage, |d| {
-                            d.child(h_flex().gap(zpx(5.)).children(ROLE_COLORS.into_iter().enumerate().map(|(ix, hex)| {
+                            d.child(h_flex().gap(zpx(if PHONE { 10. } else { 5. })).children(ROLE_COLORS.into_iter().enumerate().map(|(ix, hex)| {
                                 let rid = role_id.clone();
                                 let swatch: Hsla = gpui::rgb(hex).into();
                                 div()
                                     .id(("edit-role-color", ix))
-                                    .size(zpx(14.))
+                                    .size(zpx(if PHONE { 26. } else { 14. }))
                                     .rounded_full()
                                     .cursor_pointer()
                                     .bg(swatch)
@@ -1654,6 +1722,7 @@ impl SpaceSettings {
                 )
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .gap(space(8.))
                         .child(toggle_chip("role-mentionable", if role.mentionable { "mentionable ✓" } else { "not mentionable" }, role.mentionable).when(can_manage, |d| {
                             d.on_click(cx.listener(move |this, _, _, cx| this.update_role(&rid_m, |r| r.mentionable = !r.mentionable, cx)))
@@ -1774,8 +1843,9 @@ impl SpaceSettings {
                         h_flex()
                             .gap(space(8.))
                             .items_center()
+                            .when(PHONE, |d| d.flex_wrap())
                             .child(
-                                div().flex_1().child(
+                                div().flex_1().when(PHONE, |d| d.min_w(zpx(280.))).child(
                                     well(palette)
                                         .child(div().flex_none().font_family(palette.mono_font.clone()).text_color(palette.text_tertiary).child("#"))
                                         .child(div().flex_1().child(Input::new(&self.alias_input).appearance(false).disabled(!can_edit_alias)))
@@ -1934,6 +2004,27 @@ impl Render for SpaceSettings {
             let space_name = self.space_name.clone();
             self.packs = Some(cx.new(|cx| PackSettings::for_space(store, space_id, space_name, window, cx)));
         }
+        let content = match self.section {
+            SpaceSection::Profile => self.profile_pane(&palette, cx),
+            SpaceSection::Voice => self.voice_pane(&palette, cx),
+            SpaceSection::Emojis => self.packs.clone().map(|p| p.into_any_element()).unwrap_or_else(|| div().into_any_element()),
+            SpaceSection::Members => self.members_pane(&palette, cx),
+            SpaceSection::Roles => self.roles_pane(&palette, cx),
+            SpaceSection::Access => self.access_pane(&palette, cx),
+            SpaceSection::Bans => self.bans_pane(&palette, cx),
+        };
+
+        self.frame(content, &palette, window, cx)
+    }
+}
+
+impl SpaceSettings {
+    /// The sections down the left, the open one beside them, in a window over
+    /// the app.
+    #[cfg(desktop)]
+    fn frame(&mut self, content: AnyElement, palette: &Palette, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use gpui::KeyDownEvent;
+
         let nav_item = |section: SpaceSection, title: &'static str, cx: &mut Context<Self>| {
             let active = self.section == section;
             div()
@@ -1968,22 +2059,12 @@ impl Render for SpaceSettings {
             .child(nav_item(SpaceSection::Profile, "space profile", cx))
             .child(nav_item(SpaceSection::Voice, "voice & video", cx))
             .child(nav_item(SpaceSection::Emojis, "emotes & stickers", cx))
-            .child(div().px(space(10.)).pt(space(12.)).pb(zpx(4.)).child(section_label("people", &palette)))
+            .child(div().px(space(10.)).pt(space(12.)).pb(zpx(4.)).child(section_label("people", palette)))
             .child(nav_item(SpaceSection::Members, "members", cx))
             .child(nav_item(SpaceSection::Roles, "roles", cx))
             .child(nav_item(SpaceSection::Access, "access & invites", cx))
-            .child(div().px(space(10.)).pt(space(12.)).pb(zpx(4.)).child(section_label("moderation", &palette)))
+            .child(div().px(space(10.)).pt(space(12.)).pb(zpx(4.)).child(section_label("moderation", palette)))
             .child(nav_item(SpaceSection::Bans, "bans", cx));
-
-        let content = match self.section {
-            SpaceSection::Profile => self.profile_pane(&palette, cx),
-            SpaceSection::Voice => self.voice_pane(&palette, cx),
-            SpaceSection::Emojis => self.packs.clone().map(|p| p.into_any_element()).unwrap_or_else(|| div().into_any_element()),
-            SpaceSection::Members => self.members_pane(&palette, cx),
-            SpaceSection::Roles => self.roles_pane(&palette, cx),
-            SpaceSection::Access => self.access_pane(&palette, cx),
-            SpaceSection::Bans => self.bans_pane(&palette, cx),
-        };
 
         div()
             .id("space-settings-backdrop")
@@ -2056,5 +2137,59 @@ impl Render for SpaceSettings {
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// The whole screen: the list of sections, or one of them.
+    #[cfg(not(desktop))]
+    fn frame(&mut self, content: AnyElement, palette: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use super::pages::{self, Page};
+        let list = self.pages.shows_list(self.listing).then(|| self.list(palette, cx));
+        let page = (!self.listing).then(|| {
+            let error = self.error.clone().map(|e| div().mt(zpx(12.)).text_size(zpx(13.)).text_color(palette.danger).child(e));
+            Page {
+                name: self.section.label().into(),
+                up: self.pages.from_list.then(|| self.space_name.clone().into()),
+                body: v_flex().pt(zpx(8.)).child(content).children(error).into_any_element(),
+            }
+        });
+        let focus = self.focus.clone();
+        pages::frame(self, "space-settings", &focus, page, list, palette, window, cx).into_any_element()
+    }
+
+    #[cfg(not(desktop))]
+    fn list(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        use super::pages::{group, row};
+        let rows = |sections: &[SpaceSection], cx: &mut Context<Self>| {
+            group(palette).children(sections.iter().enumerate().map(|(i, &section)| {
+                row(section.label(), super::voice::icon(section.icon()), i, sections.len(), palette).on_click(cx.listener(move |this, _, _, cx| {
+                    this.section = section;
+                    this.listing = false;
+                    this.error = None;
+                    cx.notify();
+                }))
+            }))
+        };
+        let titled = |title: &'static str, rows: gpui::Div| {
+            v_flex().gap(zpx(8.)).child(div().px(zpx(4.)).child(section_label(title, palette))).child(rows)
+        };
+        let picture = self.details.as_ref().and_then(|d| d.avatar_url.clone());
+        let face = avatar(&self.space_id, &self.space_name, picture.as_deref(), zpx(48.), cx);
+        let about = rows(&[SpaceSection::Profile, SpaceSection::Voice, SpaceSection::Emojis], cx);
+        let people = rows(&[SpaceSection::Members, SpaceSection::Roles, SpaceSection::Access], cx);
+        let moderation = rows(&[SpaceSection::Bans], cx);
+        v_flex()
+            .gap(zpx(20.))
+            .child(
+                h_flex()
+                    .pt(zpx(8.))
+                    .gap(zpx(12.))
+                    .child(face)
+                    .child(div().min_w_0().flex_1().font_family(palette.heading_font.clone()).text_size(zpx(22.)).child(self.space_name.clone())),
+            )
+            .child(about)
+            .child(titled("people", people))
+            .child(titled("moderation", moderation))
+            .into_any_element()
     }
 }

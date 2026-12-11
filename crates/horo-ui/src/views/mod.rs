@@ -16,6 +16,8 @@ pub mod login;
 pub mod menu;
 pub mod modal;
 pub mod pack_settings;
+#[cfg(not(desktop))]
+pub mod pages;
 pub mod profile;
 pub mod quick_switcher;
 pub mod room_info;

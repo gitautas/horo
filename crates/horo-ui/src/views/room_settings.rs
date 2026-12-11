@@ -25,9 +25,9 @@ use crate::{
     store::Store,
     theme::{Palette, corner, heading, label, space, text},
     views::{
-        avatar::avatar,
+        avatar::room_avatar,
         explore::Closed,
-        modal::{accent_button, modal, well},
+        modal::{accent_button, well},
         voice::icon,
     },
 };
@@ -39,6 +39,8 @@ enum Confirm {
 }
 
 pub struct RoomSettings {
+    #[cfg(not(desktop))]
+    pages: super::pages::Pages,
     store: Entity<Store>,
     pub room_id: String,
     focus: FocusHandle,
@@ -56,6 +58,17 @@ pub struct RoomSettings {
 }
 
 impl EventEmitter<Closed> for RoomSettings {}
+
+#[cfg(not(desktop))]
+impl super::pages::Paged for RoomSettings {
+    fn pages(&mut self) -> &mut super::pages::Pages {
+        &mut self.pages
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        cx.emit(Closed);
+    }
+}
 
 impl RoomSettings {
     pub fn new(store: Entity<Store>, room_id: String, window: &mut Window, cx: &mut Context<Self>) -> RoomSettings {
@@ -76,6 +89,8 @@ impl RoomSettings {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let settings = RoomSettings {
+            #[cfg(not(desktop))]
+            pages: super::pages::Pages::new(false),
             store,
             room_id,
             focus,
@@ -378,7 +393,7 @@ impl RoomSettings {
         let copy_addr = address.clone();
         let copied = self.copied_address;
         let can_set_avatar = self.permissions.as_ref().is_some_and(|p| p.can_set_avatar);
-        let face = avatar(&room.id, &room.name, room.avatar_url.as_deref(), zpx(48.), cx);
+        let face = room_avatar(room, zpx(48.), cx);
         let face_slot: AnyElement = if can_set_avatar {
             let uploading = self.uploading_avatar;
             div()
@@ -761,9 +776,10 @@ fn section_label(title: &'static str, palette: &Palette) -> AnyElement {
 }
 
 impl Render for RoomSettings {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = cx.global::<Palette>().clone();
         let Some(room) = self.room(cx) else { return div().into_any_element() };
+        let title = if room.is_direct { "chat settings" } else { "room settings" };
         let header = self.header_card(&room, &palette, cx);
         let overview = self.overview_section(&room, &palette, cx);
         let notifications = self.notifications_section(&room, &palette, cx);
@@ -777,17 +793,34 @@ impl Render for RoomSettings {
             .children(self.error.clone().map(|e| div().mt(zpx(10.)).text_size(text(12.)).text_color(palette.danger).child(e)))
             .child(danger)
             .into_any_element();
+        self.frame(title, body, &palette, window, cx)
+    }
+}
+
+impl RoomSettings {
+    #[cfg(desktop)]
+    fn frame(&mut self, title: &'static str, body: AnyElement, palette: &Palette, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let this = cx.weak_entity();
-        modal(
+        super::modal::modal(
             "room-settings",
-            if room.is_direct { "chat settings".into() } else { "room settings".into() },
+            title.into(),
             520.,
             &self.focus,
-            &palette,
+            palette,
             move |_, cx| {
                 let _ = this.update(cx, |_, cx| cx.emit(Closed));
             },
             body,
         )
+    }
+
+    /// A phone's fill the screen.
+    #[cfg(not(desktop))]
+    fn frame(&mut self, title: &'static str, body: AnyElement, palette: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use super::pages::{self, Page};
+        let heading = div().pt(zpx(8.)).pb(zpx(16.)).font_family(palette.heading_font.clone()).text_size(zpx(22.)).child(title);
+        let body = v_flex().child(heading).child(body).into_any_element();
+        let focus = self.focus.clone();
+        pages::frame(self, "room-settings", &focus, Some(Page { name: title.into(), up: None, body }), None, palette, window, cx).into_any_element()
     }
 }
