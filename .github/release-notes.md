@@ -1,9 +1,30 @@
-## What's new in v0.12.54
+## What's new in v0.12.55
 
-### TIFF and BMP pictures show up
+### Photos and videos no longer say where you were
 
-Pictures sent as TIFF or BMP files now appear in chat. Before, they
-stayed on "loading…" forever.
+Phones and cameras write the place a photo or video was taken into the file,
+and horo used to send that along. Now it's removed before uploading:
+attachments, pasted pictures, room and space pictures, banners, covers and
+emotes. That covers JPEG, PNG, WebP, HEIC, AVIF and TIFF pictures, and MP4 and
+MOV videos. The picture itself isn't touched.
+
+Most photos also lose their date and camera model. If horo can't clean a HEIC
+photo or a video, it won't send it, and says so.
+
+Files you sent with an earlier version still have their location in them.
+
+### Spaces show what's unread
+
+A space's icon now has a mark when something in it is new, and the number of
+new messages in its rooms, in another colour if one mentions you. Before,
+spaces never showed anything.
+
+### Better previews in the room list
+
+A room's preview is now its newest message. If this device can't decrypt that
+message yet, it says "encrypted message" with the right date, instead of
+showing something older. Joins and leaves no longer show up as the last
+message.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
