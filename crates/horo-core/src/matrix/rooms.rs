@@ -20,6 +20,7 @@ use crate::{
     },
     error::{Error, Result},
     events::{Event, Host},
+    image_metadata::strip_location,
     matrix::MatrixCore,
 };
 
@@ -1178,7 +1179,7 @@ pub async fn update(
 pub async fn upload_avatar(core: &MatrixCore, room_id: &RoomId, bytes: Vec<u8>, mime_str: &str) -> Result<()> {
     let room = core.room(&room_id.to_owned())?;
     let mime: mime::Mime = mime_str.parse().map_err(|_| Error::Other("unsupported image format".into()))?;
-    room.upload_avatar(&mime, bytes, None).await?;
+    room.upload_avatar(&mime, strip_location(bytes)?, None).await?;
     Ok(())
 }
 

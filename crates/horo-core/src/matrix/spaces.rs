@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dto::{RoomMemberDto, RoomMembership, Verification},
     error::{Error, Result},
+    image_metadata::strip_location,
     matrix::{MatrixCore, directory, roles, rooms},
 };
 
@@ -695,7 +696,7 @@ pub async fn preview_invite(core: &MatrixCore, raw_link: &str) -> Result<SpaceIn
 /// Upload a custom Space banner image to Matrix media and return its `mxc://` URI.
 pub async fn upload_banner(core: &MatrixCore, bytes: Vec<u8>, mime_str: &str) -> Result<String> {
     let mime: mime::Mime = mime_str.parse().map_err(|_| Error::Other("unsupported image format".into()))?;
-    let res = core.client.media().upload(&mime, bytes, None).await?;
+    let res = core.client.media().upload(&mime, strip_location(bytes)?, None).await?;
     Ok(res.content_uri.to_string())
 }
 
@@ -703,7 +704,7 @@ pub async fn upload_banner(core: &MatrixCore, bytes: Vec<u8>, mime_str: &str) ->
 pub async fn upload_avatar(core: &MatrixCore, space_id: &RoomId, bytes: Vec<u8>, mime_str: &str) -> Result<()> {
     let room = core.room(&space_id.to_owned())?;
     let mime: mime::Mime = mime_str.parse().map_err(|_| Error::Other("unsupported image format".into()))?;
-    room.upload_avatar(&mime, bytes, None).await?;
+    room.upload_avatar(&mime, strip_location(bytes)?, None).await?;
     Ok(())
 }
 

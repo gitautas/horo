@@ -42,4 +42,5 @@ keyring-core = "1"
 apple-native-keyring-store = { version = "1", features = ["protected"] }
 
 [dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 tempfile = "3"

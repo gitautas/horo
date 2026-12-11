@@ -22,7 +22,7 @@ use std::{
 use horo_core::{
     AppState, Event, EventSink, Host,
     dto::{ContentDto, Diff, RegisterAuth, RegisterStep, RoomMembership, RoomSummary, SendOptions, SessionInfo, TimelineItemDto},
-    matrix::{auth, rooms, session, timeline},
+    matrix::{auth, media, profile, rooms, session, spaces, timeline},
 };
 use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 use tokio::sync::Notify;
@@ -356,4 +356,79 @@ async fn messages_reach_the_other_person() {
     let event = theirs.event.as_ref().unwrap();
     assert!(!event.is_own);
     assert_eq!(event.sender, alice.info.user_id);
+}
+
+/// Every way a picture reaches the server, checked by downloading what the
+/// server was given from someone else's account.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_uploaded_picture_says_where_it_was_taken() {
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "photographer").await;
+    let bob = Person::register(&server, "viewer").await;
+
+    let room_id = alice.create_room("holiday").await;
+    rooms::invite(&*alice.core().await, &room_id, &bob.info.user_id).await.expect("invite");
+    bob.wait_for_room(&room_id, "the invite", |r| r.membership == RoomMembership::Invited).await;
+    rooms::join(&*bob.core().await, room_id.as_str(), &[]).await.expect("join");
+    bob.wait_for_room(&room_id, "the join", |r| r.membership == RoomMembership::Joined).await;
+    timeline::open(&bob.host, &bob.core().await, &room_id, None).await.expect("bob's timeline");
+    timeline::open(&alice.host, &alice.core().await, &room_id, None).await.expect("alice's timeline");
+
+    let photo = photo_with_location();
+    let path = alice.dir().join("beach.jpg");
+    std::fs::write(&path, &photo).unwrap();
+    let path = path.to_str().unwrap();
+    let core = alice.core().await;
+
+    timeline::send_attachment(&core, &room_id, None, path, None).await.expect("a file sent");
+    timeline::send_attachment_data(&core, &room_id, None, "pasted.jpg", Some("image/jpeg"), photo.clone(), None).await.expect("a paste sent");
+    let uploaded = profile::upload_media(&core, path).await.expect("a cover uploaded");
+    let banner = spaces::upload_banner(&core, photo.clone(), "image/jpeg").await.expect("a banner uploaded");
+    let mut urls = vec![("cover", uploaded.url), ("banner", banner)];
+    for name in ["beach.jpg", "pasted.jpg"] {
+        let url = bob.recorder.wait_for(name, |events| events.iter().find_map(|event| match event {
+            Event::Timeline(update) => update.diffs.iter().flat_map(diff_values).find_map(|item| match &item.event.as_ref()?.content {
+                ContentDto::Image { body, media } if body == name => media.mxc.clone(),
+                _ => None,
+            }),
+            _ => None,
+        }));
+        urls.push((name, url.await));
+    }
+    rooms::upload_avatar(&core, &room_id, photo.clone(), "image/jpeg").await.expect("a room photo uploaded");
+    let first = bob.wait_for_room(&room_id, "the room photo", |r| r.avatar_url.is_some()).await.avatar_url.unwrap();
+    urls.push(("room photo", first.clone()));
+    // A space is a room to the server, so this one can have its icon set too.
+    spaces::upload_avatar(&core, &room_id, photo.clone(), "image/jpeg").await.expect("a space icon uploaded");
+    let second = bob.wait_for_room(&room_id, "the space icon", |r| r.avatar_url.as_ref().is_some_and(|u| *u != first)).await;
+    urls.push(("space icon", second.avatar_url.unwrap()));
+
+    for (what, url) in urls {
+        let bytes = media::fetch(&bob.core().await.client, &url, None, None).await.expect(what).bytes;
+        assert!(bytes.starts_with(&[0xFF, 0xD8]), "{what} is still a JPEG");
+        assert!(!bytes.windows(LATITUDE.len()).any(|w| w == LATITUDE), "{what} says where it was taken");
+        assert!(bytes.windows(ORIENTATION.len()).any(|w| w == ORIENTATION), "{what} lost its orientation");
+        assert!(bytes.ends_with(&photo[photo.len() - 200..]), "{what} is a different picture");
+    }
+}
+
+/// The GPS latitude 54° 41′ 13″, and orientation 6, as EXIF stores them.
+const LATITUDE: &[u8] = &[0, 0, 0, 54, 0, 0, 0, 1, 0, 0, 0, 41, 0, 0, 0, 1, 0, 0, 0, 13, 0, 0, 0, 1];
+const ORIENTATION: &[u8] = b"\x01\x12\0\x03\0\0\0\x01\0\x06\0\0";
+
+fn photo_with_location() -> Vec<u8> {
+    use image::ImageEncoder;
+
+    let mut exif = b"MM\0*\0\0\0\x08\0\x02".to_vec();
+    exif.extend(ORIENTATION);
+    exif.extend(b"\x88\x25\0\x04\0\0\0\x01\0\0\0\x26\0\0\0\0"); // GPS, at 38
+    exif.extend(b"\0\x01\0\x02\0\x05\0\0\0\x03\0\0\0\x38\0\0\0\0"); // latitude, at 56
+    exif.extend(LATITUDE);
+    let pixels: Vec<u8> = (0..64 * 48 * 3).map(|i| (i * 7 % 251) as u8).collect();
+    let mut jpeg = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new(&mut jpeg);
+    encoder.set_exif_metadata(exif).unwrap();
+    encoder.write_image(&pixels, 64, 48, image::ExtendedColorType::Rgb8).unwrap();
+    assert!(jpeg.windows(LATITUDE.len()).any(|w| w == LATITUDE));
+    jpeg
 }

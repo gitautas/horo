@@ -244,19 +244,19 @@ impl PackSettings {
                     Box::pin(async move {
                         let core = &*core;
                         for path in paths {
-                            let url = profile::upload_media(core, &path).await?;
+                            let uploaded = profile::upload_media(core, &path).await?;
                             // Other clients size stickers by these; nobody wants
                             // to type them in.
                             let size = imagesize::size(&path).ok();
                             let edit = PackEdit::PutImage {
                                 shortcode: packs::shortcode_from_path(&path),
-                                url,
+                                url: uploaded.url,
                                 body: None,
                                 is_emoticon: true,
                                 is_sticker: true,
                                 width: size.as_ref().map(|s| s.width as u32),
                                 height: size.as_ref().map(|s| s.height as u32),
-                                size: std::fs::metadata(&path).ok().map(|m| m.len()),
+                                size: Some(uploaded.size),
                                 mimetype: packs::mime_from_path(&path),
                             };
                             core_packs::edit(core, target.clone(), edit).await?;

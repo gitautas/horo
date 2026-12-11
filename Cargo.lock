@@ -3867,6 +3867,7 @@ dependencies = [
  "anyhow",
  "apple-native-keyring-store",
  "futures-util",
+ "image",
  "keyring",
  "keyring-core",
  "matrix-sdk",

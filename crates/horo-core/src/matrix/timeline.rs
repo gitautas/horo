@@ -30,6 +30,7 @@ use crate::{
     },
     error::{Error, Result},
     events::{Event, Host, emit, spawn_typing_task},
+    image_metadata::strip_location,
     matrix::{MatrixCore, core::OpenTimeline},
 };
 
@@ -747,7 +748,7 @@ pub async fn send_attachment(
     path: &str,
     caption: Option<String>,
 ) -> Result<()> {
-    use matrix_sdk_ui::timeline::AttachmentConfig;
+    use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource};
 
     let timeline = get(core, room_id, thread_root).await?;
     let path = std::path::PathBuf::from(path);
@@ -769,8 +770,13 @@ pub async fn send_attachment(
         ..Default::default()
     };
 
+    // Given the path, the SDK would upload the file as it is, a photo's
+    // location included.
+    let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let bytes = strip_location(tokio::fs::read(&path).await?)?;
+
     timeline
-        .send_attachment(path, mime, config)
+        .send_attachment(AttachmentSource::Data { bytes, filename }, mime, config)
         .use_send_queue()
         .await
         .map_err(|e| Error::Other(format!("upload failed: {e}")))?;
@@ -799,6 +805,7 @@ pub async fn send_attachment_data(
         return Err(Error::Other("there was nothing in that file".into()));
     }
 
+    let bytes = strip_location(bytes)?;
     let filename = safe_filename(filename);
     // Trust the caller's mime when it parses — the clipboard knows what it's
     // holding better than a guess from an invented filename does.

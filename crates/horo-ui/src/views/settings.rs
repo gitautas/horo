@@ -383,8 +383,8 @@ impl Settings {
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match outcome {
-                    Ok(Ok(mxc)) => {
-                        this.cover = mxc;
+                    Ok(Ok(uploaded)) => {
+                        this.cover = uploaded.url;
                         this.saved = false;
                     }
                     Ok(Err(e)) => this.error = Some(format!("couldn't upload that: {e}").into()),

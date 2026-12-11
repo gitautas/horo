@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use crate::{
     dto::Verification,
     error::{Error, Result},
+    image_metadata::strip_location,
     matrix::MatrixCore,
 };
 
@@ -311,12 +312,22 @@ pub async fn open_dm(core: &MatrixCore, user_id: String) -> Result<String> {
     Ok(room.room_id().to_string())
 }
 
-/// Upload a local file to the media repository and return its `mxc://` URI.
+/// A file now in the media repository.
+pub struct UploadedMedia {
+    /// Its `mxc://` URI.
+    pub url: String,
+    /// How many bytes were uploaded: fewer than the file has when there was
+    /// metadata to leave out.
+    pub size: u64,
+}
+
+/// Upload a local file to the media repository, without its location if it's
+/// a picture.
 ///
-/// Shared by anything that needs to put an image on the server — cover photos
-/// now, custom emoji later.
-pub async fn upload_media(core: &MatrixCore, path: &str) -> Result<String> {
-    let bytes = tokio::fs::read(path).await?;
+/// Shared by cover photos and emote packs.
+pub async fn upload_media(core: &MatrixCore, path: &str) -> Result<UploadedMedia> {
+    let bytes = strip_location(tokio::fs::read(path).await?)?;
+    let size = bytes.len() as u64;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
 
     let response = core
@@ -326,5 +337,5 @@ pub async fn upload_media(core: &MatrixCore, path: &str) -> Result<String> {
         .await
         .map_err(|e| Error::Other(format!("upload failed: {e}")))?;
 
-    Ok(response.content_uri.to_string())
+    Ok(UploadedMedia { url: response.content_uri.to_string(), size })
 }
