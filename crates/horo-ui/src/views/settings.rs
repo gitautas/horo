@@ -497,10 +497,7 @@ impl Settings {
             .child(
                 h_flex()
                     .gap_2()
-                    // (gpui has no file picker on iOS yet.)
-                    .when(cfg!(desktop), |row| {
-                        row.child(Button::new("cover-choose").ghost().label("choose an image").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.choose_cover(window, cx))))
-                    })
+                    .child(Button::new("cover-choose").ghost().label("choose an image").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.choose_cover(window, cx))))
                     .when(!self.cover.is_empty(), |row| {
                         row.child(Button::new("cover-remove").ghost().label("remove").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| {
                             this.cover.clear();

@@ -535,17 +535,14 @@ impl PackSettings {
             .when(!locked, |d| {
                 d.child(
                     h_flex()
-                        // (gpui has no file picker on iOS yet.)
-                        .when(cfg!(desktop), |row| {
-                            row.child(
-                                Button::new(SharedString::from(format!("add-{}", pack.id)))
-                                    .ghost()
-                                    .small()
-                                    .label("+ add images")
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |this, _, window, cx| this.add_images(target.clone(), window, cx))),
-                            )
-                        })
+                        .child(
+                            Button::new(SharedString::from(format!("add-{}", pack.id)))
+                                .ghost()
+                                .small()
+                                .label("+ add images")
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, window, cx| this.add_images(target.clone(), window, cx))),
+                        )
                         .child(div().flex_1())
                         .children(delete_btn),
                 )

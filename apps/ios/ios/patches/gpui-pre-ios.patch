@@ -1,3 +1,414 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -98,10 +98,12 @@
+     "NSEnumerator",
+     "NSError",
+     "NSGeometry",
++    "NSItemProvider",
+     "NSNull",
+     "NSObjCRuntime",
+     "NSObject",
+     "NSProcessInfo",
++    "NSProgress",
+     "NSRange",
+     "NSRunLoop",
+     "NSSet",
+@@ -137,10 +139,13 @@
+     "objc2-quartz-core",
+     "objc2-core-foundation",
+     "NSText",
++    "UIAlertController",
+     "UIApplication",
+     "UICommand",
+     "UICornerConfiguration",
+     "UICornerRadius",
++    "UIDevice",
++    "UIDocumentPickerViewController",
+     "UIEvent",
+     "UIGeometry",
+     "UIGestureRecognizer",
+@@ -177,6 +182,7 @@
+ version = "1.1"
+ features = [
+     "serde",
++    "v4",
+     "v5",
+ ]
+ 
+--- a/src/ios/picker.rs
++++ b/src/ios/picker.rs
+@@ -0,0 +1,346 @@
++//! Choosing files: the photo library or the Files app, whichever the person
++//! asks for, with what they picked copied to where the app can read it.
++
++use anyhow::{Context as _, anyhow};
++use block2::RcBlock;
++use futures::channel::oneshot;
++use gpui::{ForegroundExecutor, PathPromptOptions, Result};
++use objc2::{
++    DefinedClass, MainThreadMarker, MainThreadOnly, class, define_class, extern_class,
++    extern_methods, extern_protocol, ffi, msg_send,
++    rc::{Allocated, Retained},
++    runtime::{AnyObject, ProtocolObject},
++};
++use objc2_foundation::{
++    NSArray, NSError, NSItemProvider, NSObject, NSObjectProtocol, NSString, NSURL,
++};
++use objc2_ui_kit::{
++    UIAlertAction, UIAlertActionStyle, UIAlertController, UIAlertControllerStyle,
++    UIDocumentPickerDelegate, UIDocumentPickerViewController, UIResponder, UITraitEnvironment,
++    UIUserInterfaceIdiom, UIViewController,
++};
++use parking_lot::Mutex;
++use std::{
++    cell::Cell,
++    path::{Path, PathBuf},
++    ptr::NonNull,
++    rc::Rc,
++    sync::{Arc, Once},
++};
++
++type Paths = Result<Option<Vec<PathBuf>>>;
++
++/// Asks for files over `presenter`, the controller on top.
++pub(super) fn prompt(
++    presenter: Option<Retained<UIViewController>>,
++    options: PathPromptOptions,
++    executor: &ForegroundExecutor,
++) -> oneshot::Receiver<Paths> {
++    let (sender, receiver) = oneshot::channel();
++    let answer = Answer(Cell::new(Some(sender)));
++    if !options.files {
++        answer.send(Err(anyhow!("Choosing folders is not implemented for iOS")));
++    } else if let Some(presenter) = presenter {
++        // Presenting puts the keyboard away, which the window hears about at
++        // once; not while the app is still busy with the tap that asked.
++        executor
++            .spawn(async move { ask_where(&presenter, options.multiple, Rc::new(answer)) })
++            .detach();
++    } else {
++        answer.send(Err(anyhow!("No view controller to show a file picker over")));
++    }
++    receiver
++}
++
++/// Who is waiting for the paths. Whatever is on screen owns it, so one that
++/// goes away without an answer, however it was dismissed, has been cancelled.
++struct Answer(Cell<Option<oneshot::Sender<Paths>>>);
++
++impl Answer {
++    fn send(&self, paths: Paths) {
++        if let Some(sender) = self.0.take() {
++            send(sender, paths);
++        }
++    }
++}
++
++impl Drop for Answer {
++    fn drop(&mut self) {
++        self.send(Ok(None));
++    }
++}
++
++fn send(sender: oneshot::Sender<Paths>, paths: Paths) {
++    if sender.send(paths).is_err() {
++        log::debug!("GPUI iOS: File picker receiver was dropped");
++    }
++}
++
++/// The sheet offering the photo library or Files.
++fn ask_where(presenter: &Retained<UIViewController>, multiple: bool, answer: Rc<Answer>) {
++    let mtm = presenter.mtm();
++    // On an iPad an action sheet throws unless it's anchored to something.
++    let idiom = unsafe { presenter.traitCollection().userInterfaceIdiom() };
++    let style = if idiom == UIUserInterfaceIdiom::Pad {
++        UIAlertControllerStyle::Alert
++    } else {
++        UIAlertControllerStyle::ActionSheet
++    };
++    let sheet =
++        UIAlertController::alertControllerWithTitle_message_preferredStyle(None, None, style, mtm);
++    let add = |title: &str, show: fn(&UIViewController, bool, Rc<Answer>)| {
++        let (presenter, answer) = (presenter.clone(), answer.clone());
++        let chosen = RcBlock::new(move |_: NonNull<UIAlertAction>| {
++            show(&presenter, multiple, answer.clone());
++        });
++        sheet.addAction(&UIAlertAction::actionWithTitle_style_handler(
++            Some(&NSString::from_str(title)),
++            UIAlertActionStyle::Default,
++            Some(&chosen),
++            mtm,
++        ));
++    };
++    add("photo library", show_photos);
++    add(if multiple { "choose files" } else { "choose a file" }, show_files);
++    sheet.addAction(&UIAlertAction::actionWithTitle_style_handler(
++        Some(&NSString::from_str("cancel")),
++        UIAlertActionStyle::Cancel,
++        None,
++        mtm,
++    ));
++    presenter.presentViewController_animated_completion(&sheet, true, None);
++}
++
++fn show_files(presenter: &UIViewController, multiple: bool, answer: Rc<Answer>) {
++    let mtm = presenter.mtm();
++    // SAFETY: the signatures are UTType's and UIDocumentPickerViewController's;
++    // objc2-ui-kit only has the latter with another dependency.
++    let picker: Retained<UIDocumentPickerViewController> = unsafe {
++        // Anything that's one file; not a folder, nor a bundle posing as a file.
++        let data: Retained<AnyObject> =
++            msg_send![class!(UTType), typeWithIdentifier: &*NSString::from_str("public.data")];
++        msg_send![
++            UIDocumentPickerViewController::alloc(mtm),
++            initForOpeningContentTypes: &*NSArray::from_retained_slice(&[data]),
++            asCopy: true,
++        ]
++    };
++    picker.setAllowsMultipleSelection(multiple);
++    let delegate = PickerDelegate::new(answer, mtm);
++    picker.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
++    delegate.live_with(&picker);
++    presenter.presentViewController_animated_completion(&picker, true, None);
++}
++
++fn show_photos(presenter: &UIViewController, multiple: bool, answer: Rc<Answer>) {
++    let mtm = presenter.mtm();
++    let configuration = PHPickerConfiguration::new();
++    // Nought is as many as they like.
++    configuration.set_selection_limit(if multiple { 0 } else { 1 });
++    configuration.set_selection(ORDERED_SELECTION);
++    // JPEG and H.264 in place of HEIC and HEVC, which few others can open.
++    configuration
++        .set_preferred_asset_representation_mode(COMPATIBLE_REPRESENTATION);
++    let picker =
++        PHPickerViewController::init_with_configuration(PHPickerViewController::alloc(mtm), &configuration);
++    let delegate = PickerDelegate::new(answer, mtm);
++    picker.set_delegate(Some(ProtocolObject::from_ref(&*delegate)));
++    delegate.live_with(&picker);
++    presenter.presentViewController_animated_completion(&picker, true, None);
++}
++
++define_class!(
++    #[unsafe(super = NSObject)]
++    #[thread_kind = MainThreadOnly]
++    #[name = "GPUIPickerDelegate"]
++    #[ivars = Rc<Answer>]
++    struct PickerDelegate;
++
++    unsafe impl NSObjectProtocol for PickerDelegate {}
++
++    unsafe impl UIDocumentPickerDelegate for PickerDelegate {
++        #[unsafe(method(documentPicker:didPickDocumentsAtURLs:))]
++        fn picked_documents(&self, _: &UIDocumentPickerViewController, urls: &NSArray<NSURL>) {
++            let paths: Result<Vec<_>> = urls.iter().map(|url| keep(&url)).collect();
++            self.ivars().send(paths.map(Some));
++        }
++
++        #[unsafe(method(documentPickerWasCancelled:))]
++        fn documents_cancelled(&self, _: &UIDocumentPickerViewController) {
++            self.ivars().send(Ok(None));
++        }
++    }
++
++    unsafe impl PHPickerViewControllerDelegate for PickerDelegate {
++        #[unsafe(method(picker:didFinishPicking:))]
++        fn picked_photos(&self, picker: &PHPickerViewController, results: &NSArray<PHPickerResult>) {
++            picker.dismissViewControllerAnimated_completion(true, None);
++            if results.is_empty() {
++                self.ivars().send(Ok(None));
++            } else if let Some(sender) = self.ivars().0.take() {
++                load_photos(results, sender);
++            }
++        }
++    }
++);
++
++impl PickerDelegate {
++    fn new(answer: Rc<Answer>, mtm: MainThreadMarker) -> Retained<Self> {
++        let this = Self::alloc(mtm).set_ivars(answer);
++        unsafe { msg_send![super(this), init] }
++    }
++
++    /// Pickers hold their delegates weakly; this one lasts as long as `picker`.
++    fn live_with(&self, picker: &UIViewController) {
++        static KEY: u8 = 0;
++        unsafe {
++            ffi::objc_setAssociatedObject(
++                std::ptr::from_ref(picker).cast_mut().cast(),
++                std::ptr::from_ref(&KEY).cast(),
++                std::ptr::from_ref(self).cast_mut().cast(),
++                ffi::OBJC_ASSOCIATION_RETAIN_NONATOMIC,
++            );
++        }
++    }
++}
++
++/// Photos being written out, in the order they were picked. The last one's
++/// completion lets go of this, which is what answers.
++struct Photos {
++    sender: Option<oneshot::Sender<Paths>>,
++    loaded: Mutex<Vec<Option<Result<PathBuf>>>>,
++}
++
++impl Drop for Photos {
++    fn drop(&mut self) {
++        let Some(sender) = self.sender.take() else { return };
++        let paths = self.loaded.get_mut().drain(..);
++        let paths: Result<Vec<_>> =
++            paths.map(|path| path.unwrap_or_else(|| Err(anyhow!("A photo never loaded")))).collect();
++        send(sender, paths.map(Some));
++    }
++}
++
++fn load_photos(results: &NSArray<PHPickerResult>, sender: oneshot::Sender<Paths>) {
++    let photos = Arc::new(Photos {
++        sender: Some(sender),
++        loaded: Mutex::new(results.iter().map(|_| None).collect()),
++    });
++    for (index, result) in results.iter().enumerate() {
++        let provider = result.item_provider();
++        // A live photo is an image too, and goes as one.
++        let kind = ["public.image", "public.movie"]
++            .into_iter()
++            .map(NSString::from_str)
++            .find(|kind| provider.hasItemConformingToTypeIdentifier(kind))
++            .unwrap_or_else(|| NSString::from_str("public.data"));
++        let photos = photos.clone();
++        let loaded = RcBlock::new(move |url: *mut NSURL, error: *mut NSError| {
++            // The file goes once this returns.
++            let path = match unsafe { (url.as_ref(), error.as_ref()) } {
++                (Some(url), _) => keep(url),
++                (None, Some(error)) => Err(anyhow!("{}", error.localizedDescription())),
++                (None, None) => Err(anyhow!("The photo has no file")),
++            };
++            if let Err(error) = &path {
++                log::error!("GPUI iOS: Could not load a picked photo: {error:#}");
++            }
++            photos.loaded.lock()[index] = Some(path);
++        });
++        // SAFETY: the block only touches what's behind the Arc.
++        unsafe {
++            provider.loadFileRepresentationForTypeIdentifier_completionHandler(&kind, &loaded);
++        }
++    }
++}
++
++/// Moves a file the system lent us to a folder of its own under tmp, under
++/// the name it had. The first pick of a launch clears what earlier ones left.
++fn keep(url: &NSURL) -> Result<PathBuf> {
++    static CLEAR: Once = Once::new();
++    let root = std::env::temp_dir().join("picked");
++    CLEAR.call_once(|| {
++        let _ = std::fs::remove_dir_all(&root);
++    });
++    let from = PathBuf::from(url.path().context("The picked file has no path")?.to_string());
++    let name = from.file_name().context("The picked file has no name")?;
++    let folder = root.join(uuid::Uuid::new_v4().to_string());
++    std::fs::create_dir_all(&folder)?;
++    let to = folder.join(name);
++    move_file(&from, &to).with_context(|| format!("Could not copy {}", from.display()))?;
++    Ok(to)
++}
++
++fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
++    std::fs::rename(from, to).or_else(|_| std::fs::copy(from, to).map(drop))
++}
++
++// There's no PhotosUI crate among the dependencies; this is what's used of it.
++#[link(name = "PhotosUI", kind = "framework")]
++unsafe extern "C" {}
++#[link(name = "UniformTypeIdentifiers", kind = "framework")]
++unsafe extern "C" {}
++
++const COMPATIBLE_REPRESENTATION: isize = 2;
++const ORDERED_SELECTION: isize = 1;
++
++extern_class!(
++    #[unsafe(super(NSObject))]
++    struct PHPickerConfiguration;
++);
++
++impl PHPickerConfiguration {
++    extern_methods!(
++        #[unsafe(method(new))]
++        #[unsafe(method_family = new)]
++        fn new() -> Retained<Self>;
++
++        #[unsafe(method(setSelectionLimit:))]
++        fn set_selection_limit(&self, limit: isize);
++
++        #[unsafe(method(setSelection:))]
++        fn set_selection(&self, selection: isize);
++
++        #[unsafe(method(setPreferredAssetRepresentationMode:))]
++        fn set_preferred_asset_representation_mode(&self, mode: isize);
++    );
++}
++
++extern_class!(
++    #[unsafe(super(NSObject))]
++    struct PHPickerResult;
++);
++
++impl PHPickerResult {
++    extern_methods!(
++        #[unsafe(method(itemProvider))]
++        fn item_provider(&self) -> Retained<NSItemProvider>;
++    );
++}
++
++extern_protocol!(
++    unsafe trait PHPickerViewControllerDelegate: NSObjectProtocol + MainThreadOnly {
++        #[unsafe(method(picker:didFinishPicking:))]
++        fn picked_photos(&self, picker: &PHPickerViewController, results: &NSArray<PHPickerResult>);
++    }
++);
++
++extern_class!(
++    #[unsafe(super(UIViewController, UIResponder, NSObject))]
++    #[thread_kind = MainThreadOnly]
++    struct PHPickerViewController;
++);
++
++impl PHPickerViewController {
++    extern_methods!(
++        #[unsafe(method(initWithConfiguration:))]
++        #[unsafe(method_family = init)]
++        fn init_with_configuration(
++            this: Allocated<Self>,
++            configuration: &PHPickerConfiguration,
++        ) -> Retained<Self>;
++
++        #[unsafe(method(setDelegate:))]
++        fn set_delegate(&self, delegate: Option<&ProtocolObject<dyn PHPickerViewControllerDelegate>>);
++    );
++}
+--- a/src/ios/platform.rs
++++ b/src/ios/platform.rs
+@@ -308,16 +308,13 @@
+ 
+     fn prompt_for_paths(
+         &self,
+-        _options: PathPromptOptions,
++        options: PathPromptOptions,
+     ) -> oneshot::Receiver<Result<Option<Vec<PathBuf>>>> {
+-        let (tx, rx) = oneshot::channel();
+-        if tx
+-            .send(Err(anyhow!("File picker not yet implemented for iOS")))
+-            .is_err()
+-        {
+-            log::debug!("GPUI iOS: File picker receiver was dropped");
+-        }
+-        rx
++        super::picker::prompt(
++            self.presented_view_controller(),
++            options,
++            &self.0.foreground_executor,
++        )
+     }
+ 
+     fn prompt_for_new_path(
 --- a/src/ios/text_input.rs
 +++ b/src/ios/text_input.rs
 @@ -224,6 +224,8 @@
@@ -9,7 +420,7 @@
          #[unsafe(method(autocorrectionType))]
          fn autocorrection_type(&self) -> UITextAutocorrectionType {
              if self.ivars().configuration.borrow().autocorrect { UITextAutocorrectionType::Yes } else { UITextAutocorrectionType::No }
-@@ -882,7 +884,8 @@
+@@ -882,6 +884,7 @@
              autocapitalize: Autocapitalize::Sentences,
              suggestions: true,
              input_action: TextInputAction::Search,
@@ -17,4 +428,13 @@
          });
          assert_eq!(view.autocorrectionType(), UITextAutocorrectionType::Yes);
          assert_eq!(
-             view.autocapitalizationType(),
+--- a/src/ios.rs
++++ b/src/ios.rs
+@@ -3,6 +3,7 @@
+ mod application;
+ mod display;
+ mod events;
++mod picker;
+ mod platform;
+ mod text_input;
+ mod window;

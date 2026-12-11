@@ -12,7 +12,8 @@
 #   gpui-pre      a text input can ask for secure entry; what a finger rests on
 #                 draws its active style.
 #   gpui-pre-ios  UIKit hears about it (no dictation or suggestions on a
-#                 password, kept out of screen captures).
+#                 password, kept out of screen captures); choosing files opens
+#                 the photo library or Files.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
