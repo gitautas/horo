@@ -2013,6 +2013,13 @@ impl Shell {
         let can_drag = can_categorise && browsing;
 
         let mut list = v_flex().id("room-list").flex_1().min_h_0().overflow_y_scroll().px(space(10.)).pb(space(16.));
+        // A phone's home starts with the calls going on, wherever they are;
+        // a space's show in its own list.
+        #[cfg(not(desktop))]
+        if open_space.is_none() && browsing {
+            // (Each scrolls its own way: a drag up from the cards is the list's.)
+            list = list.restrict_scroll_to_axis().children(self.active_now(&rooms, &spaces, palette, cx));
+        }
         for group in &groups {
             let category = group.category().map(str::to_owned);
             let fold_key = category.as_ref().map(|c| format!("{space_id}/{c}"));
@@ -2539,6 +2546,35 @@ impl Shell {
             .child(div().relative().flex_1().min_h_0().flex().flex_col().child(list.pb(zpx(84.))).children(self.user_bar(palette, cx)))
             .children(voice::panel(&self.store, palette, cx));
         column
+    }
+
+    /// The calls other people are having in your rooms, side by side; nothing
+    /// when there are none.
+    #[cfg(not(desktop))]
+    fn active_now(&self, rooms: &[RoomSummary], spaces: &[horo_core::dto::SpaceSummary], palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let mine = self.store.read(cx).call.as_ref().map(|c| c.room_id.clone());
+        let calls = rooms::calls(rooms, mine.as_deref());
+        if calls.is_empty() {
+            return None;
+        }
+        let alone = calls.len() == 1;
+        let cards: Vec<AnyElement> = calls
+            .into_iter()
+            .map(|room| {
+                let place = spaces.iter().find(|s| rooms::is_in_space(room, s)).map(|s| s.name.clone());
+                voice::active_card(room, place, alone, &self.store, palette, cx)
+            })
+            .collect();
+        Some(
+            v_flex()
+                .flex_none()
+                .gap(zpx(8.))
+                .pt(zpx(4.))
+                .pb(zpx(14.))
+                .child(div().px(space(8.)).text_size(zpx(13.)).text_color(palette.text_tertiary).child("active now"))
+                .child(h_flex().id("active-now").items_stretch().gap(zpx(10.)).overflow_x_scroll().restrict_scroll_to_axis().children(cards))
+                .into_any_element(),
+        )
     }
 
     /// The top of a room, as ChatPane.tsx: its face, name and lock, the

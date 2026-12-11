@@ -64,6 +64,28 @@ pub fn unread<'r>(rooms: impl IntoIterator<Item = &'r RoomSummary>) -> Unread {
     })
 }
 
+/// The calls going on in your rooms, the fullest first: not the one you're in
+/// (`mine`), nor in rooms you've muted.
+pub fn calls<'r>(rooms: &'r [RoomSummary], mine: Option<&str>) -> Vec<&'r RoomSummary> {
+    let mut calls: Vec<&RoomSummary> = rooms
+        .iter()
+        .filter(|r| !r.is_space && !r.is_muted && r.membership == RoomMembership::Joined)
+        .filter(|r| r.has_active_call && !r.call_participants.is_empty() && mine != Some(r.id.as_str()))
+        .collect();
+    calls.sort_by(|a, b| b.call_participants.len().cmp(&a.call_participants.len()).then_with(|| a.name.cmp(&b.name)));
+    calls
+}
+
+/// Who's in a call, in a few words: "bob", "bob and ana", "bob and 3 more".
+pub fn who(names: &[String]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => one.clone(),
+        [one, two] => format!("{one} and {two}"),
+        [one, rest @ ..] => format!("{one} and {} more", rest.len()),
+    }
+}
+
 /// The joined rooms in a space and in no other space you're in: the ones
 /// it's safe to offer to leave with it. Leaving one space shouldn't empty
 /// another.
@@ -430,6 +452,23 @@ mod tests {
             notification_count: 0,
             highlight_count: 0,
         }
+    }
+
+    #[test]
+    fn calls_are_the_ones_you_could_join() {
+        let call = |id: &str, people: &[&str]| RoomSummary { has_active_call: true, call_participants: people.iter().map(|p| p.to_string()).collect(), ..room(id, id) };
+        let muted = RoomSummary { is_muted: true, ..call("!muted", &["@a:x"]) };
+        let rooms = [room("!quiet", "quiet"), call("!small", &["@a:x"]), muted, call("!mine", &["@me:x"]), call("!big", &["@a:x", "@b:x"]), call("!over", &[])];
+        assert_eq!(ids(&calls(&rooms, Some("!mine"))), ["!big", "!small"]);
+        assert_eq!(ids(&calls(&rooms, None)), ["!big", "!mine", "!small"]);
+    }
+
+    #[test]
+    fn who_names_two_or_counts_the_rest() {
+        let names = |n: usize| ["bob", "ana", "cy", "di"][..n].iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(who(&names(1)), "bob");
+        assert_eq!(who(&names(2)), "bob and ana");
+        assert_eq!(who(&names(4)), "bob and 3 more");
     }
 
     #[test]

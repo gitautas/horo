@@ -220,24 +220,103 @@ pub fn panel(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> Option<A
     )
 }
 
+/// Who the room says is in its call, when it isn't the one we're in.
+fn inside(room: &RoomSummary, profiles: &HashMap<String, Known>) -> Vec<Person> {
+    room.call_participants
+        .iter()
+        .map(|user| {
+            let mut p = person(user, profiles, false, false);
+            if let Some(media) = room.call_media.get(user) {
+                p.camera = media.camera;
+                p.screen = media.screen;
+            }
+            p
+        })
+        .collect()
+}
+
+/// A call somebody else is having, as a card: the room, who's there, and a
+/// button to join them. The card itself opens the room. `place` is the space
+/// it's in; `alone`, it's as wide as the list.
+#[cfg(not(desktop))]
+pub fn active_card(room: &RoomSummary, place: Option<String>, alone: bool, store: &Entity<Store>, palette: &Palette, cx: &mut App) -> AnyElement {
+    let people = inside(room, &store.read(cx).profiles);
+    want(store, &people, cx);
+    let names: Vec<String> = people.iter().map(|p| p.real_name.clone()).collect();
+    const SHOWN: usize = 4;
+    let faces = people.iter().take(SHOWN).enumerate().map(|(i, p)| {
+        div().flex_none().when(i > 0, |d| d.ml(zpx(-8.))).child(avatar(&p.user_id, &p.real_name, p.avatar.as_deref(), zpx(28.), cx)).into_any_element()
+    });
+    let faces: Vec<AnyElement> = faces.collect();
+    let sharing = people.iter().any(|p| p.screen);
+    let video = people.iter().any(|p| p.camera);
+    let (open, join) = (store.clone(), store.clone());
+    let (open_id, join_id) = (room.id.clone(), room.id.clone());
+    let pressed = gpui::Hsla { a: 0.1, ..palette.text };
+    v_flex()
+        .id(SharedString::from(format!("active-{}", room.id)))
+        .flex_none()
+        .map(|d| if alone { d.w_full() } else { d.w(zpx(264.)) })
+        .gap(zpx(10.))
+        .p(zpx(12.))
+        .rounded(zpx(16.))
+        .bg(palette.raised)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .active(|d| d.bg(pressed))
+        .on_click(move |_, _, cx| open.update(cx, |s, cx| s.open_room(open_id.clone(), cx)))
+        .child(
+            h_flex()
+                .gap(zpx(10.))
+                .child(super::avatar::room_avatar(room, zpx(36.), cx))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().text_size(zpx(15.)).font_weight(FontWeight::BOLD).child(room.name.clone()))
+                        .child(div().truncate().text_size(zpx(13.)).text_color(palette.text_secondary).child(crate::rooms::who(&names))),
+                )
+                .when(video, |d| d.child(icon("icons/video.svg").size(zpx(15.)).flex_none().text_color(palette.accent)))
+                .when(sharing, |d| d.child(icon("icons/screen-share.svg").size(zpx(15.)).flex_none().text_color(palette.accent))),
+        )
+        .child(
+            h_flex()
+                .gap(zpx(8.))
+                .child(h_flex().flex_none().children(faces))
+                .child(div().flex_1().min_w_0().truncate().text_size(zpx(12.)).text_color(palette.text_tertiary).children(place))
+                .child(
+                    div()
+                        .id(SharedString::from(format!("active-join-{}", room.id)))
+                        .flex_none()
+                        .px(zpx(14.))
+                        .py(zpx(7.))
+                        .rounded_full()
+                        .bg(palette.online)
+                        .text_color(palette.app)
+                        .text_size(zpx(13.))
+                        .font_weight(FontWeight::BOLD)
+                        .active(|d| d.opacity(0.8))
+                        .child("join")
+                        .on_click(move |_, _, cx| {
+                            // Not the card's own click too.
+                            cx.stop_propagation();
+                            join.update(cx, |s, cx| {
+                                s.open_room(join_id.clone(), cx);
+                                s.join_call(join_id.clone(), cx);
+                            })
+                        }),
+                ),
+        )
+        .into_any_element()
+}
+
 /// Who's in a voice room, listed under it.
 pub fn roster(room: &RoomSummary, store: &Entity<Store>, palette: &Palette, cx: &mut App) -> Option<AnyElement> {
     let state = store.read(cx);
     let live = state.call.as_ref().filter(|c| c.room_id == room.id && c.status == CallStatus::Connected);
     let people: Vec<Person> = match live {
         Some(call) => people(call, &state.profiles),
-        None => room
-            .call_participants
-            .iter()
-            .map(|user| {
-                let mut p = person(user, &state.profiles, false, false);
-                if let Some(media) = room.call_media.get(user) {
-                    p.camera = media.camera;
-                    p.screen = media.screen;
-                }
-                p
-            })
-            .collect(),
+        None => inside(room, &state.profiles),
     };
     let own_identity = live.and_then(|c| c.identity.clone());
     let volumes = live.map(|c| c.participant_volumes.clone()).unwrap_or_default();
