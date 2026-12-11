@@ -7,7 +7,7 @@
 //! emotes and appearance join as the app gains the things they set.
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, MouseDownEvent,
+    AnyElement, AppContext, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement,
     ParentElement, PathPromptOptions, Render, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
     prelude::FluentBuilder,
 };
@@ -18,7 +18,6 @@ use gpui_component::{
     input::{Input, InputEvent, InputState, Textarea, TextareaState},
     slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
-    tooltip::Tooltip,
     v_flex,
 };
 use horo_rtc::devices::DeviceInfo;
@@ -27,7 +26,7 @@ use horo_core::{
     matrix::profile::{self, ProfileDto, ProfileUpdate},
 };
 
-use crate::theme::{corner, space, text, zpx};
+use crate::theme::{corner, space, zpx};
 use crate::{
     backend::Backend,
     media::Media,
@@ -35,7 +34,7 @@ use crate::{
     sounds::{self, CALL_SOUNDS, Kind, MESSAGE_SOUNDS, NONE},
     store::{Phase, SettingsSection, Store},
     theme::Palette,
-    views::{avatar::avatar, pack_settings::PackSettings, security::Security, verification::scrim, voice},
+    views::{avatar::avatar, pack_settings::PackSettings, security::Security, voice},
 };
 
 pub struct Settings {
@@ -78,6 +77,22 @@ pub struct Settings {
     /// We've asked for the camera (the system asks the user once).
     #[cfg(capture)]
     camera_asked: bool,
+    /// A phone's settings opened at the list, so that's where a section's way
+    /// back leads. Opened at a section, it leads out.
+    #[cfg(not(desktop))]
+    from_list: bool,
+    #[cfg(not(desktop))]
+    swiping_back: Option<super::swipe::Swipe>,
+    /// How far down its page a phone's open section is.
+    #[cfg(not(desktop))]
+    scroll: (SettingsSection, gpui::ScrollHandle),
+    /// How high up the screen the keyboard reached at the last look, and
+    /// where the page was last tapped: a field that was there would end up
+    /// behind the keyboard it brings up.
+    #[cfg(not(desktop))]
+    keyboard: gpui::Pixels,
+    #[cfg(not(desktop))]
+    tapped: gpui::Pixels,
 }
 
 /// A device opened for a preview: which, and how it went.
@@ -130,7 +145,8 @@ impl Settings {
         cx.subscribe(&search, |this, input, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
                 let q = input.read(cx).value().trim().to_lowercase();
-                if !q.is_empty() {
+                // (A phone has the list on its own: it'd vanish mid-word.)
+                if !q.is_empty() && cfg!(desktop) {
                     let matched: Vec<SettingsSection> = SettingsSection::ALL.into_iter().filter(|s| section_matches(*s, &q)).collect();
                     if matched.len() == 1 {
                         let only = matched[0];
@@ -234,7 +250,19 @@ impl Settings {
 
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        #[cfg(not(desktop))]
+        let from_list = store.read(cx).settings_list;
         let mut settings = Settings {
+            #[cfg(not(desktop))]
+            from_list,
+            #[cfg(not(desktop))]
+            swiping_back: None,
+            #[cfg(not(desktop))]
+            scroll: (SettingsSection::Account, gpui::ScrollHandle::new()),
+            #[cfg(not(desktop))]
+            keyboard: gpui::px(0.),
+            #[cfg(not(desktop))]
+            tapped: gpui::px(0.),
             store,
             focus,
             search,
@@ -425,6 +453,7 @@ impl Settings {
             ))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(Button::new("sign-out").ghost().label("sign out").on_click(cx.listener(|this, _, _, cx| {
                         this.store.update(cx, |s, cx| s.sign_out(false, cx))
@@ -490,7 +519,10 @@ impl Settings {
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Button::new("cover-choose").ghost().label("choose an image").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.choose_cover(window, cx))))
+                    // (gpui has no file picker on iOS yet.)
+                    .when(cfg!(desktop), |row| {
+                        row.child(Button::new("cover-choose").ghost().label("choose an image").disabled(self.busy).on_click(cx.listener(|this, _, window, cx| this.choose_cover(window, cx))))
+                    })
                     .when(!self.cover.is_empty(), |row| {
                         row.child(Button::new("cover-remove").ghost().label("remove").disabled(self.busy).on_click(cx.listener(|this, _, _, cx| {
                             this.cover.clear();
@@ -506,11 +538,12 @@ impl Settings {
             .children(self.error.clone().map(|e| div().text_sm().text_color(palette.danger).child(e)))
             .child(
                 h_flex()
+                    .flex_wrap()
                     .gap_3()
                     .child(Button::new("profile-save").primary().label("save").loading(self.busy).disabled(!dirty || self.busy).on_click(cx.listener(|this, _, window, cx| this.save(window, cx))))
                     .when(self.saved && !dirty, |row| row.child(div().text_sm().text_color(palette.accent).child("saved~")))
-                    .child(div().flex_1())
-                    .child(div().text_xs().text_color(palette.text_tertiary).child("public and federated — anyone who can see you can read this")),
+                    .when(cfg!(desktop), |row| row.child(div().flex_1()))
+                    .child(div().min_w_0().text_xs().text_color(palette.text_tertiary).child("public and federated — anyone who can see you can read this")),
             )
             .into_any_element()
     }
@@ -522,6 +555,7 @@ impl Settings {
                 .child(
                     v_flex()
                         .flex_1()
+                        .min_w_0()
                         .child(div().text_sm().child(title))
                         .child(div().text_xs().text_color(palette.text_tertiary).child(detail)),
                 )
@@ -728,7 +762,8 @@ impl Settings {
                     ),
             )
             .children(self.camera_card(prefs, palette, cx))
-            .child(
+            // A phone sends no video yet.
+            .when(cfg!(desktop), |d| d.child(
                 card(palette)
                     .child(field(palette, "screen sharing", Some("resolution and frame rate when you share your screen.")))
                     .child(
@@ -770,9 +805,9 @@ impl Settings {
                                     })),
                             ),
                     ),
-            )
-            .child(self.encoding_card(prefs, palette, in_call, cx))
-            .child(
+            ).child(self.encoding_card(prefs, palette, in_call, cx)))
+            // Nor a key to hold.
+            .when(cfg!(desktop), |d| d.child(
                 card(palette)
                     .child(field(palette, "input mode", Some("voice activity sends whenever you speak; push-to-talk sends while holding the key.")))
                     .child(
@@ -922,7 +957,7 @@ impl Settings {
                                 })),
                         )
                     }),
-            )
+            ))
             .child(
                 card(palette)
                     .child(field(palette, "mic test", Some("hear your microphone through your speaker with the noise gate applied.")))
@@ -1398,9 +1433,12 @@ impl Settings {
                 card(palette)
                     .child(field(palette, "theme", None))
                     .child(themes)
-                    .child(field(palette, "custom themes (toml)", Some("drop .toml theme files into the themes folder to customize colors and fonts.")))
-                    .children(custom_theme_cards)
-                    .child(custom_theme_actions)
+                    // (A phone has no folder to drop one into.)
+                    .when(cfg!(desktop), |d| {
+                        d.child(field(palette, "custom themes (toml)", Some("drop .toml theme files into the themes folder to customize colors and fonts.")))
+                            .children(custom_theme_cards)
+                            .child(custom_theme_actions)
+                    })
                     .child(field(palette, "accent", None))
                     .child(swatches)
                     .child(field(palette, "shade", Some("how far the surfaces lean toward black.")))
@@ -1424,7 +1462,7 @@ impl Settings {
                             .line_height(gpui::relative(1.55))
                             .child("the quick brown fox jumps over the lazy dog~ ąčęėįšųūž"),
                     )
-                    .child(field(palette, "zoom", Some("the whole window: ⌘= and ⌘- step it, ⌘0 puts it back.")))
+                    .child(field(palette, "zoom", Some(if cfg!(desktop) { "the whole window: ⌘= and ⌘- step it, ⌘0 puts it back." } else { "everything on screen, text and all." })))
                     .child(
                         h_flex()
                             .gap_3()
@@ -1438,9 +1476,10 @@ impl Settings {
                     .child(
                         h_flex()
                             .pt_2()
+                            .gap_3()
                             .justify_between()
                             .items_center()
-                            .child(field(palette, "link previews", Some("show title and summary cards under pasted URLs.")))
+                            .child(field(palette, "link previews", Some("show title and summary cards under pasted URLs.")).flex_1().min_w_0())
                             .child(Switch::new("link-previews").checked(prefs.link_previews).on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 let on = *checked;
                                 this.store.update(cx, |s, cx| s.update_prefs(|p| p.link_previews = on, cx));
@@ -1470,7 +1509,8 @@ impl Settings {
                             .child("voice over matrixrtc + livekit, with horo's own media engine"),
                     ),
             )
-            .child(self.updates(palette, cx))
+            // A phone's apps come from its store.
+            .when(cfg!(desktop), |d| d.child(self.updates(palette, cx)))
             .into_any_element()
     }
 }
@@ -1512,7 +1552,11 @@ impl Render for Settings {
             _ => None,
         };
 
-        if section == SettingsSection::Voice {
+        #[cfg(not(desktop))]
+        let showing = !store.settings_list;
+        #[cfg(desktop)]
+        let showing = true;
+        if section == SettingsSection::Voice && showing {
             self.run_previews(cx);
             // The meter and the picture move.
             window.request_animation_frame();
@@ -1527,6 +1571,40 @@ impl Render for Settings {
             let store = self.store.clone();
             self.packs = Some(cx.new(|cx| PackSettings::new(store, window, cx)));
         }
+
+        let body: AnyElement = match (section, &session) {
+            (SettingsSection::Account, Some(session)) => self.account(session, &palette, cx),
+            (SettingsSection::Security, _) => self.security.clone().map(|s| s.into_any_element()).unwrap_or_else(|| div().into_any_element()),
+            (SettingsSection::Voice, _) => {
+                let prefs = self.store.read(cx).prefs.clone();
+                self.voice(&prefs, &palette, cx)
+            }
+            (SettingsSection::Notifications, _) => {
+                let prefs = self.store.read(cx).prefs.clone();
+                self.notifications(&prefs, &palette, cx)
+            }
+            (SettingsSection::Packs, _) => self.packs.clone().map(|s| s.into_any_element()).unwrap_or_else(|| div().into_any_element()),
+            (SettingsSection::Appearance, _) => {
+                let prefs = self.store.read(cx).prefs.clone();
+                self.appearance(&prefs, &palette, window, cx)
+            }
+            (SettingsSection::About, _) => self.about(&palette, cx),
+            _ => div().into_any_element(),
+        };
+
+        self.frame(section, body, session, &palette, window, cx)
+    }
+}
+
+impl Settings {
+    /// The sections down the left, the open one beside them, in a window over
+    /// the app.
+    #[cfg(desktop)]
+    fn frame(&mut self, section: SettingsSection, body: AnyElement, session: Option<SessionInfo>, palette: &Palette, _: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use super::verification::scrim;
+        use crate::theme::text;
+        use gpui::{KeyDownEvent, MouseDownEvent};
+        use gpui_component::tooltip::Tooltip;
 
         let query = self.search.read(cx).value().trim().to_lowercase();
         let nav_sections: Vec<SettingsSection> = SettingsSection::ALL
@@ -1618,26 +1696,6 @@ impl Render for Settings {
             )
             .children(footer);
 
-        let body: AnyElement = match (section, &session) {
-            (SettingsSection::Account, Some(session)) => self.account(session, &palette, cx),
-            (SettingsSection::Security, _) => self.security.clone().map(|s| s.into_any_element()).unwrap_or_else(|| div().into_any_element()),
-            (SettingsSection::Voice, _) => {
-                let prefs = self.store.read(cx).prefs.clone();
-                self.voice(&prefs, &palette, cx)
-            }
-            (SettingsSection::Notifications, _) => {
-                let prefs = self.store.read(cx).prefs.clone();
-                self.notifications(&prefs, &palette, cx)
-            }
-            (SettingsSection::Packs, _) => self.packs.clone().map(|s| s.into_any_element()).unwrap_or_else(|| div().into_any_element()),
-            (SettingsSection::Appearance, _) => {
-                let prefs = self.store.read(cx).prefs.clone();
-                self.appearance(&prefs, &palette, window, cx)
-            }
-            (SettingsSection::About, _) => self.about(&palette, cx),
-            _ => div().into_any_element(),
-        };
-
         let close_button = div()
             .id("settings-close")
             .absolute()
@@ -1659,7 +1717,7 @@ impl Render for Settings {
             .child("✕")
             .on_click(cx.listener(|this, _, _, cx| this.close(cx)));
 
-        scrim(&palette).p(space(28.)).child(
+        scrim(palette).p(space(28.)).child(
             h_flex()
                 .id("settings")
                 .track_focus(&self.focus)
@@ -1735,6 +1793,183 @@ impl Render for Settings {
                         .child(close_button),
                 ),
         )
+        .into_any_element()
+    }
+
+    /// The whole screen: the list of sections, or one of them with the way
+    /// back. A swipe from the left edge pulls either away from what's under
+    /// it, a section from the list and the list from the app.
+    #[cfg(not(desktop))]
+    fn frame(&mut self, section: SettingsSection, body: AnyElement, session: Option<SessionInfo>, palette: &Palette, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use super::swipe;
+        let listing = self.store.read(cx).settings_list;
+        let insets = window.insets();
+        let safe = insets.safe_area;
+        // The app keeps clear of the notch, and of the home indicator or the
+        // keyboard. This reaches back under them all (the keyboard's corners
+        // are round, and the rooms would show in them); what's in it scrolls
+        // under the home indicator, but stops at the keyboard.
+        let keyboard = if insets.ime.bottom > safe.bottom { insets.ime.bottom } else { gpui::px(0.) };
+        let under = if keyboard > gpui::px(0.) { gpui::px(0.) } else { safe.bottom };
+        let progress = swipe::progress(self.swiping_back, window);
+        // A section opens at its top.
+        if listing || self.scroll.0 != section {
+            self.scroll = (section, gpui::ScrollHandle::new());
+        }
+        if keyboard > self.keyboard {
+            // Scroll what was tapped clear of it, with a little to spare.
+            let hidden = self.tapped - (window.viewport_size().height - keyboard - zpx(72.));
+            if !listing && hidden > gpui::px(0.) {
+                let scroll = &self.scroll.1;
+                scroll.set_offset(scroll.offset() - gpui::point(gpui::px(0.), hidden));
+                self.tapped -= hidden;
+            }
+        }
+        self.keyboard = keyboard;
+        let screen = |bar: gpui::Div, content: gpui::Stateful<gpui::Div>| {
+            v_flex()
+                .size_full()
+                .pt(safe.top)
+                .pb(keyboard)
+                .bg(palette.app)
+                .text_color(palette.text)
+                .child(bar)
+                .child(content.flex_1().min_h_0().w_full().overflow_y_scroll().px(zpx(16.)).pb(under + zpx(24.)))
+        };
+        let bar = |id: &'static str, label: Option<&'static str>, cx: &mut Context<Self>| {
+            h_flex()
+                .flex_none()
+                .h(zpx(48.))
+                .px(zpx(6.))
+                .child(super::shell::back_button(id, palette).on_click(cx.listener(|this, _, _, cx| this.back(cx))))
+                .children(label.map(|l| div().text_size(zpx(16.)).text_color(palette.accent).child(l)))
+        };
+
+        let list = (listing || (progress.is_some() && self.from_list)).then(|| {
+            let bar = bar("settings-out", None, cx);
+            let content = self.list(session, palette, cx);
+            screen(bar, div().id("settings-list").child(content))
+        });
+        let page = (!listing).then(|| {
+            let bar = bar("settings-back", self.from_list.then_some("settings"), cx);
+            let page = div().id("settings-page").track_scroll(&self.scroll.1).child(body);
+            screen(bar, page.capture_any_mouse_down(cx.listener(|this, event: &gpui::MouseDownEvent, _, _| this.tapped = event.position.y)))
+        });
+        let (under_it, top) = match page {
+            Some(page) => (list, Some(page)),
+            None => (None, list),
+        };
+
+        div()
+            .id("settings")
+            .track_focus(&self.focus)
+            .occlude()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(-safe.top)
+            .bottom(-safe.bottom.max(keyboard))
+            .on_back_gesture(cx.listener(|this, event: &gpui::BackGestureEvent, _, cx| {
+                swipe::follow(this, event, |this| &mut this.swiping_back, Self::back, cx)
+            }))
+            .children(progress.and(under_it).map(|s| div().absolute().inset_0().child(s)))
+            .children(progress.map(|p| div().absolute().inset_0().bg(Hsla { a: 0.25 * (1. - p), ..gpui::black() })))
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left(window.viewport_size().width * progress.unwrap_or(0.))
+                    .w_full()
+                    .when(progress.is_some(), |d| d.shadow_lg())
+                    .children(top),
+            )
+            .into_any_element()
+    }
+
+    /// From a section to the list, if that's where it was opened; otherwise
+    /// out of settings.
+    #[cfg(not(desktop))]
+    fn back(&mut self, cx: &mut Context<Self>) {
+        if self.from_list && !self.store.read(cx).settings_list {
+            self.store.update(cx, |s, cx| s.list_settings(cx));
+        } else {
+            self.close(cx);
+        }
+    }
+
+    /// A phone's list of sections: you, then the rest, with a search over
+    /// what's in them.
+    #[cfg(not(desktop))]
+    fn list(&self, session: Option<SessionInfo>, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let pressed = Hsla { a: 0.1, ..palette.text };
+        let group = || v_flex().rounded(zpx(16.)).bg(palette.card).border_1().border_color(palette.border_subtle).overflow_hidden();
+        let chevron = || Icon::new(IconName::ChevronRight).size(zpx(16.)).flex_none().text_color(palette.text_tertiary);
+        let you = session.filter(|_| query.is_empty()).map(|info| {
+            let name = info.display_name.clone().unwrap_or_else(|| info.user_id.clone());
+            let face = avatar(&info.user_id, &name, info.avatar_url.as_deref(), zpx(52.), cx);
+            group().child(
+                h_flex()
+                    .id("settings-you")
+                    .gap(zpx(12.))
+                    .p(zpx(12.))
+                    .rounded(zpx(15.))
+                    .active(|d| d.bg(pressed))
+                    .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.show_settings(Some(SettingsSection::Account), cx))))
+                    .child(face)
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().text_size(zpx(17.)).child(name))
+                            .child(div().truncate().text_size(zpx(13.)).text_color(palette.text_tertiary).child(info.user_id.clone())),
+                    )
+                    .child(chevron()),
+            )
+        });
+        let sections: Vec<SettingsSection> = SettingsSection::ALL
+            .into_iter()
+            .filter(|s| if query.is_empty() { *s != SettingsSection::Account } else { section_matches(*s, &query) })
+            .collect();
+        let last = sections.len().saturating_sub(1);
+        let rows = if sections.is_empty() {
+            div().py(zpx(12.)).text_center().text_size(zpx(14.)).text_color(palette.text_tertiary).child("nothing by that name").into_any_element()
+        } else {
+            group()
+                .children(sections.into_iter().enumerate().map(|(i, entry)| {
+                    h_flex()
+                        .id(SharedString::from(format!("settings-{}", entry.label())))
+                        .gap(zpx(14.))
+                        .h(zpx(52.))
+                        .px(zpx(16.))
+                        // Rounded itself: gpui clips children to a rectangle.
+                        .when(i == 0, |d| d.rounded_t(zpx(15.)))
+                        .when(i == last, |d| d.rounded_b(zpx(15.)))
+                        .active(|d| d.bg(pressed))
+                        .on_click(cx.listener(move |this, _, _, cx| this.store.update(cx, |s, cx| s.show_settings(Some(entry), cx))))
+                        .child(section_icon(entry).size(zpx(20.)).flex_none().text_color(palette.accent))
+                        .child(div().flex_1().truncate().text_size(zpx(16.)).child(entry.label()))
+                        .child(chevron())
+                }))
+                .into_any_element()
+        };
+        v_flex()
+            .gap(zpx(16.))
+            .child(heading(palette, "settings"))
+            .child(
+                h_flex()
+                    .h(zpx(40.))
+                    .px(zpx(12.))
+                    .gap(zpx(8.))
+                    .rounded_full()
+                    .bg(palette.card)
+                    .child(Icon::new(IconName::Search).size(zpx(16.)).flex_none().text_color(palette.text_tertiary))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false))),
+            )
+            .children(you)
+            .child(rows)
+            .into_any_element()
     }
 }
 

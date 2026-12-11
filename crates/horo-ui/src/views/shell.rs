@@ -21,6 +21,8 @@ use horo_core::{
 use matrix_sdk::ruma::OwnedRoomId;
 
 use crate::theme::zpx;
+#[cfg(not(desktop))]
+use crate::views::swipe;
 use crate::{
     backend::Backend,
     FindInRoom, NextRoom, NextUnreadRoom, OpenQuickSwitcher, OpenSettings, PrevRoom, PrevUnreadRoom,
@@ -79,7 +81,7 @@ pub struct Shell {
     /// A phone's swipe back from the open room, while it's under way or
     /// gliding to rest after it.
     #[cfg(not(desktop))]
-    swiping_back: Option<Swipe>,
+    swiping_back: Option<swipe::Swipe>,
     /// A phone's search field is a button until it's tapped.
     #[cfg(not(desktop))]
     searching: bool,
@@ -299,6 +301,10 @@ impl Shell {
     }
 
     fn open_settings(&mut self, cx: &mut Context<Self>) {
+        // A phone's start at the list of them.
+        #[cfg(not(desktop))]
+        self.store.update(cx, |s, cx| s.list_settings(cx));
+        #[cfg(desktop)]
         self.store.update(cx, |s, cx| s.show_settings(Some(SettingsSection::Account), cx));
     }
 
@@ -2963,54 +2969,9 @@ impl Shell {
         // step of it to where the finger started, so the screen (which stays
         // put) takes it, not the room (which moves with the finger).
         let screen = screen.on_back_gesture(cx.listener(|this, event: &gpui::BackGestureEvent, _, cx| {
-            let back = match event.phase {
-                gpui::BackGesturePhase::Started | gpui::BackGesturePhase::Progressed => {
-                    this.swiping_back = Some(Swipe::Following(event.progress.clamp(0., 1.)));
-                    cx.notify();
-                    return;
-                }
-                gpui::BackGesturePhase::Committed => true,
-                gpui::BackGesturePhase::Cancelled => false,
-            };
-            // Let go: the room glides the rest of the way, off to the right
-            // or back into place, and only then is the room closed.
-            let from = match this.swiping_back {
-                Some(Swipe::Following(p)) => p,
-                _ => event.progress.clamp(0., 1.),
-            };
-            let to = if back { 1. } else { 0. };
-            let length = std::time::Duration::from_secs_f32((0.3 * (to - from).abs()).max(0.1));
-            let start = std::time::Instant::now();
-            this.swiping_back = Some(Swipe::Settling { from, to, start, length });
-            cx.notify();
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(length).await;
-                this.update(cx, |this, cx| {
-                    // (Unless another swipe took over in the meantime.)
-                    if !matches!(this.swiping_back, Some(Swipe::Settling { start: s, .. }) if s == start) {
-                        return;
-                    }
-                    this.swiping_back = None;
-                    if back {
-                        this.store.update(cx, |s, cx| s.back_to_rooms(cx));
-                    }
-                    cx.notify();
-                })
-                .ok();
-            })
-            .detach();
+            swipe::follow(this, event, |this| &mut this.swiping_back, |this, cx| this.store.update(cx, |s, cx| s.back_to_rooms(cx)), cx)
         }));
-        let progress = self.swiping_back.map(|swipe| match swipe {
-            Swipe::Following(p) => p,
-            Swipe::Settling { from, to, start, length } => {
-                let t = (start.elapsed().as_secs_f32() / length.as_secs_f32()).min(1.);
-                if t < 1. {
-                    window.request_animation_frame();
-                }
-                // Fast at first, easing into place, as iOS's own does.
-                from + (to - from) * (1. - (1. - t).powi(3))
-            }
-        });
+        let progress = swipe::progress(self.swiping_back, window);
         let screen = match progress {
             // Mid-swipe, the rooms are underneath, a little dimmed, and the
             // room is pulled across them with its shadow on their side.
@@ -3028,7 +2989,7 @@ impl Shell {
 
 /// A phone's way back to the screen before, as a chevron sized for a thumb.
 #[cfg(not(desktop))]
-fn back_button(id: &'static str, palette: &Palette) -> gpui::Stateful<gpui::Div> {
+pub fn back_button(id: &'static str, palette: &Palette) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex()
@@ -3805,14 +3766,4 @@ mod tests {
 /// the app's own, so the sheet's edge and corner show against it.
 fn ground(palette: &Palette) -> Hsla {
     Hsla { l: (palette.app.l - 0.04).max(0.), ..palette.app }
-}
-
-/// Where a phone's swipe back is: following the finger (how far the room has
-/// been pulled toward the right edge, 0 to 1), or, let go, gliding from where
-/// the finger left it to off the screen (1) or back into place (0).
-#[cfg(not(desktop))]
-#[derive(Clone, Copy)]
-enum Swipe {
-    Following(f32),
-    Settling { from: f32, to: f32, start: std::time::Instant, length: std::time::Duration },
 }

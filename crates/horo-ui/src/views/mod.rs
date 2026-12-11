@@ -26,6 +26,8 @@ pub mod security;
 pub mod selectable;
 pub mod settings;
 pub mod space_settings;
+#[cfg(not(desktop))]
+pub mod swipe;
 pub mod timeline;
 pub mod title_bar;
 pub mod verification;

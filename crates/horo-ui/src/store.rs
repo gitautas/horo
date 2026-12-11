@@ -81,6 +81,9 @@ pub struct Store {
     pub verification_error: Option<SharedString>,
     /// Settings, open at this section.
     pub settings: Option<SettingsSection>,
+    /// A phone's settings show the list of sections, not the one above.
+    #[cfg(not(desktop))]
+    pub settings_list: bool,
     /// The picture open full-size over everything.
     pub lightbox: Option<Lightbox>,
     /// A line at the foot of the window saying how something went, until
@@ -411,6 +414,8 @@ impl Store {
             verification: None,
             verification_error: None,
             settings: None,
+            #[cfg(not(desktop))]
+            settings_list: false,
             lightbox: None,
             banner: None,
             prefs: Prefs::load(&Backend::global(cx).data_dir),
@@ -1716,6 +1721,18 @@ impl Store {
     /// Open settings at `section`, or close them with `None`.
     pub fn show_settings(&mut self, section: Option<SettingsSection>, cx: &mut Context<Self>) {
         self.settings = section;
+        #[cfg(not(desktop))]
+        {
+            self.settings_list = false;
+        }
+        cx.notify();
+    }
+
+    /// Open a phone's settings at the list of sections, or go back to it.
+    #[cfg(not(desktop))]
+    pub fn list_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings = Some(SettingsSection::Account);
+        self.settings_list = true;
         cx.notify();
     }
 
