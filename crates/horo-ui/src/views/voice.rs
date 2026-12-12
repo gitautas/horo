@@ -501,6 +501,25 @@ fn fit_grid(count: usize, width: f32, height: f32, prev_cols: Option<usize>) -> 
     best
 }
 
+/// `width` × `height` shared out whole between `count` tiles of whatever
+/// shape comes out, over the number of columns that keeps them nearest to
+/// square: a phone's call, where people hold their cameras upright and 16:9
+/// tiles would leave most of a tall screen empty. Returns
+/// `((tile_w, tile_h), columns)`.
+#[cfg_attr(desktop, allow(dead_code))]
+fn share_out(count: usize, width: f32, height: f32) -> ((f32, f32), usize) {
+    let n = count.max(1);
+    let cell = |columns: usize| {
+        let rows = n.div_ceil(columns);
+        let w = (width - STAGE_GAP * (columns - 1) as f32) / columns as f32;
+        let h = (height - STAGE_GAP * (rows - 1) as f32) / rows as f32;
+        (w.floor().max(0.), h.floor().max(0.))
+    };
+    let skew = |(w, h): (f32, f32)| w.max(h) / w.min(h).max(1.);
+    let columns = (1..=n).min_by(|&a, &b| skew(cell(a)).total_cmp(&skew(cell(b)))).unwrap_or(1);
+    (cell(columns), columns)
+}
+
 /// The biggest 16:9 tiles `count` of which fit in `width` × `height` with
 /// gaps between them, over whichever number of columns does best.
 #[cfg(test)]
@@ -511,11 +530,11 @@ fn fit(count: usize, width: f32, height: f32) -> (f32, f32) {
 /// The size of the tiles beside a focused one.
 const FILM: (f32, f32) = (176., 99.);
 
-/// Masks the four square corners of a child element (macOS's `gpui::surface`
+/// Masks the four square corners of a child element (macOS's and iOS's `gpui::surface`
 /// ignores `corner_radii`, and `overflow_hidden` clips to a rectangle) by
 /// painting a solid `mask_bg` border frame outside the tile whose inner
 /// rounded cutout matches `radius` with GPUI's own quad SDF antialiasing.
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 fn rounded_corner_mask(radius: gpui::Pixels, mask_bg: Hsla) -> AnyElement {
     gpui::canvas(
         |_, _, _| {},
@@ -618,9 +637,9 @@ fn draw(tile: &Tile, size: Size, focused: bool, mask_bg: Hsla, store: &Entity<St
             // would skew the 16:9 box and leave letterbox gaps inside the
             // speaking indicator).
             .child(div().absolute().inset_0().child(picture));
-        #[cfg(target_os = "macos")]
+        #[cfg(apple)]
         let tile = tile.child(rounded_corner_mask(radius, mask_bg));
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(apple))]
         let _ = mask_bg;
         return tile
             // Speaking indicator painted over the outer edge of the tile so
@@ -722,7 +741,9 @@ fn stage_sized(call: &CallView, store: &Entity<Store>, palette: &Palette, full: 
     };
     let mask_bg = if full { palette.app } else { palette.card };
     let Some(focused) = focused else {
-        let (fitted, columns) = if full {
+        let (fitted, columns) = if full && cfg!(not(desktop)) {
+            share_out(tiles.len(), area.0, area.1)
+        } else if full {
             fit_grid(tiles.len(), area.0, area.1, None)
         } else {
             thread_local! {
@@ -781,6 +802,13 @@ pub struct DraggedCallPip;
 #[derive(Clone, Copy)]
 pub struct ResizedCallPip(pub crate::call::PipResizeEdge);
 
+/// The room the call has in the window, in design pixels: all of it, less
+/// what a phone's notch and home indicator take.
+pub fn room_for_call(window: &gpui::Window) -> (f32, f32) {
+    let (zoom, size, safe) = (crate::theme::zoom(), window.viewport_size(), window.insets().safe_area);
+    (f32::from(size.width - safe.left - safe.right) / zoom, f32::from(size.height - safe.top - safe.bottom) / zoom)
+}
+
 /// Floating mini call window that snaps to any of the four viewport corners
 /// (draggable from side to side and resizable from any edge or corner) whenever
 /// someone in your live call has a camera on or is sharing a screen (unless
@@ -807,9 +835,7 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
     let drag_start = store.clone();
     let drop_drag = store.clone();
     let drop_resize = store.clone();
-    let zoom = crate::theme::zoom();
-    let vp = window.viewport_size();
-    let viewport = (f32::from(vp.width) / zoom, f32::from(vp.height) / zoom);
+    let viewport = room_for_call(window);
     let raw_size = call.pip_size.unwrap_or(crate::call::PIP_DEFAULT_SIZE);
     let raw_pos = call.pip_pos.unwrap_or_else(|| crate::call::pip_corner_pos(call.pip_corner, raw_size, viewport));
     let ((right, bottom), (pip_w, pip_h)) = crate::call::clamp_pip_rect(raw_pos, raw_size, viewport);
@@ -832,6 +858,8 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
     // Border (2) + header + body padding (+ connecting banner if shown). The
     // controls float over the video, so they take no height.
     let chrome_h = if connecting { 88. } else { 64. };
+    // A finger can't hover: on a phone they're always there, under it.
+    let chrome_h = if cfg!(desktop) { chrome_h } else { chrome_h + 40. };
     let stage_area = ((pip_w - 24.).max(80.), (pip_h - chrome_h).max(60.));
     // A grid of 16:9 tiles is often shorter than the window was sized: drop
     // the empty band by fitting the window to its tiles (resizing smaller
@@ -853,8 +881,7 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
                 cx.stop_propagation();
                 let z = crate::theme::zoom();
                 let pos = (f32::from(event.position.x) / z, f32::from(event.position.y) / z);
-                let vp = window.viewport_size();
-                let viewport = (f32::from(vp.width) / z, f32::from(vp.height) / z);
+                let viewport = room_for_call(window);
                 store.update(cx, |s, _| s.begin_call_pip_resize(pos, viewport));
             })
             .on_drag(ResizedCallPip(edge), |_, _, _, cx| cx.new(|_| gpui::EmptyView))
@@ -963,9 +990,7 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
                 hover_store.update(cx, |s, cx| s.set_call_pip_hovered(hovered, cx));
             })
             .on_drop(move |_: &DraggedCallPip, window, cx| {
-                let z = crate::theme::zoom();
-                let vp = window.viewport_size();
-                let viewport = (f32::from(vp.width) / z, f32::from(vp.height) / z);
+                let viewport = room_for_call(window);
                 drop_drag.update(cx, |s, cx| s.end_call_pip_drag(viewport, cx));
             })
             .on_drop(move |_: &ResizedCallPip, _, cx| {
@@ -992,8 +1017,7 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
                     .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
                         let z = crate::theme::zoom();
                         let pos = (f32::from(event.position.x) / z, f32::from(event.position.y) / z);
-                        let vp = window.viewport_size();
-                        let viewport = (f32::from(vp.width) / z, f32::from(vp.height) / z);
+                        let viewport = room_for_call(window);
                         drag_start.update(cx, |s, _| s.begin_call_pip_drag(pos, viewport));
                     })
                     .on_drag(DraggedCallPip, |_, _, _, cx| cx.new(|_| gpui::EmptyView))
@@ -1022,14 +1046,17 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
                     .child(
                         h_flex()
                             .gap_1()
-                            .child(
-                                Button::new("call-popout")
-                                    .ghost()
-                                    .small()
-                                    .icon(gpui_component::Icon::new(gpui_component::IconName::ExternalLink))
-                                    .tooltip("pop out into separate window")
-                                    .on_click(move |_, _, cx| open_popout_window(popout.clone(), cx)),
-                            )
+                            // A phone has the one window.
+                            .when(cfg!(desktop), |row| {
+                                row.child(
+                                    Button::new("call-popout")
+                                        .ghost()
+                                        .small()
+                                        .icon(gpui_component::Icon::new(gpui_component::IconName::ExternalLink))
+                                        .tooltip("pop out into separate window")
+                                        .on_click(move |_, _, cx| open_popout_window(popout.clone(), cx)),
+                                )
+                            })
                             .child(
                                 Button::new("call-expand")
                                     .ghost()
@@ -1057,7 +1084,8 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
                     .when(connecting, |col| col.child(div().flex_none().text_xs().text_color(palette.text_tertiary).child("joining the call…")))
                     .relative()
                     .child(stage_view)
-                    .child(
+                    .when(cfg!(not(desktop)), |col| col.child(h_flex().flex_none().justify_center().child(controls(store, &call, "float"))))
+                    .when(cfg!(desktop), |col| col.child(
                         // Over the bottom of the video, shown only while the
                         // pointer is over the window, fading in and out.
                         gpui::AnimationExt::with_animation(
@@ -1080,7 +1108,7 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
                             gpui::Animation::new(std::time::Duration::from_millis(180)).with_easing(gpui::ease_in_out),
                             move |row, t| row.opacity(if controls_shown { t } else { 1. - t }),
                         ),
-                    ),
+                    )),
             )
             .child(t_handle)
             .child(b_handle)
@@ -1219,8 +1247,8 @@ pub fn fullscreen(store: &Entity<Store>, palette: &Palette, window: &gpui::Windo
     let call = state.call.clone().filter(|c| c.fullscreen && c.is_live())?;
     // The window in design pixels, less the padding, the title row, the
     // controls and the gaps between them.
-    let (zoom, viewport) = (crate::theme::zoom(), window.viewport_size());
-    let area = (f32::from(viewport.width) / zoom - 32., f32::from(viewport.height) / zoom - 32. - 40. - 44. - 24.);
+    let viewport = room_for_call(window);
+    let area = (viewport.0 - 32., viewport.1 - 32. - 40. - 44. - 24.);
     let room_name = state.rooms.iter().find(|r| r.id == call.room_id).map(|r| r.name.clone()).unwrap_or_else(|| call.room_id.clone());
     let back = store.clone();
     Some(
@@ -1786,7 +1814,7 @@ pub fn stats_popover(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> 
 /// Our camera, screen, microphone, hearing, volume mixer and the way out.
 fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpui::Div {
     let row = h_flex().gap_1();
-    #[cfg(capture)]
+    #[cfg(screen_share)]
     let row = {
         let (share, sharing) = (store.clone(), call.sharing);
         row.child(
@@ -1798,7 +1826,7 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
                 .on_click(move |_, _, cx| share.update(cx, |s, cx| s.set_call_screen(!sharing, cx))),
         )
     };
-    #[cfg(capture)]
+    #[cfg(camera)]
     let row = {
         let (camera, camera_on) = (store.clone(), call.camera);
         row.child(
@@ -1809,6 +1837,19 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
                 .when(camera_on, |b| b.primary())
                 .on_click(move |_, _, cx| camera.update(cx, |s, cx| s.set_call_camera(!camera_on, cx))),
         )
+    };
+    #[cfg(target_os = "ios")]
+    let row = {
+        let flip = store.clone();
+        row.when(call.camera, |row| {
+            row.child(
+                Button::new(SharedString::from(format!("{prefix}-call-flip")))
+                    .ghost()
+                    .icon(icon("icons/switch-camera.svg"))
+                    .tooltip("use the other camera")
+                    .on_click(move |_, _, cx| flip.update(cx, |s, cx| s.flip_call_camera(cx))),
+            )
+        })
     };
     let (mute, deafen, mixer_store, stats_store, leave) = (store.clone(), store.clone(), store.clone(), store.clone(), store.clone());
     let (muted, deafened, mixer_open, stats_open) = (call.muted, call.deafened, call.mixer_open, call.stats_open);
@@ -1854,9 +1895,9 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
 }
 
 /// Someone's camera (or screen, under its key), as an element filling its
-/// tile: on macOS a surface over the newest picture (converted once per
+/// tile: on macOS and iOS a surface over the newest picture (converted once per
 /// picture, off the main thread, not once per redraw).
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::ObjectFit, _radius: gpui::Pixels, _cx: &mut App) -> Option<AnyElement> {
     use std::{cell::RefCell, collections::HashMap};
     type Converted = (u64, objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>);
@@ -1887,7 +1928,7 @@ fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::
 }
 
 /// What our camera sees now.
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 fn own_camera(store: &Entity<Store>, fit: gpui::ObjectFit, _radius: gpui::Pixels, cx: &mut App) -> Option<AnyElement> {
     let buffer = store.update(cx, |s, _| s.call_live.as_mut()?.camera.as_mut()?.mirrored_frame())?;
     Some(gpui::surface(buffer).size_full().object_fit(fit).into_any_element())
@@ -1895,7 +1936,7 @@ fn own_camera(store: &Entity<Store>, fit: gpui::ObjectFit, _radius: gpui::Pixels
 
 /// Someone's camera (or screen, under its key) on Linux & Windows: a gpui
 /// image of the newest picture, made once per picture.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(apple))]
 fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::ObjectFit, radius: gpui::Pixels, cx: &mut App) -> Option<AnyElement> {
     use gpui::StyledImage as _;
     let Some(picture) = screens.get(identity) else {
@@ -1915,8 +1956,8 @@ fn own_camera(store: &Entity<Store>, fit: gpui::ObjectFit, radius: gpui::Pixels,
     Some(gpui::img(image).size_full().object_fit(fit).rounded(radius).into_any_element())
 }
 
-/// Where there's no camera to start (the phones, for now), nothing.
-#[cfg(not(capture))]
+/// Where there's no camera to start, nothing.
+#[cfg(not(camera))]
 fn own_camera(_store: &Entity<Store>, _fit: gpui::ObjectFit, _radius: gpui::Pixels, _cx: &mut App) -> Option<AnyElement> {
     None
 }
@@ -1983,7 +2024,7 @@ pub fn ringing(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, fit_grid};
+    use super::{fit, fit_grid, share_out};
 
     #[test]
     fn tiles_fill_the_window() {
@@ -1997,6 +2038,16 @@ mod tests {
         // Four on a near-square area: two by two.
         let (w, _) = fit(4, 1000., 800.);
         assert_eq!(w, 496.);
+    }
+
+    #[test]
+    fn a_phones_tiles_share_the_whole_screen() {
+        assert_eq!(share_out(1, 360., 640.), ((360., 640.), 1));
+        // Two held upright: one over the other; on its side, side by side.
+        assert_eq!(share_out(2, 360., 648.), ((360., 320.), 1));
+        assert_eq!(share_out(2, 648., 360.), ((320., 360.), 2));
+        // Four: two by two.
+        assert_eq!(share_out(4, 368., 648.), ((180., 320.), 2));
     }
 
     #[test]

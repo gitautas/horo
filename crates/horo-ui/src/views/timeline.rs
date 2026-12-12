@@ -149,7 +149,7 @@ struct InlineMedia {
 enum PlayState {
     Loading,
     /// AVFoundation's player: video, and audio other than Ogg/Opus.
-    #[cfg(target_os = "macos")]
+    #[cfg(apple)]
     Playing(crate::video::VideoPlayer),
     /// horo-rtc's, for Ogg/Opus voice messages, on every platform.
     Voice(horo_rtc::voice::VoicePlayer),
@@ -160,7 +160,7 @@ impl PlayState {
     /// Where it's at and how long it is, once something's playing.
     fn position(&self) -> Option<(f64, f64)> {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(apple)]
             PlayState::Playing(player) => Some(player.position()),
             PlayState::Voice(player) => Some(player.position()),
             _ => None,
@@ -169,7 +169,7 @@ impl PlayState {
 
     fn is_playing(&self) -> bool {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(apple)]
             PlayState::Playing(player) => player.is_playing(),
             PlayState::Voice(player) => player.is_playing(),
             _ => false,
@@ -178,7 +178,7 @@ impl PlayState {
 
     fn toggle(&self) {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(apple)]
             PlayState::Playing(player) => player.toggle(),
             PlayState::Voice(player) => player.toggle(),
             _ => {}
@@ -187,7 +187,7 @@ impl PlayState {
 
     fn seek(&self, fraction: f64) {
         match self {
-            #[cfg(target_os = "macos")]
+            #[cfg(apple)]
             PlayState::Playing(player) => player.seek(fraction),
             PlayState::Voice(player) => player.seek(fraction),
             _ => {}
@@ -1179,7 +1179,7 @@ impl Timeline {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 fn open_player(path: &std::path::Path, video: bool) -> PlayState {
     match crate::video::VideoPlayer::open(path, video) {
         Some(player) => PlayState::Playing(player),
@@ -1187,7 +1187,7 @@ fn open_player(path: &std::path::Path, video: bool) -> PlayState {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(apple))]
 fn open_player(_: &std::path::Path, _: bool) -> PlayState {
     PlayState::Failed("can't play it here on this system".into())
 }
@@ -2169,13 +2169,13 @@ impl Timeline {
     }
 
     /// Play a video or a sound in its message. Ogg/Opus voice messages play
-    /// here everywhere; anything else here on macOS, and elsewhere in the
+    /// here everywhere; anything else here on macOS and iOS, and elsewhere in the
     /// system's player.
     fn start_media(&mut self, event: &EventItemDto, body: &str, media: &MediaInfoDto, video: bool, cx: &mut Context<Self>) {
         let (Some(event_id), Some(mxc)) = (event.event_id.clone(), media.mxc.clone()) else { return };
         let (name, mime) = (body.to_owned(), media.mimetype.clone());
         let ogg = mime.as_deref().is_some_and(|m| m.starts_with("audio/ogg") || m.starts_with("audio/opus"));
-        if !cfg!(target_os = "macos") && !ogg {
+        if !cfg!(apple) && !ogg {
             content::play_externally(mxc, name, mime, cx);
             return;
         }
@@ -2236,6 +2236,11 @@ impl Timeline {
         let (state, fraction, time): (Option<bool>, f32, String) = match &mut playing.state {
             PlayState::Loading => (None, 0., "fetching it…".into()),
             PlayState::Failed(why) => return div().text_size(text(12.)).text_color(palette.danger).child(why.clone()).into_any_element(),
+            // A phone's own player can't read every format (WebM, MKV).
+            #[cfg(target_os = "ios")]
+            PlayState::Playing(player) if player.failed() => {
+                return div().text_size(text(12.)).text_color(palette.danger).child("this phone can't play this kind of file").into_any_element();
+            }
             ready => {
                 let (at, length) = ready.position().unwrap_or((0., 0.));
                 let length = if length > 0. { length } else { duration_ms.unwrap_or(0) as f64 / 1000. };
@@ -2286,7 +2291,8 @@ impl Timeline {
             .child(track)
             .child(div().flex_none().font_family(palette.mono_font.clone()).text_size(text(10.5)).text_color(palette.text_tertiary).child(time))
             .when(video, |row| {
-                row.children(path.map(|path| {
+                // A phone has no other player to hand the file to.
+                row.children(path.filter(|_| cfg!(desktop)).map(|path| {
                     div()
                         .id("media-external")
                         .flex_none()
@@ -2311,7 +2317,7 @@ impl Timeline {
     /// plays at, with its poster (when it has one), a play button and its
     /// length; once playing, its frames and the controls under them.
     fn video(&mut self, event: &EventItemDto, body: &str, media: &MediaInfoDto, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
-        const MAX: (f32, f32) = (400., 320.);
+        const MAX: (f32, f32) = if cfg!(desktop) { (400., 320.) } else { (280., 340.) };
         // Without a size in the event, a 16:9 frame (what most clips are)
         // rather than a tall 4:3 box, then the poster's own shape once in.
         let (w, h) = match media.width.zip(media.height) {
@@ -2340,16 +2346,16 @@ impl Timeline {
         };
         let frame = div().relative().w(zpx(w)).h(zpx(h)).bg(gpui::black()).flex().items_center().justify_center().overflow_hidden();
         if self.is_playing(event) {
-            #[cfg(target_os = "macos")]
+            #[cfg(apple)]
             let picture = match &mut self.playing {
                 Some(InlineMedia { state: PlayState::Playing(player), .. }) => player.frame().map(|f| gpui::surface(f).w(zpx(w)).h(zpx(h)).into_any_element()),
                 _ => None,
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(apple))]
             let picture: Option<AnyElement> = None;
             let controls = self.controls(media.duration_ms, None, true, palette, cx);
             // Wide enough for the controls; a narrow video sits centred.
-            let wide = w.max(300.);
+            let wide = w.max(MAX.0.min(300.));
             return v_flex()
                 .w(zpx(wide))
                 .rounded(corner(10.))

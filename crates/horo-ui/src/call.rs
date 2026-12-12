@@ -23,7 +23,7 @@ use crate::{backend::Backend, store::Store};
 
 
 /// What our own camera's picture is kept under, among the call's images.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(apple))]
 pub const OWN_CAMERA: &str = "own-camera";
 
 /// What our own shared screen's picture is kept under, in [`Live::own_screen`].
@@ -361,9 +361,10 @@ pub struct Live {
     pub own_screen: horo_rtc::call::Screens,
     /// Where our camera's and screen's pictures go.
     feed: Arc<Mutex<horo_rtc::call::VideoFeed>>,
+    #[cfg_attr(not(screen_share), allow(dead_code))]
     screen_feed: Arc<Mutex<horo_rtc::call::VideoFeed>>,
     /// Outgoing screen-share audio feed (48 kHz mono PCM).
-    #[cfg_attr(not(capture), allow(dead_code))]
+    #[cfg_attr(not(screen_share), allow(dead_code))]
     screen_audio_feed: Arc<Mutex<horo_rtc::call::ScreenAudioFeed>>,
     /// Resolved RTC config (`.well-known` → Space → room `im.horo.rtc_config`).
     rtc_config: horo_core::matrix::spaces::RtcConfigDto,
@@ -371,11 +372,16 @@ pub struct Live {
     ringing: bool,
     ringback: Option<crate::sounds::Ringback>,
     /// The screen, while it's shared.
-    #[cfg(capture)]
+    #[cfg(screen_share)]
     pub screen: Option<crate::screen::ScreenShare>,
     /// Our camera, while it's on (and its picture, for our own tile).
-    #[cfg(capture)]
+    #[cfg(camera)]
     pub camera: Option<crate::camera::Camera>,
+    /// The camera switched to for this call only (a phone's other one),
+    /// instead of the one chosen in settings: the next call starts with
+    /// that again, not with the back camera.
+    #[cfg(target_os = "ios")]
+    flipped: Option<String>,
     /// Global Push-to-Talk watcher (e.g. X11 on Linux) while PTT is enabled.
     global_ptt: Option<crate::ptt::GlobalPtt>,
 }
@@ -405,7 +411,7 @@ fn media_config_from_rtc(cfg: &horo_core::matrix::spaces::RtcConfigDto) -> Media
 }
 
 /// Clamp the user's preferred screen-share quality to the Space/homeserver caps.
-#[cfg(capture)]
+#[cfg(screen_share)]
 fn effective_screen_quality(
     pref: crate::prefs::ScreenQuality,
     cfg: &horo_core::matrix::spaces::RtcConfigDto,
@@ -578,9 +584,11 @@ impl Store {
                             rtc_config,
                             ringing,
                             ringback: None,
-                            #[cfg(capture)]
+                            #[cfg(camera)]
                             camera: None,
-                            #[cfg(capture)]
+                            #[cfg(target_os = "ios")]
+                            flipped: None,
+                            #[cfg(screen_share)]
                             screen: None,
                             global_ptt: None,
                         });
@@ -611,9 +619,11 @@ impl Store {
                                 rtc_config,
                                 ringing: false,
                                 ringback: None,
-                                #[cfg(capture)]
+                                #[cfg(camera)]
                                 camera: None,
-                                #[cfg(capture)]
+                                #[cfg(target_os = "ios")]
+                                flipped: None,
+                                #[cfg(screen_share)]
                                 screen: None,
                                 global_ptt: None,
                             },
@@ -751,7 +761,7 @@ impl Store {
     /// other clients stop showing us in the call.
     fn hang_up(&mut self, live: Live, cx: &mut Context<Self>) {
         // The call's pictures go with it.
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(apple))]
         crate::picture::forget_all(cx);
         let task = Self::hang_up_task(live, cx);
         cx.background_spawn(task).detach();
@@ -1423,20 +1433,51 @@ impl Store {
         if self.prefs.video_input == before {
             return;
         }
-        #[cfg(capture)]
+        #[cfg(target_os = "ios")]
+        if let Some(live) = &mut self.call_live {
+            live.flipped = None;
+        }
+        #[cfg(camera)]
         if self.call_live.is_some() && self.call.as_ref().is_some_and(|c| c.camera) {
             if let Some(live) = &mut self.call_live {
                 live.camera = None;
             }
             self.set_call_camera(true, cx);
         }
-        #[cfg(not(capture))]
+        #[cfg(not(camera))]
         let _ = cx;
+    }
+
+    /// The camera the call uses: the one switched to in it, else the one
+    /// chosen in settings (`None`: the system's).
+    #[cfg(apple)]
+    fn call_camera(&self) -> Option<String> {
+        #[cfg(target_os = "ios")]
+        if let Some(flipped) = self.call_live.as_ref().and_then(|live| live.flipped.clone()) {
+            return Some(flipped);
+        }
+        self.prefs.video_input.clone()
+    }
+
+    /// Switch the call to the phone's other camera.
+    #[cfg(target_os = "ios")]
+    pub fn flip_call_camera(&mut self, cx: &mut Context<Self>) {
+        let cameras = crate::camera::cameras();
+        let now = self.call_camera();
+        let at = cameras.iter().position(|c| Some(&c.id) == now.as_ref()).or_else(|| cameras.iter().position(|c| c.is_default)).unwrap_or(0);
+        if cameras.len() < 2 || !self.call.as_ref().is_some_and(|c| c.camera) {
+            return;
+        }
+        let Some(live) = &mut self.call_live else { return };
+        live.flipped = Some(cameras[(at + 1) % cameras.len()].id.clone());
+        // Only one camera runs at a time: the old one goes first.
+        live.camera = None;
+        self.set_call_camera(true, cx);
     }
 
     /// Advertise our current camera & screen-share state on our MatrixRTC
     /// membership state event so users outside the call see stream icons.
-    #[cfg(capture)]
+    #[cfg(camera)]
     fn publish_call_media_state(&self, cx: &Context<Self>) {
         let Some(live) = &self.call_live else { return };
         let (camera, screen) = self.call.as_ref().map_or((false, false), |v| (v.camera, v.sharing));
@@ -1457,7 +1498,7 @@ impl Store {
     /// Turn our camera on or off in the call. It opens off the UI thread
     /// (that takes a moment); each picture goes to the encoder from the
     /// camera's own queue.
-    #[cfg(target_os = "macos")]
+    #[cfg(apple)]
     pub fn set_call_camera(&mut self, on: bool, cx: &mut Context<Self>) {
         tracing::info!("camera {} (call live: {})", if on { "on" } else { "off" }, self.call_live.is_some());
         let Some(live) = &mut self.call_live else { return };
@@ -1471,9 +1512,9 @@ impl Store {
             cx.notify();
             return;
         }
-        let device = self.prefs.video_input.clone();
-        let wanted_device = device.clone();
         let feed = live.feed.clone();
+        let device = self.call_camera();
+        let wanted_device = device.clone();
         let task = cx.background_spawn(async move {
             let first = std::sync::atomic::AtomicBool::new(true);
             let on_frame: crate::camera::OnFrame = Box::new(move |buffer| {
@@ -1494,7 +1535,7 @@ impl Store {
         cx.spawn(async move |this, cx| {
             let opened = task.await;
             let _ = this.update(cx, |store, cx| {
-                let wanted = store.call.as_ref().is_some_and(|c| c.camera) && store.prefs.video_input == wanted_device;
+                let wanted = store.call.as_ref().is_some_and(|c| c.camera) && store.call_camera() == wanted_device;
                 match &opened {
                     Ok(_) => tracing::info!("camera opened (still wanted: {wanted})"),
                     Err(e) => tracing::warn!("camera didn't open: {e}"),

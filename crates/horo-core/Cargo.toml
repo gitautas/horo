@@ -40,6 +40,13 @@ keyring = "4"
 [target.'cfg(target_os = "ios")'.dependencies]
 keyring-core = "1"
 apple-native-keyring-store = { version = "1", features = ["protected"] }
+# A video's preview frame: no ffmpeg or QuickLook to run there.
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-core-foundation = "0.3"
+objc2-core-graphics = "0.3"
+objc2-core-media = "0.3"
+objc2-av-foundation = { version = "0.3", features = ["objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "tiff"] }

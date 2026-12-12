@@ -35,6 +35,8 @@ use ringbuf::{
 mod convert;
 #[cfg(target_os = "ios")]
 pub mod ios;
+#[cfg(target_os = "ios")]
+pub use ios::Listening;
 // The audio path's shape, which the devices convert to and from.
 pub use crate::audio::{FRAME, SAMPLE_RATE};
 pub use convert::{FromFrames, ToFrames};

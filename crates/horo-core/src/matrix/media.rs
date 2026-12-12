@@ -310,6 +310,7 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
+#[cfg(not(target_os = "ios"))]
 fn try_ffmpeg_thumbnail(path: &std::path::Path) -> Option<VideoThumbnail> {
     use std::process::{Command, Stdio};
 
@@ -383,10 +384,52 @@ fn try_qlmanage_thumbnail(path: &std::path::Path) -> Option<VideoThumbnail> {
     Some(VideoThumbnail { bytes, mime: "image/png", width, height })
 }
 
+/// A frame of the video, upright, as a JPEG: AVFoundation finds it and UIKit
+/// encodes it, both fine off the main thread.
+#[cfg(target_os = "ios")]
+#[allow(deprecated)] // The asynchronous way is from iOS 16; horo runs on 15.
+fn try_avfoundation_thumbnail(path: &std::path::Path) -> Option<VideoThumbnail> {
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
+    use objc2_av_foundation::{AVAssetImageGenerator, AVURLAsset};
+    use objc2_core_foundation::CGSize;
+    use objc2_core_graphics::CGImage;
+    use objc2_core_media::CMTime;
+    use objc2_foundation::{NSData, NSURL};
+
+    #[link(name = "UIKit", kind = "framework")]
+    unsafe extern "C" {
+        fn UIImageJPEGRepresentation(image: *const AnyObject, quality: f64) -> *mut NSData;
+    }
+
+    // Called on tokio's threads, which have no pool of their own.
+    objc2::rc::autoreleasepool(|_| {
+        let url = NSURL::from_file_path(path)?;
+        // SAFETY: AVFoundation and UIKit calls with valid, retained arguments;
+        // the JPEG comes back autoreleased, or nil.
+        let bytes = unsafe {
+            let asset = AVURLAsset::URLAssetWithURL_options(&url, None);
+            let generator = AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset);
+            generator.setAppliesPreferredTrackTransform(true);
+            generator.setMaximumSize(CGSize { width: 640., height: 640. });
+            // Half a second in, as ffmpeg is asked for: the very first frame is
+            // often black. It settles for the nearest keyframe.
+            let frame = [0.5, 0.].into_iter().find_map(|at| generator.copyCGImageAtTime_actualTime_error(CMTime::with_seconds(at, 600), std::ptr::null_mut()).ok())?;
+            let frame: &CGImage = &frame;
+            let image: Retained<AnyObject> = msg_send![class!(UIImage), imageWithCGImage: frame];
+            UIImageJPEGRepresentation(Retained::as_ptr(&image), 0.8).as_ref()?.to_vec()
+        };
+        let (width, height) = jpeg_dimensions(&bytes)?;
+        Some(VideoThumbnail { bytes, mime: "image/jpeg", width, height })
+    })
+}
+
 /// Extract a preview thumbnail from a local video file (runs synchronously;
 /// call on a blocking thread). Uses `ffmpeg` when available, with macOS
-/// QuickLook (`qlmanage`) as a built-in fallback.
+/// QuickLook (`qlmanage`) as a built-in fallback; on iOS, AVFoundation.
 pub fn extract_video_thumbnail(path: &std::path::Path) -> Option<VideoThumbnail> {
+    #[cfg(target_os = "ios")]
+    return try_avfoundation_thumbnail(path);
+    #[cfg(not(target_os = "ios"))]
     if let Some(thumb) = try_ffmpeg_thumbnail(path) {
         return Some(thumb);
     }
@@ -394,6 +437,7 @@ pub fn extract_video_thumbnail(path: &std::path::Path) -> Option<VideoThumbnail>
     if let Some(thumb) = try_qlmanage_thumbnail(path) {
         return Some(thumb);
     }
+    #[cfg(not(target_os = "ios"))]
     None
 }
 

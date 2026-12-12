@@ -70,12 +70,12 @@ pub struct Settings {
     /// True while listening for the next keypress to bind as Push-to-Talk.
     recording_ptt: bool,
     /// The chosen camera, likewise; and the cameras there are.
-    #[cfg(capture)]
+    #[cfg(camera)]
     camera: Option<Preview<crate::camera::Camera>>,
-    #[cfg(capture)]
+    #[cfg(camera)]
     cameras: Option<Vec<DeviceInfo>>,
     /// We've asked for the camera (the system asks the user once).
-    #[cfg(capture)]
+    #[cfg(camera)]
     camera_asked: bool,
     #[cfg(not(desktop))]
     pages: super::pages::Pages,
@@ -263,11 +263,11 @@ impl Settings {
             loopback: None,
             recording_ptt: false,
             sensitivity,
-            #[cfg(capture)]
+            #[cfg(camera)]
             camera: None,
-            #[cfg(capture)]
+            #[cfg(camera)]
             cameras: None,
-            #[cfg(capture)]
+            #[cfg(camera)]
             camera_asked: false,
         };
         settings.list_devices(cx);
@@ -624,7 +624,7 @@ impl Settings {
                 cx,
             ));
         }
-        #[cfg(capture)]
+        #[cfg(camera)]
         {
             if self.cameras.is_none() {
                 self.cameras = Some(Vec::new());
@@ -657,7 +657,7 @@ impl Settings {
     fn stop_previews(&mut self) {
         self.meter = None;
         self.loopback = None;
-        #[cfg(capture)]
+        #[cfg(camera)]
         {
             self.camera = None;
         }
@@ -737,7 +737,7 @@ impl Settings {
                     ),
             )
             .children(self.camera_card(prefs, palette, cx))
-            // A phone sends no video yet.
+            // A phone sends its camera, never its screen.
             .when(cfg!(desktop), |d| d.child(
                 card(palette)
                     .child(field(palette, "screen sharing", Some("resolution and frame rate when you share your screen.")))
@@ -780,7 +780,8 @@ impl Settings {
                                     })),
                             ),
                     ),
-            ).child(self.encoding_card(prefs, palette, in_call, cx)))
+            ))
+            .child(self.encoding_card(prefs, palette, in_call, cx))
             // Nor a key to hold.
             .when(cfg!(desktop), |d| d.child(
                 card(palette)
@@ -1065,7 +1066,7 @@ impl Settings {
     }
 
     /// The camera picker, with what the chosen camera sees.
-    #[cfg(capture)]
+    #[cfg(camera)]
     fn camera_card(&mut self, prefs: &Prefs, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let cameras = self.cameras.clone().unwrap_or_default();
         let picture: AnyElement = match crate::camera::allowed() {
@@ -1126,7 +1127,7 @@ impl Settings {
         )
     }
 
-    #[cfg(not(capture))]
+    #[cfg(not(camera))]
     fn camera_card(&mut self, _prefs: &Prefs, _palette: &Palette, _cx: &mut Context<Self>) -> Option<AnyElement> {
         None
     }
@@ -1491,13 +1492,13 @@ impl Settings {
 }
 
 /// The camera preview's size: 16:9.
-#[cfg(capture)]
+#[cfg(camera)]
 const PREVIEW_W: f32 = 320.;
-#[cfg(capture)]
+#[cfg(camera)]
 const PREVIEW_H: f32 = 180.;
 
 /// What the camera sees, as a mirror shows it, filling the preview.
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 fn preview_picture(camera: &mut crate::camera::Camera, _cx: &mut gpui::App) -> Option<AnyElement> {
     let frame = camera.mirrored_frame()?;
     Some(gpui::surface(frame).w(zpx(PREVIEW_W)).h(zpx(PREVIEW_H)).object_fit(gpui::ObjectFit::Cover).into_any_element())
@@ -1512,7 +1513,7 @@ fn preview_picture(camera: &mut crate::camera::Camera, cx: &mut gpui::App) -> Op
 }
 
 /// A quiet line in the preview's place.
-#[cfg(capture)]
+#[cfg(camera)]
 fn message(palette: &Palette, text: &str) -> AnyElement {
     div().p_4().text_xs().text_center().text_color(palette.text_tertiary).child(text.to_owned()).into_any_element()
 }

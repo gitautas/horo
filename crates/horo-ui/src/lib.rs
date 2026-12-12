@@ -9,7 +9,7 @@ use gpui::{Bounds, TitlebarOptions, WindowBounds, px, size};
 
 pub mod alerts;
 pub mod backend;
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 pub mod camera;
 #[cfg(target_os = "linux")]
 #[path = "camera_linux.rs"]
@@ -30,7 +30,7 @@ pub mod resume;
 pub mod presence;
 pub mod rich;
 pub mod rooms;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(apple))]
 pub mod picture;
 #[cfg(target_os = "linux")]
 pub mod pw_video;
@@ -51,7 +51,7 @@ pub mod updater;
 #[path = "updater_mobile.rs"]
 pub mod updater;
 pub mod verify;
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 pub mod video;
 pub mod views;
 
@@ -142,7 +142,7 @@ macro_rules! own_icons {
 const OWN_ICONS: &[(&str, &[u8])] = own_icons![
     "phone", "phone-off", "phone-incoming", "phone-call", "mic-off", "headphones", "compass", "shield-check", "bell-off",
     "video", "lock", "funnel", "circle-plus", "smile", "send", "shield-alert", "badge-check", "badge-question-mark", "lock-open",
-    "hand", "cat", "hamburger", "plane", "trophy", "lightbulb", "flag", "search", "orbit", "users", "sticker", "messages-square", "pencil", "reply", "trash", "music", "video-off", "mail", "sparkles", "ticket", "screen-share", "screen-share-off", "headphone-off", "maximize-2", "minimize-2", "volume-2",
+    "hand", "cat", "hamburger", "plane", "trophy", "lightbulb", "flag", "search", "orbit", "users", "sticker", "messages-square", "pencil", "reply", "trash", "music", "video-off", "mail", "sparkles", "ticket", "screen-share", "screen-share-off", "headphone-off", "maximize-2", "minimize-2", "volume-2", "switch-camera",
 ];
 
 /// The horo wordmark, drawn in the rail.

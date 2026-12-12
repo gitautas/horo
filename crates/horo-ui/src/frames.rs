@@ -8,7 +8,7 @@
 //! on the main thread turns pokes into a notify of [`Clock`], at most once
 //! every [`MIN_GAP`], and the views that show video observe it.
 //!
-//! On macOS each remote picture is also made into the buffer gpui draws on
+//! On macOS and iOS each remote picture is also made into the buffer gpui draws on
 //! the thread that decoded it ([`prepare`]), so the main thread only hands
 //! it to the GPU.
 
@@ -65,22 +65,22 @@ pub fn observe<V: 'static>(cx: &mut Context<V>, shows_video: impl Fn(&V, &App) -
 
 /// A picture made into a buffer gpui's `surface` draws, shared with the
 /// main thread. A pixel buffer isn't written once it's handed over.
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 pub struct Surface(pub objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>);
 // SAFETY: see above; CoreVideo buffers are reference counted atomically.
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 unsafe impl Send for Surface {}
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 unsafe impl Sync for Surface {}
 
-#[cfg(target_os = "macos")]
+#[cfg(apple)]
 fn prepare(_identity: &str, frame: &horo_rtc::video::Frame) -> Option<horo_rtc::call::Display> {
     let buffer = crate::video::pixel_buffer(frame)?;
     Some(std::sync::Arc::new(Surface(buffer)))
 }
 
 /// Elsewhere pictures become images on the main thread, as before.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(apple))]
 fn prepare(_identity: &str, _frame: &horo_rtc::video::Frame) -> Option<horo_rtc::call::Display> {
     None
 }

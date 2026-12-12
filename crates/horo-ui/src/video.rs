@@ -1,16 +1,16 @@
-//! Video played inside the window, on macOS: AVFoundation's `AVPlayer`
+//! Video played inside the window, on macOS and iOS: AVFoundation's `AVPlayer`
 //! decodes the file and plays its sound; an `AVPlayerItemVideoOutput` hands
 //! over each frame as a `CVPixelBuffer`, in the one format gpui's `surface`
 //! element draws (bi-planar 4:2:0, full range, Metal-compatible).
 //!
-//! Everything here runs on the main thread, as AppKit and gpui's views do.
+//! Everything here runs on the main thread, as AppKit, UIKit and gpui's views do.
 //! The view asks [`VideoPlayer::frame`] for the frame due now on every
 //! redraw, and asks for another redraw while the video plays.
 
 use std::path::Path;
 
 use objc2::{AnyThread, MainThreadMarker, rc::Retained, runtime::AnyObject};
-use objc2_av_foundation::{AVPlayer, AVPlayerActionAtItemEnd, AVPlayerItem, AVPlayerItemVideoOutput};
+use objc2_av_foundation::{AVMediaTypeVideo, AVPlayer, AVPlayerActionAtItemEnd, AVPlayerItem, AVPlayerItemVideoOutput, AVVideoComposition};
 use objc2_core_foundation::{CFRetained, CFString};
 use objc2_core_media::CMTime;
 use objc2_core_video::{CVPixelBuffer, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange};
@@ -24,6 +24,9 @@ pub struct VideoPlayer {
     output: Option<Retained<AVPlayerItemVideoOutput>>,
     /// The last frame, kept for redraws between new ones and while paused.
     frame: Option<CFRetained<CVPixelBuffer>>,
+    /// Keeps the sound coming with the ring switch on silent.
+    #[cfg(target_os = "ios")]
+    _sound: horo_rtc::devices::Listening,
 }
 
 /// A CoreFoundation string as the Foundation one it's toll-free bridged to.
@@ -38,6 +41,8 @@ impl VideoPlayer {
     pub fn open(path: &Path, video: bool) -> Option<VideoPlayer> {
         let mtm = MainThreadMarker::new()?;
         let url = NSURL::from_file_path(path)?;
+        #[cfg(target_os = "ios")]
+        let sound = horo_rtc::devices::Listening::claim();
         // SAFETY: AVFoundation calls with valid, retained arguments, on the
         // main thread (`mtm`).
         unsafe {
@@ -51,13 +56,21 @@ impl VideoPlayer {
                 );
                 let output = AVPlayerItemVideoOutput::initWithPixelBufferAttributes(AVPlayerItemVideoOutput::alloc(), Some(&attributes));
                 item.addOutput(&output);
+                upright(&item);
                 output
             });
             let player = AVPlayer::playerWithPlayerItem(Some(&item), mtm);
             // Stay on the last frame at the end rather than going blank.
             player.setActionAtItemEnd(AVPlayerActionAtItemEnd::Pause);
             player.play();
-            Some(VideoPlayer { player, item, output, frame: None })
+            Some(VideoPlayer {
+                player,
+                item,
+                output,
+                frame: None,
+                #[cfg(target_os = "ios")]
+                _sound: sound,
+            })
         }
     }
 
@@ -77,6 +90,13 @@ impl VideoPlayer {
             }
         }
         self.frame.clone()
+    }
+
+    /// Whether the system can't play the file at all.
+    #[cfg(target_os = "ios")]
+    pub fn failed(&self) -> bool {
+        // SAFETY: a plain query.
+        unsafe { self.item.status() == objc2_av_foundation::AVPlayerItemStatus::Failed }
     }
 
     pub fn is_playing(&self) -> bool {
@@ -121,6 +141,24 @@ impl VideoPlayer {
         if length > 0. {
             // SAFETY: a plain call on the item.
             unsafe { self.player.seekToTime(CMTime::with_seconds(length * fraction.clamp(0., 1.), 600)) };
+        }
+    }
+}
+
+/// Have a video filmed on its side play upright. Phones record portrait as
+/// landscape plus a note to turn it, which a video output's frames ignore;
+/// a composition made from the file applies it.
+#[allow(deprecated)]
+fn upright(item: &AVPlayerItem) {
+    // SAFETY: plain queries on a local file, whose tracks are read on the
+    // spot, and a composition made from that same file.
+    unsafe {
+        let asset = item.asset();
+        let Some(kind) = AVMediaTypeVideo else { return };
+        let Some(track) = asset.tracksWithMediaType(kind).firstObject() else { return };
+        let turn = track.preferredTransform();
+        if (turn.a, turn.b, turn.c, turn.d) != (1., 0., 0., 1.) {
+            item.setVideoComposition(Some(&AVVideoComposition::videoCompositionWithPropertiesOfAsset(&asset)));
         }
     }
 }

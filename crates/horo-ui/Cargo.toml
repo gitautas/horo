@@ -43,10 +43,11 @@ semver = "1"
 # notification service.
 notify-rust = "4.18"
 
-# Video played in the timeline: AVFoundation decodes it and plays its
-# sound; its frames come back as CVPixelBuffers, which gpui draws with its
-# `surface` element. macOS only, as that element is.
-[target.'cfg(target_os = "macos")'.dependencies]
+# Video played in the timeline, and the camera: AVFoundation decodes the
+# one (and plays its sound) and captures the other; the frames come as
+# CVPixelBuffers, which gpui draws with its `surface` element, on macOS and
+# iOS alike.
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-core-foundation = "0.3"
@@ -55,6 +56,8 @@ objc2-core-media = "0.3"
 objc2-av-foundation = { version = "0.3", features = ["objc2-core-media", "objc2-core-video", "block2", "dispatch2"] }
 block2 = "0.6"
 dispatch2 = "0.3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
 # Banners that open their room when clicked.
 objc2-user-notifications = { version = "0.3", features = ["block2"] }
 # Screen sharing.

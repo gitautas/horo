@@ -1,4 +1,4 @@
-//! The camera, on macOS: an `AVCaptureSession` from the chosen camera
+//! The camera, on macOS and iOS: an `AVCaptureSession` from the chosen camera
 //! into an `AVCaptureVideoDataOutput`, which hands each frame to a small
 //! Objective-C delegate on its own queue. The newest frame is kept for the
 //! view to pick up on its next redraw.
@@ -8,8 +8,8 @@
 //! preview is stretched to the full range gpui's `surface` draws, in the
 //! same pass that mirrors it.
 //!
-//! For now it's the settings preview; video calls will take frames from
-//! the same place.
+//! On a phone the pictures also follow how it's held: the capture turns
+//! them upright itself, told which way that is from time to time.
 
 use std::sync::{Arc, Mutex};
 
@@ -17,9 +17,11 @@ use dispatch2::DispatchQueue;
 use objc2::{AnyThread, DefinedClass, define_class, msg_send, rc::Retained, runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject}};
 use objc2_av_foundation::{
     AVAuthorizationStatus, AVCaptureConnection, AVCaptureDevice, AVCaptureDeviceDiscoverySession, AVCaptureDeviceInput, AVCaptureDevicePosition,
-    AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureSessionPreset1280x720, AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeExternal, AVCaptureOutput, AVCaptureSession,
+    AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureSessionPreset1280x720, AVCaptureOutput, AVCaptureSession,
     AVCaptureVideoDataOutput, AVCaptureVideoDataOutputSampleBufferDelegate, AVMediaTypeVideo,
 };
+#[cfg(target_os = "macos")]
+use objc2_av_foundation::{AVCaptureDeviceTypeContinuityCamera, AVCaptureDeviceTypeExternal};
 use objc2_core_foundation::{CFRetained, CFString};
 use objc2_core_media::CMSampleBuffer;
 use objc2_core_video::{CVPixelBuffer, kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange};
@@ -50,6 +52,9 @@ pub type OnFrame = Box<dyn Fn(&CVPixelBuffer) + Send + Sync>;
 struct SinkState {
     latest: Latest,
     on_frame: Option<OnFrame>,
+    /// Pictures so far, to look at how the phone is held every few.
+    #[cfg(target_os = "ios")]
+    count: std::sync::atomic::AtomicU32,
 }
 
 define_class!(
@@ -63,6 +68,10 @@ define_class!(
     unsafe impl AVCaptureVideoDataOutputSampleBufferDelegate for Sink {
         #[unsafe(method(captureOutput:didOutputSampleBuffer:fromConnection:))]
         fn did_output(&self, _output: &AVCaptureOutput, sample: &CMSampleBuffer, _connection: &AVCaptureConnection) {
+            #[cfg(target_os = "ios")]
+            if self.ivars().count.fetch_add(1, std::sync::atomic::Ordering::Relaxed).is_multiple_of(held::EVERY) {
+                held::follow(_connection);
+            }
             // SAFETY: a plain accessor on the buffer we were handed.
             let Some(image) = (unsafe { sample.image_buffer() }) else { return };
             if let Some(on_frame) = &self.ivars().on_frame {
@@ -78,7 +87,12 @@ define_class!(
 
 impl Sink {
     fn new(latest: Latest, on_frame: Option<OnFrame>) -> Retained<Sink> {
-        let this = Sink::alloc().set_ivars(SinkState { latest, on_frame });
+        let this = Sink::alloc().set_ivars(SinkState {
+            latest,
+            on_frame,
+            #[cfg(target_os = "ios")]
+            count: Default::default(),
+        });
         // SAFETY: NSObject's init, on a freshly allocated object.
         unsafe { msg_send![super(this), init] }
     }
@@ -92,16 +106,34 @@ fn ns(key: &CFString) -> &NSString {
 fn discovery() -> Retained<AVCaptureDeviceDiscoverySession> {
     // SAFETY: framework constants and a class method with valid arguments.
     unsafe {
+        #[cfg(target_os = "macos")]
         let types = NSArray::from_slice(&[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal, AVCaptureDeviceTypeContinuityCamera]);
+        // The front and the back one. (The other two kinds are newer than
+        // the oldest iOS horo runs on.)
+        #[cfg(target_os = "ios")]
+        let types = NSArray::from_slice(&[AVCaptureDeviceTypeBuiltInWideAngleCamera]);
         AVCaptureDeviceDiscoverySession::discoverySessionWithDeviceTypes_mediaType_position(&types, AVMediaTypeVideo, AVCaptureDevicePosition::Unspecified)
     }
 }
 
-/// The cameras plugged in now, the system's preferred one first.
+/// The camera used when none is chosen.
+fn default_device() -> Option<Retained<AVCaptureDevice>> {
+    // SAFETY: class methods with valid arguments.
+    unsafe {
+        // iOS prefers the back camera, and a call wants the one facing you.
+        #[cfg(target_os = "ios")]
+        if let Some(front) = AVCaptureDevice::defaultDeviceWithDeviceType_mediaType_position(AVCaptureDeviceTypeBuiltInWideAngleCamera, AVMediaTypeVideo, AVCaptureDevicePosition::Front) {
+            return Some(front);
+        }
+        AVMediaTypeVideo.and_then(|v| AVCaptureDevice::defaultDeviceWithMediaType(v))
+    }
+}
+
+/// The cameras plugged in now.
 pub fn cameras() -> Vec<CameraInfo> {
     // SAFETY: plain queries.
     unsafe {
-        let default = AVMediaTypeVideo.and_then(|v| AVCaptureDevice::defaultDeviceWithMediaType(v)).map(|d| d.uniqueID().to_string());
+        let default = default_device().map(|d| d.uniqueID().to_string());
         discovery()
             .devices()
             .iter()
@@ -133,6 +165,82 @@ pub fn ask(done: impl Fn(bool) + 'static) {
     unsafe { AVCaptureDevice::requestAccessForMediaType_completionHandler(video, &block) };
 }
 
+/// Wait until the user has said whether horo may use the camera, asking if
+/// nobody has. iOS opens it either way, and sends black until they answer.
+#[cfg(target_os = "ios")]
+fn permitted() -> Result<(), String> {
+    let allowed = allowed().unwrap_or_else(|| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        ask(move |allowed| {
+            let _ = tx.send(allowed);
+        });
+        rx.recv().unwrap_or(false)
+    });
+    if allowed { Ok(()) } else { Err("horo isn't allowed to use it. turn it on in settings › privacy & security › camera.".into()) }
+}
+
+/// Which way up the phone's pictures are.
+#[cfg(target_os = "ios")]
+#[allow(deprecated)] // What replaces it is from iOS 17; horo runs on 15.
+mod held {
+    use dispatch2::DispatchQueue;
+    use objc2::{class, msg_send, rc::Retained, runtime::AnyObject, runtime::Bool};
+    use objc2_av_foundation::{AVCaptureConnection, AVCaptureVideoOrientation};
+
+    /// How many pictures between looks: about three looks a second.
+    pub const EVERY: u32 = 10;
+
+    struct Connection(Retained<AVCaptureConnection>);
+    // SAFETY: a capture connection may be adjusted from any thread while its
+    // session runs; it's only carried to the main one.
+    unsafe impl Send for Connection {}
+
+    /// Turn `connection`'s pictures the way the app's window is turned.
+    /// UIKit only says on the main thread, so it's done there, soon.
+    pub fn follow(connection: &AVCaptureConnection) {
+        use objc2::Message;
+        let connection = Connection(connection.retain());
+        DispatchQueue::main().exec_async(move || {
+            let connection = connection;
+            if let Some(orientation) = window() {
+                turn(&connection.0, orientation);
+            }
+        });
+    }
+
+    /// Upright, held the usual way.
+    pub const PORTRAIT: AVCaptureVideoOrientation = AVCaptureVideoOrientation::Portrait;
+
+    pub fn turn(connection: &AVCaptureConnection, orientation: AVCaptureVideoOrientation) {
+        // SAFETY: plain accessors; the orientation is only set where it can be.
+        unsafe {
+            if connection.isVideoOrientationSupported() && connection.videoOrientation() != orientation {
+                connection.setVideoOrientation(orientation);
+            }
+        }
+    }
+
+    /// How the app's window is turned, on the main thread.
+    fn window() -> Option<AVCaptureVideoOrientation> {
+        // SAFETY: UIKit's own accessors on the main thread; only a window
+        // scene is asked for its orientation.
+        let orientation: isize = unsafe {
+            let app: Option<Retained<AnyObject>> = msg_send![class!(UIApplication), sharedApplication];
+            let scenes: Retained<AnyObject> = msg_send![&*app?, connectedScenes];
+            let scene: Option<Retained<AnyObject>> = msg_send![&*scenes, anyObject];
+            let scene = scene?;
+            let windowed: Bool = msg_send![&*scene, isKindOfClass: class!(UIWindowScene)];
+            if !windowed.as_bool() {
+                return None;
+            }
+            msg_send![&*scene, interfaceOrientation]
+        };
+        // UIInterfaceOrientation and AVCaptureVideoOrientation number the
+        // four ways up alike; 0 is "unknown".
+        (1..=4).contains(&orientation).then_some(AVCaptureVideoOrientation(orientation))
+    }
+}
+
 /// A camera, running.
 pub struct Camera {
     session: Retained<AVCaptureSession>,
@@ -144,6 +252,9 @@ pub struct Camera {
     mirrored: Option<CFRetained<CVPixelBuffer>>,
     /// Where `mirrored` buffers come from.
     pool: Option<crate::video::BufferPool>,
+    /// It faces away from you (a phone's back camera): shown as it is, not
+    /// as a mirror would.
+    faces_away: bool,
 }
 
 // SAFETY: a capture session may be configured and stopped from any thread
@@ -161,16 +272,21 @@ impl Camera {
 
     /// As [`Camera::start`], with `on_frame` hearing every picture.
     pub fn start_with(id: Option<&str>, on_frame: Option<OnFrame>) -> Result<Camera, String> {
+        #[cfg(target_os = "ios")]
+        permitted()?;
         // SAFETY: AVFoundation calls with valid, retained arguments.
         unsafe {
             let devices = discovery().devices();
             let device = id
                 .and_then(|id| devices.iter().find(|d| d.uniqueID().to_string() == id))
-                .or_else(|| AVMediaTypeVideo.and_then(|v| AVCaptureDevice::defaultDeviceWithMediaType(v)))
+                .or_else(default_device)
                 .or_else(|| devices.iter().next())
                 .ok_or("no camera found")?;
             let input = AVCaptureDeviceInput::deviceInputWithDevice_error(&device).map_err(|e| e.localizedDescription().to_string())?;
             let session = AVCaptureSession::new();
+            // The call set the audio session up as it needs it.
+            #[cfg(target_os = "ios")]
+            session.setAutomaticallyConfiguresApplicationAudioSession(false);
             if !session.canAddInput(&input) {
                 return Err("the camera is busy".into());
             }
@@ -197,8 +313,14 @@ impl Camera {
                 return Err("the camera can't be read".into());
             }
             session.addOutput(&output);
+            // Upright from the first picture, held the usual way.
+            #[cfg(target_os = "ios")]
+            if let Some(connection) = AVMediaTypeVideo.and_then(|v| output.connectionWithMediaType(v)) {
+                held::turn(&connection, held::PORTRAIT);
+            }
             session.startRunning();
-            Ok(Camera { session, latest, _sink: sink, frame: None, mirrored: None, pool: None })
+            let faces_away = device.position() == AVCaptureDevicePosition::Back;
+            Ok(Camera { session, latest, _sink: sink, frame: None, mirrored: None, pool: None, faces_away })
         }
     }
 
@@ -214,11 +336,12 @@ impl Camera {
     }
 
     /// The newest frame as a mirror shows it: how people expect to see
-    /// themselves (what's sent stays the right way round).
+    /// themselves (what's sent stays the right way round). A camera facing
+    /// away shows what's there, unflipped.
     pub fn mirrored_frame(&mut self) -> Option<CFRetained<CVPixelBuffer>> {
         let frame = self.frame()?;
         if self.mirrored.is_none() {
-            self.mirrored = mirror(&frame, &mut self.pool);
+            self.mirrored = full_range(&frame, !self.faces_away, &mut self.pool);
         }
         self.mirrored.clone().or(Some(frame))
     }
@@ -289,10 +412,10 @@ pub fn to_i420(buffer: &CVPixelBuffer) -> Option<horo_rtc::video::Frame> {
     Some(horo_rtc::video::Frame { width: w as u32, height: h as u32, data })
 }
 
-/// A camera picture (bi-planar 4:2:0) flipped left to right, in the full
+/// A camera picture (bi-planar 4:2:0), flipped left to right if `flip`, in the full
 /// range gpui's `surface` draws (stretched out from the video range in the
 /// same pass, if it's in that).
-fn mirror(source: &CVPixelBuffer, pool: &mut Option<crate::video::BufferPool>) -> Option<CFRetained<CVPixelBuffer>> {
+fn full_range(source: &CVPixelBuffer, flip: bool, pool: &mut Option<crate::video::BufferPool>) -> Option<CFRetained<CVPixelBuffer>> {
     use objc2_core_video::{
         CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane, CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
         CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
@@ -329,13 +452,15 @@ fn mirror(source: &CVPixelBuffer, pool: &mut Option<crate::video::BufferPool>) -
                 if plane == 0 {
                     let src = std::slice::from_raw_parts(from.add(row * from_stride), pw);
                     let dst = std::slice::from_raw_parts_mut(to.add(row * to_stride), pw);
-                    for (out, &value) in dst.iter_mut().zip(src.iter().rev()) {
-                        *out = luma[value as usize];
+                    for (i, out) in dst.iter_mut().enumerate() {
+                        *out = luma[src[if flip { pw - 1 - i } else { i }] as usize];
                     }
                 } else {
                     let src = std::slice::from_raw_parts(from.add(row * from_stride), pw * 2);
                     let dst = std::slice::from_raw_parts_mut(to.add(row * to_stride), pw * 2);
-                    for (out, pair) in dst.as_chunks_mut::<2>().0.iter_mut().zip(src.as_chunks::<2>().0.iter().rev()) {
+                    let src = src.as_chunks::<2>().0;
+                    for (i, out) in dst.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        let pair = src[if flip { pw - 1 - i } else { i }];
                         out[0] = chroma[pair[0] as usize];
                         out[1] = chroma[pair[1] as usize];
                     }

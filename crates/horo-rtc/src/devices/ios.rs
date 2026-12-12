@@ -66,7 +66,7 @@ use objc2_audio_toolbox::{
     kAudioUnitScope_Input, kAudioUnitScope_Output, kAudioUnitSubType_VoiceProcessingIO, kAudioUnitType_Output,
 };
 use objc2_avf_audio::{
-    AVAudioSession, AVAudioSessionCategoryOptions, AVAudioSessionCategoryPlayAndRecord, AVAudioSessionInterruptionNotification,
+    AVAudioSession, AVAudioSessionCategoryOptions, AVAudioSessionCategoryPlayAndRecord, AVAudioSessionCategoryPlayback, AVAudioSessionInterruptionNotification,
     AVAudioSessionInterruptionType, AVAudioSessionInterruptionTypeKey, AVAudioSessionMediaServicesWereResetNotification,
     AVAudioSessionModeDefault, AVAudioSessionModeVoiceChat, AVAudioSessionRecordPermission, AVAudioSessionRouteChangeNotification,
     AVAudioSessionSetActiveOptions,
@@ -155,15 +155,17 @@ impl Duplex {
     }
 }
 
-/// How many calls and microphones have the app's one audio session in use.
+/// How many calls, microphones and players have the app's one audio session in use.
 /// A call's setup suits a microphone too, so a microphone leaves it be, and
 /// only the last of them gives the session back.
 struct Users {
     calls: usize,
     microphones: usize,
+    /// Videos and sounds open in a message.
+    listening: usize,
 }
 
-static USERS: Mutex<Users> = Mutex::new(Users { calls: 0, microphones: 0 });
+static USERS: Mutex<Users> = Mutex::new(Users { calls: 0, microphones: 0, listening: 0 });
 
 fn users() -> MutexGuard<'static, Users> {
     USERS.lock().unwrap_or_else(|e| e.into_inner())
@@ -174,7 +176,7 @@ fn users() -> MutexGuard<'static, Users> {
 fn release_session() {
     std::thread::spawn(|| {
         let users = users();
-        if users.calls == 0 && users.microphones == 0 {
+        if users.calls == 0 && users.microphones == 0 && users.listening == 0 {
             deactivate_session();
         }
     });
@@ -235,6 +237,34 @@ impl Microphone {
 impl Drop for Microphone {
     fn drop(&mut self) {
         users().microphones -= 1;
+        release_session();
+    }
+}
+
+/// A hold on the session for a video or a sound played from a message, so
+/// it's heard with the ring switch on silent, as any player's is.
+pub struct Listening(());
+
+impl Listening {
+    pub fn claim() -> Listening {
+        let mut users = users();
+        users.listening += 1;
+        // A call's or a microphone's setup plays sound too: leave it be.
+        // The player makes the session active itself when it starts.
+        if users.calls == 0
+            && users.microphones == 0
+            && let Some(category) = unsafe { AVAudioSessionCategoryPlayback }
+            && let Err(e) = unsafe { AVAudioSession::sharedInstance().setCategory_error(category) }
+        {
+            tracing::warn!("audio session category: {}", e.localizedDescription());
+        }
+        Listening(())
+    }
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        users().listening -= 1;
         release_session();
     }
 }
