@@ -295,11 +295,70 @@ jobs:
           retention-days: 1        # artifact storage is billed
           path: dist-release/*
 
+  # The iPhone and iPad app, as an .ipa for sideloading. It carries only an
+  # ad-hoc signature: there's no paid Apple account behind horo, so there is
+  # no Ad Hoc or App Store profile to sign it with. AltStore, SideStore or
+  # Sideloadly re-sign it with the installer's own Apple ID. Not in
+  # latest.json: iOS can't update an app from inside it.
+  ios:
+    name: build (ios)
+    needs: create-release
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    permissions:
+      contents: write
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        # horo-rtc builds libvpx from third_party/libvpx.
+        with:
+          ref: ${{ env.SHA }}
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: ios
+          save-if: true
+
+      - uses: ./.github/actions/build-deps
+
+      - name: Build
+        env:
+          RELEASE: '1'
+        run: apps/ios/ios/build.sh ipa
+
+      - name: Collect the .ipa
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --format-version 1 --no-deps | jq -r '.packages[] | select(.name == "horo-ios") | .version')"
+          mkdir -p dist-release
+          cp target/aarch64-apple-ios/horo.ipa "dist-release/horo_${version}_ios.ipa"
+          ls -la dist-release
+
+      - name: Attach to the release
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${TAG}" dist-release/* --clobber
+
+      - name: Upload the .ipa as a run artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: horo-ios
+          if-no-files-found: error
+          retention-days: 1        # artifact storage is billed
+          path: dist-release/*
+
   publish:
-    needs: [create-release, build]
+    needs: [create-release, build, ios]
     if: ${{ !cancelled() && github.event_name == 'workflow_run'
             && needs.create-release.result == 'success'
-            && needs.build.result == 'success' }}
+            && needs.build.result == 'success'
+            && needs.ios.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -320,7 +379,7 @@ jobs:
                       '_aarch64\.app\.tar\.gz$' '_x86_64\.app\.tar\.gz$' \
                       '_amd64\.deb$' '_arm64\.deb$' \
                       '_(amd64|x86_64)\.AppImage$' '_(arm64|aarch64)\.AppImage$' \
-                      '_x64-setup\.exe$'; do
+                      '_x64-setup\.exe$' '_ios\.ipa$'; do
             if ! grep -qiE -- "${want}" assets.txt; then
               echo "::error::No release asset matched /${want}/"
               missing=1

@@ -1,9 +1,16 @@
 #!/usr/bin/env bash
-# Build horo for iOS as an .app.
+# Build horo for iOS as an .app (and, for the iPhone, an .ipa beside it).
 #
 #   apps/ios/ios/build.sh sim       # simulator, ad-hoc signed
 #   apps/ios/ios/build.sh device    # iPhone, signed for development
+#   apps/ios/ios/build.sh ipa       # iPhone, unsigned, for sideloading
 #   RELEASE=1 apps/ios/ios/build.sh device
+#
+# `device` and `ipa` also zip the .app into target/aarch64-apple-ios/horo.ipa
+# (its path goes to stderr; stdout is still just the .app's).
+# The `ipa` one is what releases ship: it carries only an ad-hoc signature,
+# so it installs through a tool that re-signs it with the installer's own
+# Apple ID (AltStore, SideStore, Sideloadly), not straight onto a phone.
 #
 # The Rust binary is the app's executable; there's no Xcode project. A device
 # build needs a development provisioning profile for lt.uwu.uwum
@@ -17,8 +24,8 @@ root="$(cd "$here/../../.." && pwd)"
 kind="${1:-sim}"
 case "$kind" in
   sim) target=aarch64-apple-ios-sim ;;
-  device) target=aarch64-apple-ios ;;
-  *) echo "usage: $0 sim|device" >&2; exit 2 ;;
+  device | ipa) target=aarch64-apple-ios ;;
+  *) echo "usage: $0 sim|device|ipa" >&2; exit 2 ;;
 esac
 
 cd "$root"
@@ -39,7 +46,7 @@ version="$(cargo metadata --no-deps --format-version 1 | python3 -c 'import json
 plutil -replace CFBundleShortVersionString -string "$version" "$app/Info.plist"
 plutil -replace CFBundleVersion -string "$version" "$app/Info.plist"
 
-if [ "$kind" = sim ]; then
+if [ "$kind" != device ]; then
   codesign --force --sign - "$app"
 else
   profile="${HORO_IOS_PROFILE:-}"
@@ -56,4 +63,19 @@ else
   plutil -extract Entitlements xml1 -o "$app/../entitlements.plist" "$app/../profile.plist"
   codesign --force --sign "$identity" --entitlements "$app/../entitlements.plist" "$app"
 fi
+
+if [ "$kind" = sim ]; then
+  echo "$app"
+  exit 0
+fi
+
+# An .ipa is the .app under Payload/, zipped.
+ipa="$root/target/$target/horo.ipa"
+payload="$(mktemp -d)"
+trap 'rm -rf "$payload"' EXIT
+mkdir "$payload/Payload"
+cp -R "$app" "$payload/Payload/"
+rm -f "$ipa"
+(cd "$payload" && zip -qry "$ipa" Payload)
+echo "$ipa" >&2
 echo "$app"

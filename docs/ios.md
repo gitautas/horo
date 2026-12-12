@@ -37,6 +37,19 @@ Settings → General → VPN & Device Management.
 `HORO_IOS_PROFILE` and `HORO_IOS_IDENTITY` override the profile and signing
 identity `build.sh device` picks.
 
+## .ipa
+
+`build.sh device` also writes `target/aarch64-apple-ios/horo.ipa`, signed like
+the `.app`, so it installs only on phones in its profile and stops opening when
+the profile expires.
+
+`build.sh ipa` builds the same app with only an ad-hoc signature, for
+sideloading: AltStore, SideStore or Sideloadly re-sign it with the installer's
+own Apple ID (a free one works, and AltStore and SideStore refresh it before
+the 7 days run out). Each release attaches one as `horo_<version>_ios.ipa`
+(the `ios` job in `release.yml`). It isn't in `latest.json`: the iOS app
+doesn't update itself, the sideloading tool installs the new `.ipa` over it.
+
 ## Logs
 
 The app logs to stderr and to `Library/Application Support/lt.uwu.uwum/horo.log`

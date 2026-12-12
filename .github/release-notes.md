@@ -34,7 +34,9 @@ Installed apps on macOS, Windows, and Linux (AppImage and `.deb`, via `pkexec`)
 update themselves: they check on launch and install minisign-verified releases
 in-app.
 
-This release is **desktop only** (macOS, Windows, Linux).
+The iPhone and iPad app doesn't update itself: install the new `.ipa` over the
+old one the same way you installed it (see below). Your account and messages
+stay.
 
 ## Installing
 
@@ -56,6 +58,16 @@ SmartScreen will show "Windows protected your PC". Click **More info → Run any
 The `-setup.exe` (NSIS) installer installs per-user into `%LOCALAPPDATA%\horo`
 and needs no admin rights. On Windows-on-ARM devices, use the x64 build — it
 runs under emulation.
+
+### iPhone and iPad — `_ios.ipa` (iOS 15+)
+
+The `.ipa` isn't signed for any device, so it installs through a sideloading
+tool that signs it with your own Apple ID (a free one works):
+[AltStore](https://altstore.io), [SideStore](https://sidestore.io) or
+[Sideloadly](https://sideloadly.io). Open the `.ipa` with the tool, then on
+the phone allow the developer under **Settings → General → VPN & Device
+Management**. With a free Apple ID the app stops opening after 7 days unless
+the tool refreshes it (AltStore and SideStore do this in the background).
 
 ### Linux — `.deb` / `.AppImage` (x86_64 `amd64` and arm64 `aarch64`)
 
