@@ -1173,8 +1173,8 @@ impl Settings {
             (UpdateState::Failed(e), _) => (format!("couldn't look for a new version: {e}"), true),
             _ => ("checked automatically every hour".to_owned(), false),
         };
-        let action = match offer {
-            Some((_, button)) => button,
+        let action = match offer.and_then(|(_, button)| button) {
+            Some(button) => button,
             None => {
                 let checking = state == UpdateState::Checking;
                 Button::new("update-check")

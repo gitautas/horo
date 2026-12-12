@@ -3399,16 +3399,21 @@ fn update_banner(store: &Entity<Store>, palette: &Palette, cx: &mut gpui::App) -
             .top(zpx(14.))
             .left_0()
             .right_0()
+            // Room at the sides, so on a phone the pill is the screen's
+            // width less a margin rather than wider than it.
+            .px(space(12.))
             .flex()
             .justify_center()
             .child(
                 h_flex()
                     .id("update-banner")
                     .occlude()
+                    .w_full()
                     .max_w(zpx(640.))
-                    .gap(space(12.))
-                    .px(space(16.))
-                    .py(space(10.))
+                    .gap(space(10.))
+                    .pl(space(16.))
+                    .pr(space(6.))
+                    .py(space(8.))
                     .rounded(corner(18.))
                     .bg(palette.raised)
                     .border_1()
@@ -3422,17 +3427,23 @@ fn update_banner(store: &Entity<Store>, palette: &Palette, cx: &mut gpui::App) -
                             .min_w_0()
                             .text_size(text(13.))
                             .line_height(gpui::relative(1.45))
-                            .text_color(palette.text_secondary)
+                            .text_color(palette.text)
                             .child(line),
                     )
-                    .child(div().flex_none().child(action))
+                    .children(action.map(|action| div().flex_none().child(action)))
+                    // A finger-sized target, not just the glyph.
                     .child(
                         div()
                             .id("update-dismiss")
                             .flex_none()
+                            .size(zpx(32.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
                             .cursor_pointer()
-                            .text_size(text(12.))
-                            .text_color(palette.text_tertiary)
+                            .text_size(text(14.))
+                            .text_color(palette.text_secondary)
                             .hover(|d| d.text_color(palette.text))
                             .child("✕")
                             .on_click(move |_, _, cx| dismiss.update(cx, |s, cx| s.dismiss_update(cx))),
@@ -3444,29 +3455,32 @@ fn update_banner(store: &Entity<Store>, palette: &Palette, cx: &mut gpui::App) -
 
 /// What to say about a release on offer, and the button that moves it
 /// along: install → installing… → restart where this install can update
-/// itself ([`crate::updater::installable`]), the release page otherwise.
-pub fn update_offer(state: &crate::store::UpdateState, store: &Entity<Store>, id: &'static str) -> Option<(String, Button)> {
+/// itself ([`crate::updater::installable`]), the release page on a desktop
+/// install that can't, and no button on a phone, whose build only a new
+/// install from the machine that made it can replace.
+pub fn update_offer(state: &crate::store::UpdateState, store: &Entity<Store>, id: &'static str) -> Option<(String, Option<Button>)> {
     use crate::store::UpdateState;
     let release = state.release()?;
     let button = Button::new(SharedString::from(format!("{id}-action"))).small().primary();
     Some(match state {
         UpdateState::Available(_) if crate::updater::installable() => {
             let store = store.clone();
-            (format!("horo {} is ready to install", release.version), button.label("install").on_click(move |_, _, cx| store.update(cx, |s, cx| s.install_update(cx))))
+            (format!("horo {} is ready to install", release.version), Some(button.label("install").on_click(move |_, _, cx| store.update(cx, |s, cx| s.install_update(cx)))))
         }
+        UpdateState::Available(_) if !cfg!(desktop) => (format!("horo {} is out — rebuild and reinstall to update this phone", release.version), None),
         UpdateState::Available(_) => {
             let url = release.url.clone();
             (
                 format!("horo {} is out — this build updates from where you installed it", release.version),
-                button.label("open release").on_click(move |_, _, cx| cx.open_url(&url)),
+                Some(button.label("open release").on_click(move |_, _, cx| cx.open_url(&url))),
             )
         }
-        UpdateState::Installing(_) => (format!("installing horo {}…", release.version), gpui_component::Disableable::disabled(button.label("installing…"), true)),
+        UpdateState::Installing(_) => (format!("installing horo {}…", release.version), Some(gpui_component::Disableable::disabled(button.label("installing…"), true))),
         UpdateState::Installed(_) => {
             let store = store.clone();
             (
                 format!("horo {} is installed — restart to finish", release.version),
-                button.label("restart").on_click(move |_, _, cx| store.update(cx, |s, cx| s.restart_into_update(cx))),
+                Some(button.label("restart").on_click(move |_, _, cx| store.update(cx, |s, cx| s.restart_into_update(cx)))),
             )
         }
         _ => return None,
