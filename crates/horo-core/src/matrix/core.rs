@@ -74,6 +74,10 @@ pub struct MatrixCore {
     pub presence: PresenceHub,
     /// Background tasks owned by this session, aborted on sign-out.
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Every verification request this session has followed, incoming or
+    /// outgoing, so a new one can clear out the stale ones first — see
+    /// `verification::cancel_stale`.
+    pub verifications: Mutex<Vec<matrix_sdk::encryption::verification::VerificationRequest>>,
     pub shutting_down: AtomicBool,
 }
 

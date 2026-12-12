@@ -153,7 +153,10 @@ pub fn banner(store: &Entity<Store>, palette: &Palette, cx: &App) -> Option<AnyE
                     .ghost()
                     .small()
                     .label("later")
-                    .on_click(move |_, _, cx| later.update(cx, |s, cx| s.close_verification(cx)))
+                    // Declines it rather than only hiding it: a request left
+                    // open makes the SDK cancel the next one from that user
+                    // for ten minutes, which is every retry.
+                    .on_click(move |_, _, cx| later.update(cx, |s, cx| s.act_on_verification(VerifyAction::Cancel, cx)))
                     .into_any_element(),
             ],
         ));

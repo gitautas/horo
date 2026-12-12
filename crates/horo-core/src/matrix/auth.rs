@@ -702,6 +702,7 @@ pub async fn bootstrap(
         timelines: Mutex::new(Default::default()),
         presence: Default::default(),
         tasks: Mutex::new(Vec::new()),
+        verifications: Mutex::new(Vec::new()),
         shutting_down: AtomicBool::new(false),
     });
 

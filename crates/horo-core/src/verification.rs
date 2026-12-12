@@ -204,6 +204,11 @@ pub async fn watch_requests(host: Host, core: Arc<MatrixCore>) {
 
 /// Tell the UI about a request, then follow it until it resolves.
 async fn announce(host: Host, core: Arc<MatrixCore>, request: VerificationRequest) {
+    {
+        let mut tracked = core.verifications.lock().await;
+        tracked.retain(|r| !r.is_done() && !r.is_cancelled());
+        tracked.push(request.clone());
+    }
     emit(&host, Event::VerificationRequest(to_dto(&request, &request.state())));
 
     tokio::spawn(async move {
@@ -417,6 +422,38 @@ async fn find_sas(core: &MatrixCore, user_id: &str, flow_id: &str) -> Result<Sas
     }
 }
 
+/// Cancel every unfinished verification we're holding with `user_id`, before
+/// starting a new one with them.
+///
+/// The crypto crate allows one live verification per *user*, not per device:
+/// when a request arrives while another with the same user is still open, it
+/// cancels both, with `m.user` — so the other device reports "your other
+/// device cancelled the verification" and nobody pressed anything. Verifying
+/// our own devices is all one user, so any leftover counts: a request this
+/// device sent a minute ago and nobody answered, an incoming one put off with
+/// "later", a first attempt before a retry. They stay open for ten minutes
+/// until the SDK times them out, and every attempt in that window fails.
+///
+/// Our own leftovers we can close ourselves, before anything new goes out.
+/// The cancel is sent first, so the other device has closed its copy by the
+/// time the new request lands. Each one's outcome is emitted here, before the
+/// new request is announced, so the UI sees the old flow end first and lets
+/// the new one take the dialog.
+async fn cancel_stale(host: &Host, core: &MatrixCore, user_id: &UserId) {
+    let stale: Vec<_> = {
+        let mut tracked = core.verifications.lock().await;
+        tracked.retain(|r| !r.is_done() && !r.is_cancelled());
+        tracked.iter().filter(|r| r.other_user_id() == user_id).cloned().collect()
+    };
+    for request in stale {
+        tracing::info!(flow_id = request.flow_id(), "verification: cancelling a stale request before starting a new one");
+        if let Err(e) = request.cancel().await {
+            tracing::warn!(flow_id = request.flow_id(), "couldn't cancel stale verification: {e}");
+        }
+        emit(host, Event::VerificationRequestUpdate(to_dto(&request, &request.state())));
+    }
+}
+
 /// Ask another device (or user) to verify us.
 pub async fn request(
     host: &Host,
@@ -429,6 +466,7 @@ pub async fn request(
         // Verifying another person happens in the DM you share with them.
         Some(user_id) => {
             let user_id = UserId::parse(&user_id)?;
+            cancel_stale(host, core, &user_id).await;
             let identity = encryption
                 .get_user_identity(&user_id)
                 .await
@@ -439,14 +477,25 @@ pub async fn request(
                 .await
                 .map_err(|e| Error::Other(format!("couldn't start verification: {e}")))?
         }
-        // Verifying ourselves goes to our other devices over to-device.
+        // Verifying ourselves goes to all our other devices over to-device.
+        //
+        // Through our own *identity*, not our own device: a `Device`'s request
+        // goes to that one device, and for `get_own_device()` that is this
+        // one. The request went to ourselves, the SDK drops a request from
+        // itself, and nothing ever showed up anywhere else — while the
+        // unanswered request sat open here and got every incoming verification
+        // cancelled for the next ten minutes (see `cancel_stale`).
         None => {
-            let device = encryption
-                .get_own_device()
+            let user_id = core.own_user_id()?;
+            cancel_stale(host, core, &user_id).await;
+            let identity = encryption
+                .get_user_identity(&user_id)
                 .await
                 .map_err(|e| Error::Other(e.to_string()))?
-                .ok_or_else(|| Error::Other("no local device found".into()))?;
-            device
+                .ok_or_else(|| {
+                    Error::Other("this account has no cross-signing keys yet, so there's nothing to verify against. set up recovery first.".into())
+                })?;
+            identity
                 .request_verification_with_methods(SAS_ONLY.to_vec())
                 .await
                 .map_err(|e| Error::Other(format!("couldn't start verification: {e}")))?
@@ -571,6 +620,7 @@ pub async fn verify_device(host: &Host, core: &Arc<MatrixCore>, device_id: &str)
         .map_err(|e| Error::Other(e.to_string()))?
         .ok_or_else(|| Error::Other("that device is no longer signed in".into()))?;
 
+    cancel_stale(host, core, &user_id).await;
     let request = device
         .request_verification_with_methods(SAS_ONLY.to_vec())
         .await
