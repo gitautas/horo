@@ -132,3 +132,10 @@ Not run: no Android device was connected. Two leads for when one is:
   against the same `gpui-pre` snapshot, which would make it the candidate.
 
 Until that's checked, Android is the open half of the plan's D1 decision.
+
+**Update:** `gpui-pre-mobile` 0.1.0 (Longbridge's) needed seven small fixes to
+move from `gpui-pre` 0.3.5 to horo's 0.3.12 (`apps/android/android/patches/`),
+after which all of horo builds for `aarch64-linux-android` unchanged and
+`apps/android/android/build.sh` packages a sideloadable .apk. It has not yet
+been run on a phone, so none of the eight checks above are answered for
+Android.

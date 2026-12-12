@@ -1,0 +1,125 @@
+gpui-pre-mobile 0.1.0 (built against gpui-pre 0.3.5) moved to gpui-pre 0.3.12:
+the version pins, and the Platform/PlatformDisplay/PlatformWindow/PlatformAtlas
+methods that changed between the two (platform_info, display-change
+callbacks, refresh_interval, AtlasKey by value, optional GPU specs, frame
+request timestamps).
+
+diff --git a/src/android/display.rs b/src/android/display.rs
+index 9a227a1..14fd378 100644
+--- a/src/android/display.rs
++++ b/src/android/display.rs
+@@ -223,6 +223,11 @@ impl fmt::Debug for AndroidDisplay {
+ // ── impl PlatformDisplay ──────────────────────────────────────────────────────
+ 
+ impl PlatformDisplay for AndroidDisplay {
++    fn refresh_interval(&self) -> Option<std::time::Duration> {
++        // Most phones run at 60–120 Hz; gpui only uses this as a hint.
++        gpui::refresh_interval_from_hz(60.0)
++    }
++
+     fn id(&self) -> DisplayId {
+         // Truncate the u64 id to u32 — on Android the pointer-derived id
+         // fits in 32 bits for the lower half, and DisplayId only stores u32.
+diff --git a/src/android/platform.rs b/src/android/platform.rs
+index 1015a01..e4c9731 100644
+--- a/src/android/platform.rs
++++ b/src/android/platform.rs
+@@ -952,6 +952,10 @@ impl AndroidPlatform {
+ // file pickers, etc.) are no-ops or return sensible defaults.
+ 
+ impl Platform for AndroidPlatform {
++    fn platform_info(&self) -> gpui::PlatformInfo {
++        gpui::PlatformInfo { os: gpui::OperatingSystem::Android, target: gpui::PlatformTarget::Native }
++    }
++    fn on_displays_changed(&self, _callback: Box<dyn FnMut()>) {}
+     fn background_executor(&self) -> BackgroundExecutor {
+         let dispatcher: Arc<dyn gpui::PlatformDispatcher> = self.state.lock().dispatcher.clone();
+         BackgroundExecutor::new(dispatcher)
+@@ -1301,6 +1305,12 @@ impl SharedPlatform {
+ /// so the compiler never accidentally picks the inherent method (which may
+ /// have a different return type).
+ impl Platform for SharedPlatform {
++    fn platform_info(&self) -> gpui::PlatformInfo {
++        <AndroidPlatform as Platform>::platform_info(&self.0)
++    }
++    fn on_displays_changed(&self, callback: Box<dyn FnMut()>) {
++        <AndroidPlatform as Platform>::on_displays_changed(&self.0, callback)
++    }
+     fn background_executor(&self) -> BackgroundExecutor {
+         <AndroidPlatform as Platform>::background_executor(&self.0)
+     }
+diff --git a/src/android/window.rs b/src/android/window.rs
+index b164612..124a024 100644
+--- a/src/android/window.rs
++++ b/src/android/window.rs
+@@ -923,7 +923,7 @@ impl AndroidWindow {
+     /// Returns GPU specs from the renderer, if available.
+     pub fn gpu_specs(&self) -> Option<GpuSpecs> {
+         let state = self.state.lock();
+-        state.renderer.as_ref().map(|r| r.gpu_specs())
++        state.renderer.as_ref().and_then(|r| r.gpu_specs())
+     }
+ 
+     /// Whether the window is currently active / visible.
+@@ -1132,6 +1132,7 @@ impl HasDisplayHandle for AndroidPlatformWindow {
+ }
+ 
+ impl PlatformWindow for AndroidPlatformWindow {
++    fn on_display_changed(&self, _callback: Box<dyn FnMut()>) {}
+     fn bounds(&self) -> gpui::Bounds<gpui::Pixels> {
+         let state = self.window.state.lock();
+         let w = state.width as f32 / state.scale_factor;
+@@ -1303,6 +1304,7 @@ impl PlatformWindow for AndroidPlatformWindow {
+             cb(RequestFrameOptions {
+                 require_presentation: false,
+                 force_render: text_dirty,
++                ..Default::default()
+             });
+         });
+     }
+@@ -1698,14 +1700,14 @@ impl FallbackAtlas {
+ impl PlatformAtlas for FallbackAtlas {
+     fn get_or_insert_with<'a>(
+         &self,
+-        key: &AtlasKey,
++        key: AtlasKey,
+         build: &mut dyn FnMut() -> anyhow::Result<
+             Option<(gpui::Size<gpui::DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
+         >,
+     ) -> anyhow::Result<Option<AtlasTile>> {
+         let mut state = self.state.lock();
+ 
+-        if let Some(tile) = state.tiles.get(key) {
++        if let Some(tile) = state.tiles.get(&key) {
+             return Ok(Some(tile.clone()));
+         }
+ 
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -117,7 +117,7 @@
+ version = "0.3"
+ 
+ [dependencies.gpui]
+-version = "=0.3.5"
++version = "=0.3.12"
+ default-features = false
+ package = "gpui-pre"
+ 
+@@ -144,7 +144,7 @@
+ version = "0.15"
+ 
+ [target.'cfg(target_os = "android")'.dependencies.gpui_wgpu]
+-version = "=0.3.5"
++version = "=0.3.12"
+ package = "gpui-pre-wgpu"
+ 
+ [target.'cfg(target_os = "android")'.dependencies.jni]
+@@ -190,7 +190,7 @@
+ package = "zed-font-kit"
+ 
+ [target.'cfg(target_os = "ios")'.dependencies.gpui_wgpu]
+-version = "=0.3.5"
++version = "=0.3.12"
+ features = ["font-kit"]
+ package = "gpui-pre-wgpu"
+ 

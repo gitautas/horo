@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# Build horo for Android and package it as a sideloadable .apk:
+#
+#   apps/android/android/build.sh            # release build, arm64 phones
+#   apps/android/android/build.sh debug      # unoptimised horo crates
+#
+# Writes apps/android/target/horo-<version>-arm64.apk, signed with the debug
+# key (~/.android/debug.keystore, made if missing), so it installs with
+# `adb install` or by opening the file on the phone ("install unknown apps").
+#
+# Needs: the Android SDK (ANDROID_HOME) with build-tools, a platform and an
+# NDK (ANDROID_NDK_HOME, or the newest under $ANDROID_HOME/ndk), a JDK,
+# `cargo install cargo-ndk` and `rustup target add aarch64-linux-android`.
+# No Gradle: javac, d8, aapt2, zipalign and apksigner do the packaging.
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd)"
+crate="$(cd "$here/.." && pwd)"
+root="$(cd "$crate/../.." && pwd)"
+profile="${1:-release}"
+min_sdk=26
+abi=arm64-v8a
+rust_target=aarch64-linux-android
+
+sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+[ -d "$sdk" ] || { echo "set ANDROID_HOME to the Android SDK" >&2; exit 1; }
+newest() { ls -d "$1"/* 2>/dev/null | sort -V | tail -1; }
+export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$(newest "$sdk/ndk")}"
+tools="$(newest "$sdk/build-tools")"
+platform="$(newest "$sdk/platforms")"
+android_jar="$platform/android.jar"
+target_sdk="$(basename "$platform" | sed 's/^android-//; s/[^0-9].*//')"
+
+# The app's version is the workspace's.
+version="$(sed -n 's/^version = "\(.*\)"/\1/p' "$root/Cargo.toml" | head -1)"
+IFS=. read -r major minor patch <<< "$version"
+version_code=$((major * 1000000 + minor * 1000 + patch))
+
+# The Rust library, against a patched gpui-pre-mobile.
+"$here/vendor.sh"
+cargo_flags=()
+[ "$profile" = release ] && cargo_flags+=(--release)
+(cd "$crate" && cargo ndk -t "$abi" -P "$min_sdk" build "${cargo_flags[@]}")
+lib="$crate/target/$rust_target/$profile/libhoro.so"
+
+out="$crate/target/apk"
+rm -rf "$out"
+mkdir -p "$out/res/mipmap-xxxhdpi" "$out/classes" "$out/dex" "$out/stage/lib/$abi"
+
+# Resources: just the launcher icon, the desktop app's.
+cp "$root/apps/desktop/packaging/icons/icon.png" "$out/res/mipmap-xxxhdpi/ic_launcher.png"
+"$tools/aapt2" compile --dir "$out/res" -o "$out/res.zip"
+"$tools/aapt2" link -o "$out/base.apk" -I "$android_jar" \
+  --manifest "$here/AndroidManifest.xml" \
+  --min-sdk-version "$min_sdk" --target-sdk-version "$target_sdk" \
+  --version-code "$version_code" --version-name "$version" \
+  "$out/res.zip"
+
+# The activity and file picker gpui-pre-mobile calls into.
+javac --release 11 -nowarn -classpath "$android_jar" -d "$out/classes" $(find "$here/java" -name '*.java')
+"$tools/d8" --release --min-api "$min_sdk" --lib "$android_jar" --output "$out/dex" $(find "$out/classes" -name '*.class')
+
+# The library goes in compressed (a ~25 MB download, not ~65 MB); Android
+# unpacks it on install.
+cp "$lib" "$out/stage/lib/$abi/"
+cp "$out/dex/classes.dex" "$out/stage/"
+cp "$out/base.apk" "$out/unaligned.apk"
+(cd "$out/stage" && zip -q -9 "$out/unaligned.apk" "lib/$abi/libhoro.so" classes.dex)
+"$tools/zipalign" -f -P 16 4 "$out/unaligned.apk" "$out/aligned.apk"
+
+keystore="$HOME/.android/debug.keystore"
+if [ ! -f "$keystore" ]; then
+  mkdir -p "$(dirname "$keystore")"
+  keytool -genkeypair -keystore "$keystore" -storepass android -keypass android \
+    -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" \
+    -keyalg RSA -keysize 2048 -validity 10000 >/dev/null
+fi
+apk="$crate/target/horo-$version-arm64.apk"
+"$tools/apksigner" sign --ks "$keystore" --ks-pass pass:android --key-pass pass:android \
+  --out "$apk" "$out/aligned.apk"
+echo "$apk"

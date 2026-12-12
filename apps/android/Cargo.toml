@@ -1,0 +1,60 @@
+[package]
+name = "horo-android"
+description = "horo on Android phones"
+# Not in the main workspace (the root excludes it): gpui-pre-mobile 0.1.0 as
+# published asks for gpui-pre =0.3.5, which can't share a lockfile with the
+# workspace's 0.3.12 until it's patched. So this is its own workspace with its
+# own Cargo.lock, started from the main one, and `android/build.sh` passes
+# the real version to the .apk.
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+# A shared library: NativeActivity (through android/GpuiInputActivity.java)
+# loads libhoro.so and android-activity calls `android_main` on its own thread.
+# `android/build.sh` wraps it in an .apk.
+[lib]
+name = "horo"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+# Android only: on any other target this is an empty library, so a workspace
+# build on the desktop compiles nothing extra.
+[target.'cfg(target_os = "android")'.dependencies]
+horo-ui = { path = "../../crates/horo-ui" }
+horo-core = { path = "../../crates/horo-core" }
+gpui = { package = "gpui-pre", version = "=0.3.12" }
+# Longbridge's Android backend for gpui. 0.1.0 is built against gpui-pre
+# 0.3.5; android/patches/gpui-pre-mobile.patch moves it to horo's 0.3.12
+# (android/vendor.sh applies it). No default features: horo needs only the
+# platform, not its plugin packages.
+gpui_mobile = { package = "gpui-pre-mobile", version = "=0.1.0", default-features = false }
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.15"
+log = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+
+[patch.crates-io]
+# Written by android/vendor.sh: the registry source with
+# android/patches/gpui-pre-mobile.patch applied.
+gpui-pre-mobile = { path = "target/vendor/gpui-pre-mobile" }
+
+# The main workspace's profiles (they only take effect at a workspace root).
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.release]
+lto = "thin"
+opt-level = "s"
+panic = "abort"
+strip = true

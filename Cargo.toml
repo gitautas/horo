@@ -5,6 +5,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "apps/*", "spikes/*"]
+# Its own workspace: see apps/android/Cargo.toml.
+exclude = ["apps/android"]
 
 [workspace.package]
 version = "0.12.56"

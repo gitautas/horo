@@ -248,6 +248,26 @@ fn build(source: &Path, out: &Path, target: &str) {
         // configure's link checks; the library itself is only archived.
         configure.env("LDFLAGS", ldflags.join(" "));
     }
+    if target.contains("-android") {
+        // configure would take the host's gcc: use the NDK's clang and
+        // llvm-ar, as cc finds them (cargo-ndk sets them up per target).
+        // Its flags carry the target and API level (`--target=aarch64-linux-android26`).
+        let cc = cc::Build::new().get_compiler();
+        let ar = cc::Build::new().get_archiver();
+        let tool_dir = cc.path().parent().map(Path::to_path_buf).unwrap_or_default();
+        let target_flags: Vec<String> =
+            cc.args().iter().map(|a| a.to_string_lossy().into_owned()).filter(|a| a.starts_with("--target")).collect();
+        let with_flags = |tool: &Path| format!("{} {}", tool.display(), target_flags.join(" "));
+        let cxx = cc.path().with_file_name(format!("{}++", cc.path().file_name().unwrap().to_string_lossy()));
+        configure
+            .env("CC", with_flags(cc.path()))
+            .env("CXX", with_flags(&cxx))
+            .env("LD", with_flags(cc.path()))
+            .env("AS", with_flags(cc.path()))
+            .env("AR", ar.get_program())
+            .env("NM", tool_dir.join("llvm-nm"))
+            .env("STRIP", tool_dir.join("llvm-strip"));
+    }
     run(&mut configure, "configuring libvpx");
 
     let jobs = env::var("NUM_JOBS").unwrap_or_else(|_| "4".into());
