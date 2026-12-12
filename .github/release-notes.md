@@ -1,28 +1,15 @@
-## What's new in v0.12.56
+## What's new in v0.12.57
 
-### Verifying your own devices works
+### horo on Android (early test build)
 
-Verifying one of your devices from another often failed with "your other
-device cancelled" or "cancelled from this device", even though nobody
-cancelled. "verify from another device" sent the request to the device itself,
-and "later" on an incoming request left it open, and either one made the next
-try fail for about ten minutes. Now "verify from another device" reaches your
-other devices, "later" turns the request down, and an old request no longer
-gets in the way of a new one.
+Each release now has an `.apk` for Android phones (64-bit ARM, Android 8 or
+newer). It's the same app as on the desktop and iPhone, but it's early: it
+hasn't been tried on many phones yet, calls don't work on it yet, and it
+doesn't notify you of new messages. To install it, see Installing below. If
+you had the old Android app (v0.11 or earlier), this one installs over it,
+though you may have to sign in again.
 
-It works best with this version on both devices.
-
-### iPhone and iPad
-
-- **Take a photo or video** is now the first choice when you attach something,
-  and opens the camera. iOS asks for camera access the first time.
-- The settings button and other icons that were missing on the phone are back.
-- The create-room button is a plus on a dark circle, like the search button
-  next to it, instead of a plain bright disc.
-- The update notice fits the screen, is easier to read and can be closed with
-  its ✕.
-- Each release now has an `.ipa` for installing on an iPhone or iPad with
-  AltStore, SideStore or Sideloadly (see Installing below).
+Nothing else changed in this release.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
