@@ -3466,7 +3466,7 @@ pub fn update_offer(state: &crate::store::UpdateState, store: &Entity<Store>, id
             let store = store.clone();
             (format!("horo {} is ready to install", release.version), Some(button.label("install").on_click(move |_, _, cx| store.update(cx, |s, cx| s.install_update(cx)))))
         }
-        UpdateState::Available(_) if !cfg!(desktop) => (format!("horo {} is out — rebuild and reinstall to update this phone", release.version), None),
+        UpdateState::Available(_) if !cfg!(desktop) => (format!("horo {} is out — install the new version to update this phone", release.version), None),
         UpdateState::Available(_) => {
             let url = release.url.clone();
             (
