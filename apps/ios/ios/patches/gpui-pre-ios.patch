@@ -37,9 +37,10 @@
  
 --- a/src/ios/picker.rs
 +++ b/src/ios/picker.rs
-@@ -0,0 +1,346 @@
-+//! Choosing files: the photo library or the Files app, whichever the person
-+//! asks for, with what they picked copied to where the app can read it.
+@@ -0,0 +1,447 @@
++//! Choosing files: the camera, the photo library or the Files app, whichever
++//! the person asks for, with what they picked copied to where the app can
++//! read it.
 +
 +use anyhow::{Context as _, anyhow};
 +use block2::RcBlock;
@@ -116,7 +117,7 @@
 +    }
 +}
 +
-+/// The sheet offering the photo library or Files.
++/// The sheet offering the camera, the photo library or Files.
 +fn ask_where(presenter: &Retained<UIViewController>, multiple: bool, answer: Rc<Answer>) {
 +    let mtm = presenter.mtm();
 +    // On an iPad an action sheet throws unless it's anchored to something.
@@ -140,6 +141,9 @@
 +            mtm,
 +        ));
 +    };
++    if camera_available() {
++        add("take a photo or video", show_camera);
++    }
 +    add("photo library", show_photos);
 +    add(if multiple { "choose files" } else { "choose a file" }, show_files);
 +    sheet.addAction(&UIAlertAction::actionWithTitle_style_handler(
@@ -189,6 +193,71 @@
 +    presenter.presentViewController_animated_completion(&picker, true, None);
 +}
 +
++/// Whether this device has a camera UIImagePickerController can use.
++fn camera_available() -> bool {
++    // SAFETY: +[UIImagePickerController isSourceTypeAvailable:] takes a
++    // UIImagePickerControllerSourceType and returns a BOOL.
++    unsafe { msg_send![class!(UIImagePickerController), isSourceTypeAvailable: CAMERA_SOURCE] }
++}
++
++/// The system camera, for one photo or one video.
++fn show_camera(presenter: &UIViewController, _multiple: bool, answer: Rc<Answer>) {
++    let mtm = presenter.mtm();
++    // SAFETY: UIImagePickerController is a UIViewController (a
++    // UINavigationController); the setters are its own.
++    let picker: Retained<UIViewController> = unsafe {
++        let picker: Retained<UIViewController> = msg_send![class!(UIImagePickerController), new];
++        let _: () = msg_send![&*picker, setSourceType: CAMERA_SOURCE];
++        let kinds = NSArray::from_retained_slice(&[
++            NSString::from_str("public.image"),
++            NSString::from_str("public.movie"),
++        ]);
++        let _: () = msg_send![&*picker, setMediaTypes: &*kinds];
++        let _: () = msg_send![&*picker, setVideoQuality: HIGH_QUALITY];
++        picker
++    };
++    let delegate = PickerDelegate::new(answer, mtm);
++    // SAFETY: the delegate answers the two UIImagePickerControllerDelegate
++    // methods it's asked; the UINavigationControllerDelegate ones are optional.
++    unsafe {
++        let _: () = msg_send![&*picker, setDelegate: &*delegate];
++    }
++    delegate.live_with(&picker);
++    presenter.presentViewController_animated_completion(&picker, true, None);
++}
++
++/// Writes out what the camera took: a video is already a file, a photo is
++/// saved as a JPEG (its orientation goes along in the EXIF).
++fn taken(info: &AnyObject) -> Result<PathBuf> {
++    let get = |key: &str| -> Option<Retained<AnyObject>> {
++        // SAFETY: `info` is the NSDictionary the picker hands its delegate.
++        unsafe { msg_send![info, objectForKey: &*NSString::from_str(key)] }
++    };
++    if let Some(url) = get("UIImagePickerControllerMediaURL") {
++        // SAFETY: the value under this key is an NSURL.
++        let url: &NSURL = unsafe { &*(Retained::as_ptr(&url).cast::<NSURL>()) };
++        return keep(url);
++    }
++    let image = get("UIImagePickerControllerOriginalImage").context("The camera gave neither a photo nor a video")?;
++    // SAFETY: UIImageJPEGRepresentation takes a UIImage and a CGFloat and
++    // returns an autoreleased NSData, or nil.
++    let data = unsafe { UIImageJPEGRepresentation(Retained::as_ptr(&image), 0.9) };
++    let data = unsafe { data.as_ref() }.context("Could not encode the photo")?;
++    let root = std::env::temp_dir().join("camera");
++    std::fs::create_dir_all(&root)?;
++    let from = root.join(format!("{}.jpg", uuid::Uuid::new_v4()));
++    // SAFETY: -[NSData writeToFile:atomically:] returns a BOOL.
++    let written: bool = unsafe {
++        msg_send![data, writeToFile: &*NSString::from_str(&from.to_string_lossy()), atomically: true]
++    };
++    anyhow::ensure!(written, "Could not save the photo");
++    let to = keep_path(&from)?;
++    // The name the person sees: a photo, not a uuid.
++    let named = to.with_file_name("photo.jpg");
++    std::fs::rename(&to, &named)?;
++    Ok(named)
++}
++
 +define_class!(
 +    #[unsafe(super = NSObject)]
 +    #[thread_kind = MainThreadOnly]
@@ -207,6 +276,26 @@
 +
 +        #[unsafe(method(documentPickerWasCancelled:))]
 +        fn documents_cancelled(&self, _: &UIDocumentPickerViewController) {
++            self.ivars().send(Ok(None));
++        }
++    }
++
++    // UIImagePickerControllerDelegate's two methods, declared on the class
++    // itself (objc2-ui-kit has the protocol only with more dependencies).
++    impl PickerDelegate {
++        #[unsafe(method(imagePickerController:didFinishPickingMediaWithInfo:))]
++        fn took(&self, picker: &UIViewController, info: &AnyObject) {
++            picker.dismissViewControllerAnimated_completion(true, None);
++            let path = taken(info);
++            if let Err(error) = &path {
++                log::error!("GPUI iOS: Could not keep what the camera took: {error:#}");
++            }
++            self.ivars().send(path.map(|path| Some(vec![path])));
++        }
++
++        #[unsafe(method(imagePickerControllerDidCancel:))]
++        fn camera_cancelled(&self, picker: &UIViewController) {
++            picker.dismissViewControllerAnimated_completion(true, None);
 +            self.ivars().send(Ok(None));
 +        }
 +    }
@@ -297,17 +386,20 @@
 +/// Moves a file the system lent us to a folder of its own under tmp, under
 +/// the name it had. The first pick of a launch clears what earlier ones left.
 +fn keep(url: &NSURL) -> Result<PathBuf> {
++    keep_path(&PathBuf::from(url.path().context("The picked file has no path")?.to_string()))
++}
++
++fn keep_path(from: &Path) -> Result<PathBuf> {
 +    static CLEAR: Once = Once::new();
 +    let root = std::env::temp_dir().join("picked");
 +    CLEAR.call_once(|| {
 +        let _ = std::fs::remove_dir_all(&root);
 +    });
-+    let from = PathBuf::from(url.path().context("The picked file has no path")?.to_string());
 +    let name = from.file_name().context("The picked file has no name")?;
 +    let folder = root.join(uuid::Uuid::new_v4().to_string());
 +    std::fs::create_dir_all(&folder)?;
 +    let to = folder.join(name);
-+    move_file(&from, &to).with_context(|| format!("Could not copy {}", from.display()))?;
++    move_file(from, &to).with_context(|| format!("Could not copy {}", from.display()))?;
 +    Ok(to)
 +}
 +
@@ -321,6 +413,15 @@
 +#[link(name = "UniformTypeIdentifiers", kind = "framework")]
 +unsafe extern "C" {}
 +
++unsafe extern "C" {
++    /// UIKit's; objc2-ui-kit has it only with the UIImage feature.
++    fn UIImageJPEGRepresentation(image: *const AnyObject, quality: f64) -> *mut NSObject;
++}
++
++/// UIImagePickerControllerSourceTypeCamera.
++const CAMERA_SOURCE: isize = 1;
++/// UIImagePickerControllerQualityTypeHigh.
++const HIGH_QUALITY: isize = 0;
 +const COMPATIBLE_REPRESENTATION: isize = 2;
 +const ORDERED_SELECTION: isize = 1;
 +
