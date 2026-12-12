@@ -36,6 +36,9 @@ The iPhone and iPad app doesn't update itself: install the new `.ipa` over the
 old one the same way you installed it (see below). Your account and messages
 stay.
 
+The Android app doesn't update itself yet either: install the new `.apk` over
+the old one. Your account and messages stay.
+
 ## Installing
 
 These builds are **not code-signed** yet, so each OS warns on first launch. This is
@@ -66,6 +69,13 @@ tool that signs it with your own Apple ID (a free one works):
 the phone allow the developer under **Settings → General → VPN & Device
 Management**. With a free Apple ID the app stops opening after 7 days unless
 the tool refreshes it (AltStore and SideStore do this in the background).
+
+### Android — `_android_arm64.apk` (Android 8+, 64-bit ARM phones)
+
+An early test build: it hasn't been tried on many phones yet, and calls don't
+work on it yet. Open the `.apk` on the phone and allow your browser or file
+manager to **install unknown apps** when Android asks. Or, from a computer:
+`adb install horo_*_android_arm64.apk`.
 
 ### Linux — `.deb` / `.AppImage` (x86_64 `amd64` and arm64 `aarch64`)
 

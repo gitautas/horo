@@ -353,12 +353,95 @@ jobs:
           retention-days: 1        # artifact storage is billed
           path: dist-release/*
 
+  # The Android app, as an arm64 .apk for sideloading (apps/android). Signed
+  # with the release key the Tauri app's APKs carried (the ANDROID_KEYSTORE_*
+  # and ANDROID_KEY_* secrets), so it installs over them and over each other:
+  # Android only replaces an app with one signed by the same key. Not in
+  # latest.json: the app doesn't update itself on Android yet.
+  android:
+    name: build (android)
+    needs: create-release
+    if: ${{ !cancelled() && (needs.create-release.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+        # horo-rtc builds libvpx from third_party/libvpx.
+        with:
+          ref: ${{ env.SHA }}
+          submodules: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          key: android
+          # apps/android is its own workspace, with its own target directory.
+          workspaces: apps/android
+          save-if: true
+
+      - uses: ./.github/actions/build-deps
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      # A new key would make a new app that can't update the installed one,
+      # so there is no fallback: without the key, no .apk.
+      - name: Write the release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "${KEYSTORE_BASE64}" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is not set (docs/releasing.md)."
+            exit 1
+          fi
+          printf '%s' "${KEYSTORE_BASE64}" | base64 -d > "${RUNNER_TEMP}/release.jks"
+
+      # The runner image's SDK: build.sh takes its newest build-tools,
+      # platform and NDK.
+      - name: Build
+        env:
+          HORO_ANDROID_KEYSTORE: ${{ runner.temp }}/release.jks
+          HORO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          HORO_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          HORO_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: apps/android/android/build.sh
+
+      - name: Collect the .apk
+        run: |
+          set -euo pipefail
+          mkdir -p dist-release
+          apk="$(ls apps/android/target/horo-*-arm64.apk)"
+          version="$(basename "$apk" | sed 's/^horo-\(.*\)-arm64\.apk$/\1/')"
+          cp "$apk" "dist-release/horo_${version}_android_arm64.apk"
+          ls -la dist-release
+
+      - name: Attach to the release
+        if: github.event_name == 'workflow_run'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${TAG}" dist-release/* --clobber
+
+      - name: Upload the .apk as a run artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: horo-android
+          if-no-files-found: error
+          retention-days: 1        # artifact storage is billed
+          path: dist-release/*
+
   publish:
-    needs: [create-release, build, ios]
+    needs: [create-release, build, ios, android]
     if: ${{ !cancelled() && github.event_name == 'workflow_run'
             && needs.create-release.result == 'success'
             && needs.build.result == 'success'
-            && needs.ios.result == 'success' }}
+            && needs.ios.result == 'success'
+            && needs.android.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -379,7 +462,7 @@ jobs:
                       '_aarch64\.app\.tar\.gz$' '_x86_64\.app\.tar\.gz$' \
                       '_amd64\.deb$' '_arm64\.deb$' \
                       '_(amd64|x86_64)\.AppImage$' '_(arm64|aarch64)\.AppImage$' \
-                      '_x64-setup\.exe$' '_ios\.ipa$'; do
+                      '_x64-setup\.exe$' '_ios\.ipa$' '_android_arm64\.apk$'; do
             if ! grep -qiE -- "${want}" assets.txt; then
               echo "::error::No release asset matched /${want}/"
               missing=1

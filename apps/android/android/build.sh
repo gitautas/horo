@@ -4,9 +4,13 @@
 #   apps/android/android/build.sh            # release build, arm64 phones
 #   apps/android/android/build.sh debug      # unoptimised horo crates
 #
-# Writes apps/android/target/horo-<version>-arm64.apk, signed with the debug
-# key (~/.android/debug.keystore, made if missing), so it installs with
+# Writes apps/android/target/horo-<version>-arm64.apk, so it installs with
 # `adb install` or by opening the file on the phone ("install unknown apps").
+# It's signed with the key in HORO_ANDROID_KEYSTORE (a keystore file; with
+# HORO_ANDROID_KEYSTORE_PASSWORD, HORO_ANDROID_KEY_ALIAS and
+# HORO_ANDROID_KEY_PASSWORD), which releases set to horo's release key, or
+# else with the debug key (~/.android/debug.keystore, made if missing).
+# Android installs an .apk over an installed one only when the keys match.
 #
 # Needs: the Android SDK (ANDROID_HOME) with build-tools, a platform and an
 # NDK (ANDROID_NDK_HOME, or the newest under $ANDROID_HOME/ndk), a JDK,
@@ -68,14 +72,22 @@ cp "$out/base.apk" "$out/unaligned.apk"
 (cd "$out/stage" && zip -q -9 "$out/unaligned.apk" "lib/$abi/libhoro.so" classes.dex)
 "$tools/zipalign" -f -P 16 4 "$out/unaligned.apk" "$out/aligned.apk"
 
-keystore="$HOME/.android/debug.keystore"
-if [ ! -f "$keystore" ]; then
-  mkdir -p "$(dirname "$keystore")"
-  keytool -genkeypair -keystore "$keystore" -storepass android -keypass android \
-    -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" \
-    -keyalg RSA -keysize 2048 -validity 10000 >/dev/null
+if [ -n "${HORO_ANDROID_KEYSTORE:-}" ]; then
+  keystore="$HORO_ANDROID_KEYSTORE"
+  : "${HORO_ANDROID_KEYSTORE_PASSWORD:?}" "${HORO_ANDROID_KEY_ALIAS:?}"
+  export HORO_ANDROID_KEY_PASSWORD="${HORO_ANDROID_KEY_PASSWORD:-$HORO_ANDROID_KEYSTORE_PASSWORD}"
+else
+  keystore="$HOME/.android/debug.keystore"
+  if [ ! -f "$keystore" ]; then
+    mkdir -p "$(dirname "$keystore")"
+    keytool -genkeypair -keystore "$keystore" -storepass android -keypass android \
+      -alias androiddebugkey -dname "CN=Android Debug,O=Android,C=US" \
+      -keyalg RSA -keysize 2048 -validity 10000 >/dev/null
+  fi
+  export HORO_ANDROID_KEYSTORE_PASSWORD=android HORO_ANDROID_KEY_ALIAS=androiddebugkey HORO_ANDROID_KEY_PASSWORD=android
 fi
 apk="$crate/target/horo-$version-arm64.apk"
-"$tools/apksigner" sign --ks "$keystore" --ks-pass pass:android --key-pass pass:android \
+"$tools/apksigner" sign --ks "$keystore" --ks-key-alias "$HORO_ANDROID_KEY_ALIAS" \
+  --ks-pass env:HORO_ANDROID_KEYSTORE_PASSWORD --key-pass env:HORO_ANDROID_KEY_PASSWORD \
   --out "$apk" "$out/aligned.apk"
 echo "$apk"

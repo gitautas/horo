@@ -42,6 +42,14 @@ The private half is the `TAURI_SIGNING_PRIVATE_KEY` repository secret (and
 Tauri app, whose key this still is: lose it and no installed copy can ever
 update again; leak it and anyone can push an update to every user.
 
+The Android `.apk` is signed with the release key the Tauri app's APKs
+carried: `ANDROID_KEYSTORE_BASE64` (the keystore, base64),
+`ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
+Android only installs an `.apk` over an app signed with the same key, so this
+is what lets the gpui app replace a Tauri install, and each release the last.
+Lose or change it and every Android install has to be uninstalled (and signed
+in again); without it the release job fails rather than sign with another.
+
 ### Installs of the Tauri app
 
 The Tauri app polls the same address with the same key. `latest.json` lists
