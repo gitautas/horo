@@ -3386,8 +3386,7 @@ fn drag_strip(height: gpui::Pixels) -> impl IntoElement {
 fn update_banner(store: &Entity<Store>, palette: &Palette, cx: &mut gpui::App) -> Option<AnyElement> {
     let state = store.read(cx);
     let release = state.update.release()?;
-    // Waving it away hides an offer; one being installed stays.
-    if matches!(state.update, crate::store::UpdateState::Available(_)) && state.prefs.dismissed_update.as_deref() == Some(release.version.as_str()) {
+    if state.prefs.dismissed_update.as_deref() == Some(release.version.as_str()) {
         return None;
     }
     let (line, action) = update_offer(&state.update.clone(), store, "update-banner")?;

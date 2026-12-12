@@ -658,9 +658,10 @@ impl Store {
         .detach();
     }
 
-    /// Hide the notice for the version on offer.
+    /// Hide the notice for this version, whether it's on offer, installing
+    /// or waiting for a restart; settings still shows where it's at.
     pub fn dismiss_update(&mut self, cx: &mut Context<Self>) {
-        if let UpdateState::Available(release) = &self.update {
+        if let Some(release) = self.update.release() {
             let version = release.version.clone();
             self.update_prefs(|p| p.dismissed_update = Some(version), cx);
         }
