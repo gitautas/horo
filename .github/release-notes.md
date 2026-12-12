@@ -1,30 +1,28 @@
-## What's new in v0.12.55
+## What's new in v0.12.56
 
-### Photos and videos no longer say where you were
+### Verifying your own devices works
 
-Phones and cameras write the place a photo or video was taken into the file,
-and horo used to send that along. Now it's removed before uploading:
-attachments, pasted pictures, room and space pictures, banners, covers and
-emotes. That covers JPEG, PNG, WebP, HEIC, AVIF and TIFF pictures, and MP4 and
-MOV videos. The picture itself isn't touched.
+Verifying one of your devices from another often failed with "your other
+device cancelled" or "cancelled from this device", even though nobody
+cancelled. "verify from another device" sent the request to the device itself,
+and "later" on an incoming request left it open, and either one made the next
+try fail for about ten minutes. Now "verify from another device" reaches your
+other devices, "later" turns the request down, and an old request no longer
+gets in the way of a new one.
 
-Most photos also lose their date and camera model. If horo can't clean a HEIC
-photo or a video, it won't send it, and says so.
+It works best with this version on both devices.
 
-Files you sent with an earlier version still have their location in them.
+### iPhone and iPad
 
-### Spaces show what's unread
-
-A space's icon now has a mark when something in it is new, and the number of
-new messages in its rooms, in another colour if one mentions you. Before,
-spaces never showed anything.
-
-### Better previews in the room list
-
-A room's preview is now its newest message. If this device can't decrypt that
-message yet, it says "encrypted message" with the right date, instead of
-showing something older. Joins and leaves no longer show up as the last
-message.
+- **Take a photo or video** is now the first choice when you attach something,
+  and opens the camera. iOS asks for camera access the first time.
+- The settings button and other icons that were missing on the phone are back.
+- The create-room button is a plus on a dark circle, like the search button
+  next to it, instead of a plain bright disc.
+- The update notice fits the screen, is easier to read and can be closed with
+  its ✕.
+- Each release now has an `.ipa` for installing on an iPhone or iPad with
+  AltStore, SideStore or Sideloadly (see Installing below).
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
