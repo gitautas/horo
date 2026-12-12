@@ -1,15 +1,34 @@
-## What's new in v0.12.57
+## What's new in v0.13.0
 
-### horo on Android (early test build)
+### The screen stays on during a call
 
-Each release now has an `.apk` for Android phones (64-bit ARM, Android 8 or
-newer). It's the same app as on the desktop and iPhone, but it's early: it
-hasn't been tried on many phones yet, calls don't work on it yet, and it
-doesn't notify you of new messages. To install it, see Installing below. If
-you had the old Android app (v0.11 or earlier), this one installs over it,
-though you may have to sign in again.
+On macOS, Windows, Linux and iPhone, your screen no longer dims, locks or goes
+to sleep while you're in a call, voice-only ones included. When the call ends,
+your normal sleep settings apply again. Android doesn't do this yet.
 
-Nothing else changed in this release.
+### Video on iPhone and iPad
+
+- **Videos in messages** now play right in the chat, with pause, a progress bar
+  and a preview picture. iPhones can't play WebM, so horo says so for those.
+- **Video calls** show other people's cameras and shared screens, in the small
+  call window and in full screen.
+- **Your camera** can be turned on in a call, with a button to switch between
+  the front and back one. This part is new and has had little testing on real
+  phones. Sharing the phone's own screen isn't possible yet.
+
+### Also fixed
+
+- Videos filmed upright on a phone now play upright on macOS too, instead of
+  on their side.
+- The update notice can be closed with its ✕ after an update has installed,
+  not only before.
+
+### If you're coming from an earlier v0.12
+
+Recent versions also brought the iPhone and iPad app, an early Android test
+build, verifying your own devices without it cancelling itself, removing the
+location from photos and videos before they're sent, and unread marks on
+spaces.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
