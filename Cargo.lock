@@ -3908,6 +3908,7 @@ dependencies = [
  "gpui-pre-platform",
  "horo-core",
  "horo-ui",
+ "rust-embed",
  "rustls",
  "tracing",
  "tracing-subscriber",

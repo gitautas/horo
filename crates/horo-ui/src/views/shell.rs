@@ -2494,10 +2494,9 @@ impl Shell {
                             })))
                         })
                         .child(
-                            round("create-room")
-                                .bg(palette.accent)
-                                .active(|d| d.opacity(0.85))
-                                .child(voice::icon("icons/plus.svg").size(zpx(18.)).text_color(palette.text_on_accent))
+                            // Like search beside it, with the plus in the accent:
+                            // a solid accent disc outshouted the whole screen.
+                            round("create-room").child(voice::icon("icons/plus.svg").size(zpx(20.)).text_color(palette.accent))
                                 .on_click(cx.listener(|this, _, window, cx| this.open_create(window, cx))),
                         ),
                 )

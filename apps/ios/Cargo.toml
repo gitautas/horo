@@ -22,3 +22,8 @@ gpui_ios = { package = "gpui-pre-ios", version = "=0.3.12" }
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
+# gpui-kit-assets embeds its icons with rust-embed, which in a debug build
+# reads them from the Mac's cargo registry at run time instead. On the phone
+# that path doesn't exist, so every icon it supplies (settings, plus, mic…)
+# drew as nothing. debug-embed bakes them in for debug builds too.
+rust-embed = { version = "8", features = ["debug-embed"] }
