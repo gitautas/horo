@@ -469,6 +469,15 @@ impl Store {
         store.pump_events(cx);
         store.watch_idle(cx);
         store.watch_deep_links(cx);
+        // The screen stays on for as long as a call is live, however it ends.
+        let mut awake = None;
+        cx.observe_self(move |store, _| {
+            let live = store.call.as_ref().is_some_and(|c| c.is_live());
+            if live != awake.is_some() {
+                awake = live.then(crate::awake::KeepAwake::start);
+            }
+        })
+        .detach();
         // Quitting mid-call leaves it properly: otherwise our membership
         // sits there and others see us in the call for hours.
         cx.on_app_quit(|store, cx| {

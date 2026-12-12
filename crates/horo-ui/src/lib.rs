@@ -8,6 +8,7 @@ use gpui::{App, AppContext, WindowOptions};
 use gpui::{Bounds, TitlebarOptions, WindowBounds, px, size};
 
 pub mod alerts;
+pub mod awake;
 pub mod backend;
 #[cfg(apple)]
 pub mod camera;

@@ -46,7 +46,8 @@ notify-rust = "4.18"
 # Video played in the timeline, and the camera: AVFoundation decodes the
 # one (and plays its sound) and captures the other; the frames come as
 # CVPixelBuffers, which gpui draws with its `surface` element, on macOS and
-# iOS alike.
+# iOS alike. `objc2` alone also keeps an iPhone's screen on during a call
+# (src/awake.rs).
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
@@ -71,7 +72,7 @@ objc2-screen-capture-kit = { version = "0.3", features = ["block2", "dispatch2",
 # Builds against PipeWire 1.0 (Ubuntu 24.04) through 1.6+ (Arch). 0.8 can't
 # build with clang 23: its bindgen 0.69 makes `spa_pod_builder` opaque.
 pipewire = "0.10"
-ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast"] }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast", "inhibit"] }
 # Closing a portal session when sharing stops, from wherever that happens.
 futures-lite = "2"
 # Global Push-to-Talk key state on X11 when horo is not focused.
