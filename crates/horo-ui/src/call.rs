@@ -26,6 +26,44 @@ use crate::{backend::Backend, store::Store};
 #[cfg(not(apple))]
 pub const OWN_CAMERA: &str = "own-camera";
 
+/// How long a shared screen may go without a new picture before its last one
+/// is sent again.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+const STILL_SCREEN: Duration = Duration::from_millis(500);
+
+/// Keep a shared screen that isn't changing on its way. The capture only has
+/// a picture when something moves, but someone who starts watching (or whose
+/// VP8 backup was only just asked for) needs one now. Told of every picture
+/// captured; ends when the sender is dropped, with the capture.
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn resend_still_screen(feed: Arc<Mutex<horo_rtc::call::VideoFeed>>, own_screen: horo_rtc::call::Screens) -> std::sync::mpsc::Sender<()> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (pushed, captured) = std::sync::mpsc::channel();
+    let resend = move || {
+        // Nothing to repeat before the first picture.
+        if captured.recv().is_err() {
+            return;
+        }
+        loop {
+            match captured.recv_timeout(STILL_SCREEN) {
+                Ok(()) => {}
+                Err(RecvTimeoutError::Timeout) => {
+                    if let Some(last) = own_screen.get(OWN_SCREEN)
+                        && let Ok(mut feed) = feed.lock()
+                    {
+                        feed.push(&last.frame);
+                    }
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    };
+    if let Err(e) = std::thread::Builder::new().name("horo-still-screen".into()).spawn(resend) {
+        tracing::warn!("a still screen won't be sent again: {e}");
+    }
+    pushed
+}
+
 /// What our own shared screen's picture is kept under, in [`Live::own_screen`].
 pub const OWN_SCREEN: &str = "own-screen";
 
@@ -1589,6 +1627,7 @@ impl Store {
         let feed = live.screen_feed.clone();
         let audio_feed = live.screen_audio_feed.clone();
         let own_screen = live.own_screen.clone();
+        let pushed = resend_still_screen(feed.clone(), own_screen.clone());
         let quality = effective_screen_quality(self.prefs.screen_quality, &live.rtc_config);
         // The system's picker first: a window, an app or a display.
         let picked = crate::screen::pick();
@@ -1617,6 +1656,7 @@ impl Store {
                             feed.push(&frame);
                         }
                         own_screen.set(OWN_SCREEN, frame);
+                        let _ = pushed.send(());
                     }
                 });
                 let on_audio: Option<crate::screen::OnAudio> = share_audio.then(|| {
@@ -1738,6 +1778,7 @@ impl Store {
         }
         let feed = live.screen_feed.clone();
         let own_screen = live.own_screen.clone();
+        let pushed = resend_still_screen(feed.clone(), own_screen.clone());
         let quality = effective_screen_quality(self.prefs.screen_quality, &live.rtc_config);
         let task = cx.background_spawn(async move {
             let on_frame: crate::screen::OnFrame = Box::new(move |frame| {
@@ -1745,6 +1786,7 @@ impl Store {
                     feed.push(&frame);
                 }
                 own_screen.set(OWN_SCREEN, frame);
+                let _ = pushed.send(());
             });
             crate::screen::ScreenShare::start(quality, on_frame).await
         });

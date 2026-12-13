@@ -131,8 +131,8 @@ pub struct AddTrack {
     /// A video track's size; 0 for audio.
     pub width: u32,
     pub height: u32,
-    /// Simulcast layers (rid, width, height), smallest first; none for a
-    /// single picture.
+    /// Video layers (rid, width, height), smallest first: the simulcast
+    /// ones, or a single picture's one with an empty rid.
     pub layers: Vec<(String, u32, u32)>,
     /// The codecs this video goes out in, as (codec name, cid): the primary
     /// first, with our cid, then a backup with an empty cid that the server

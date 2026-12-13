@@ -272,11 +272,14 @@ const SPEAKING_HOLD: Duration = Duration::from_millis(250);
 
 /// RMS loudness of a 20 ms PCM frame in dBFS (`-127.0..=0.0`).
 /// A video track's simulcast layers as (rid, width, height): the camera at
-/// a quarter, half and the whole size; a screen as one picture.
+/// a quarter, half and the whole size; a screen as one picture, without a
+/// rid. It has to be listed all the same: a track with no layers gets no
+/// `SubscribedQualityUpdate`, so its VP8 backup is never asked for and
+/// people who can't decode H.264 see nothing.
 fn video_layers(source: Source) -> Vec<(String, u32, u32)> {
     match source {
         Source::Camera => CAMERA_LAYERS.iter().zip([4, 2, 1]).map(|(rid, d)| ((*rid).to_owned(), CAMERA_SIZE.0 / d, CAMERA_SIZE.1 / d)).collect(),
-        Source::Screen => Vec::new(),
+        Source::Screen => vec![(String::new(), SCREEN_SIZE.0, SCREEN_SIZE.1)],
     }
 }
 

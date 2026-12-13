@@ -166,3 +166,72 @@ async fn no_backup_when_everyone_decodes_h264() {
         joined.call.leave().await;
     }
 }
+
+/// A shared screen has the same backup as the camera: someone who can't
+/// decode H.264 still sees it, started before they join or after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_screen_reaches_a_viewer_without_h264() {
+    let Some(url) = server() else { return };
+    #[cfg(feature = "cli")]
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
+    if !horo_rtc::video::hardware_h264_available() {
+        eprintln!("no hardware H.264 here; skipped");
+        return;
+    }
+    horo_rtc::video::set_h264_sending_preferred(true);
+    let room = format!("codecs-screen-{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let key = horo_rtc::call::screen_key("alice");
+    let mut carol = Call::connect(&url, &token("carol", &room), options(false)).await.expect("carol joins");
+    let mut alice = Call::connect(&url, &token("alice", &room), options(true)).await.expect("alice joins");
+    alice.call.set_screen(true);
+
+    let carol_saw = watch_screen(&mut alice, &mut carol, &key, 10.0).await;
+    let mut dave = Call::connect(&url, &token("dave", &room), options(false)).await.expect("dave joins");
+    let dave_saw = watch_screen(&mut alice, &mut dave, &key, 10.0).await;
+    let layers = alice.screen.stats().layers;
+    let sent: Vec<String> = layers.iter().map(|l| format!("{} {} frames", l.codec, l.frames_encoded)).collect();
+    eprintln!("alice encoded: {sent:?}; carol saw {carol_saw:?}, dave saw {dave_saw:?}");
+
+    assert!(carol_saw.0 > 30 && carol_saw.1 > 8.0, "carol barely saw alice's screen: {carol_saw:?}");
+    assert!(dave_saw.0 > 30 && dave_saw.1 > 8.0, "dave, joining later, barely saw alice's screen: {dave_saw:?}");
+
+    // Stopped and started again, it comes back.
+    alice.call.set_screen(false);
+    watch_screen(&mut alice, &mut carol, &key, 2.0).await;
+    alice.call.set_screen(true);
+    let again = watch_screen(&mut alice, &mut carol, &key, 8.0).await;
+    assert!(again.0 > 30 && again.1 > 6.0, "carol barely saw the screen shared again: {again:?}");
+
+    // With nobody left watching, the next to join still gets it.
+    for joined in [carol, dave] {
+        joined.call.leave().await;
+    }
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    let mut bob = Call::connect(&url, &token("bob", &room), options(true)).await.expect("bob joins");
+    let bob_saw = watch_screen(&mut alice, &mut bob, &key, 10.0).await;
+    assert!(bob_saw.0 > 30 && bob_saw.1 > 8.0, "bob, joining an unwatched screen, barely saw it: {bob_saw:?}");
+    for joined in [alice, bob] {
+        joined.call.leave().await;
+    }
+}
+
+/// As [`watch`], for Alice's shared screen and one viewer.
+async fn watch_screen(alice: &mut Joined, viewer: &mut Joined, key: &str, seconds: f64) -> (u32, f64) {
+    let started = Instant::now();
+    let mut clock = tokio::time::interval(Duration::from_millis(33));
+    let (mut seq, mut count, mut last) = (0, 0, 0.0);
+    let mut i = 0;
+    while started.elapsed().as_secs_f64() < seconds {
+        clock.tick().await;
+        alice.screen.push(&picture(i));
+        i += 1;
+        if let Some(p) = viewer.screens.get(key)
+            && p.seq != seq
+        {
+            (seq, count, last) = (p.seq, count + 1, started.elapsed().as_secs_f64());
+        }
+        while viewer.events.try_recv().is_ok() {}
+        while alice.events.try_recv().is_ok() {}
+    }
+    (count, last)
+}
