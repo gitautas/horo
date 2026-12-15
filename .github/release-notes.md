@@ -1,34 +1,24 @@
-## What's new in v0.13.0
+## What's new in v0.13.1
 
-### The screen stays on during a call
+### Shared screens reach everyone in the call
 
-On macOS, Windows, Linux and iPhone, your screen no longer dims, locks or goes
-to sleep while you're in a call, voice-only ones included. When the call ends,
-your normal sleep settings apply again. Android doesn't do this yet.
+People whose computer can't play H.264 video (some Linux machines, for
+example) saw nothing when you shared your screen, even though they could see
+your camera. They now get your screen too. Only the person sharing needs this
+update.
 
-### Video on iPhone and iPad
+A window that isn't changing also shows up straight away now, instead of
+staying blank until something on it moves.
 
-- **Videos in messages** now play right in the chat, with pause, a progress bar
-  and a preview picture. iPhones can't play WebM, so horo says so for those.
-- **Video calls** show other people's cameras and shared screens, in the small
-  call window and in full screen.
-- **Your camera** can be turned on in a call, with a button to switch between
-  the front and back one. This part is new and has had little testing on real
-  phones. Sharing the phone's own screen isn't possible yet.
+### If you're coming from v0.12
 
-### Also fixed
-
-- Videos filmed upright on a phone now play upright on macOS too, instead of
-  on their side.
-- The update notice can be closed with its ✕ after an update has installed,
-  not only before.
-
-### If you're coming from an earlier v0.12
-
-Recent versions also brought the iPhone and iPad app, an early Android test
-build, verifying your own devices without it cancelling itself, removing the
-location from photos and videos before they're sent, and unread marks on
-spaces.
+v0.13.0 kept the screen from dimming or sleeping during a call on macOS,
+Windows, Linux and iPhone, and brought video to the iPhone and iPad app:
+videos in messages, other people's cameras and shared screens in calls, and
+your own camera. It also fixed upright phone videos playing on their side on
+macOS. Before that, v0.12 brought the iPhone and iPad app, an early Android
+test build, and removing the location from photos and videos before they're
+sent.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
