@@ -202,7 +202,17 @@ fn encrypted_message(json: &serde_json::Value) -> Option<(String, u64)> {
 
 fn preview_from_content(json: &serde_json::Value) -> Option<String> {
     let content = json.get("content")?;
-    if let Some(body) = content.get("body").and_then(|b| b.as_str()) {
+    let body = content
+        .get("m.new_content")
+        .and_then(|c| c.get("body"))
+        .or_else(|| content.get("body"))
+        .and_then(|b| b.as_str());
+    if let Some(body) = body {
+        let is_reply = content
+            .get("m.relates_to")
+            .and_then(|r| r.get("m.in_reply_to"))
+            .is_some();
+        let body = if is_reply { strip_reply_fallback(body) } else { body };
         return Some(body.chars().take(140).collect());
     }
     match json.get("type").and_then(|t| t.as_str()) {
@@ -220,6 +230,41 @@ fn preview_from_content(json: &serde_json::Value) -> Option<String> {
         Some(other) => Some(other.to_owned()),
         None => None,
     }
+}
+
+/// Drop the Matrix plain-text reply fallback (`> <@user:server> …\n\n`) from a
+/// reply's `body`, returning the reply text itself.
+///
+/// Clients that emit the legacy fallback put the quoted message at the top of
+/// `body` as `>`-prefixed lines followed by a blank line; without stripping it,
+/// a one-line preview shows the quoted Matrix user ID instead of the reply.
+fn strip_reply_fallback(body: &str) -> &str {
+    let mut rest = body;
+    let mut stripped = false;
+    while let Some(after_gt) = rest.strip_prefix('>') {
+        let is_quote_line = after_gt.is_empty()
+            || after_gt.starts_with(' ')
+            || after_gt.starts_with('\n')
+            || after_gt.starts_with('\r');
+        if !is_quote_line {
+            break;
+        }
+        stripped = true;
+        match rest.find('\n') {
+            Some(nl) => rest = &rest[nl + 1..],
+            None => {
+                rest = "";
+                break;
+            }
+        }
+    }
+    if !stripped {
+        return body;
+    }
+    if let Some(after_blank) = rest.strip_prefix("\r\n").or_else(|| rest.strip_prefix('\n')) {
+        rest = after_blank;
+    }
+    if rest.trim().is_empty() { body } else { rest }
 }
 
 pub async fn summarise(room: &Room) -> Result<RoomSummary> {
@@ -1861,6 +1906,70 @@ mod room_type_tests {
             "content": { "notification_type": "ring" },
         });
         assert_eq!(preview_from_content(&ring).as_deref(), Some("started a call"));
+    }
+
+    #[test]
+    fn a_reply_preview_drops_the_fallback_quote() {
+        let reply = |body: &str| {
+            serde_json::json!({
+                "type": "m.room.message",
+                "content": {
+                    "msgtype": "m.text",
+                    "body": body,
+                    "m.relates_to": {
+                        "m.in_reply_to": { "event_id": "$orig" },
+                    },
+                },
+            })
+        };
+        assert_eq!(
+            preview_from_content(&reply("> <@dripauskaite:m.uwu.lt> sitas tada\n\njo, gerai")).as_deref(),
+            Some("jo, gerai"),
+        );
+        assert_eq!(
+            preview_from_content(&reply("> <@a:x> line 1\n>\n> line 3\n\nactual reply")).as_deref(),
+            Some("actual reply"),
+        );
+        assert_eq!(
+            preview_from_content(&reply("> <@a:x> crlf\r\n\r\nhello")).as_deref(),
+            Some("hello"),
+        );
+        assert_eq!(
+            preview_from_content(&reply("reply without fallback")).as_deref(),
+            Some("reply without fallback"),
+        );
+        assert_eq!(
+            preview_from_content(&reply(">:( angry face")).as_deref(),
+            Some(">:( angry face"),
+        );
+
+        // A plain blockquote in a non-reply message is kept intact.
+        let quote = serde_json::json!({
+            "type": "m.room.message",
+            "content": {
+                "msgtype": "m.text",
+                "body": "> quoted line\n\ncomment",
+            },
+        });
+        assert_eq!(preview_from_content(&quote).as_deref(), Some("> quoted line\n\ncomment"));
+
+        // An edit event prefers `m.new_content.body` over the `* ` fallback.
+        let edit = serde_json::json!({
+            "type": "m.room.message",
+            "content": {
+                "msgtype": "m.text",
+                "body": "* fixed typo",
+                "m.new_content": {
+                    "msgtype": "m.text",
+                    "body": "fixed typo",
+                },
+                "m.relates_to": {
+                    "rel_type": "m.replace",
+                    "event_id": "$orig",
+                },
+            },
+        });
+        assert_eq!(preview_from_content(&edit).as_deref(), Some("fixed typo"));
     }
 
     #[test]
