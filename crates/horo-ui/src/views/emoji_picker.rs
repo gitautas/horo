@@ -90,6 +90,12 @@ enum Row {
     Nothing(SharedString),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PickerTab {
+    Emoji,
+    Gifs,
+}
+
 pub struct EmojiPicker {
     store: Entity<Store>,
     search: Entity<InputState>,
@@ -99,8 +105,13 @@ pub struct EmojiPicker {
     sections: Vec<(&'static str, SharedString, usize)>,
     hovered: Option<Cell>,
     focus: FocusHandle,
-    /// Whether stickers are on offer (the composer) or not (reactions).
+    /// Whether stickers & GIFs are on offer (the composer) or not (reactions).
     stickers: bool,
+    tab: PickerTab,
+    gif_results: Vec<horo_core::gif::GifResult>,
+    gif_loading: bool,
+    gif_error: Option<SharedString>,
+    gif_epoch: u64,
 }
 
 impl EventEmitter<PickerEvent> for EmojiPicker {}
@@ -110,7 +121,10 @@ impl EmojiPicker {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("search emoji~"));
         cx.subscribe(&search, |this: &mut Self, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                this.rebuild(cx);
+                match this.tab {
+                    PickerTab::Emoji => this.rebuild(cx),
+                    PickerTab::Gifs => this.fetch_gifs(cx),
+                }
             }
         })
         .detach();
@@ -133,6 +147,11 @@ impl EmojiPicker {
             hovered: None,
             focus,
             stickers,
+            tab: PickerTab::Emoji,
+            gif_results: Vec::new(),
+            gif_loading: false,
+            gif_error: None,
+            gif_epoch: 0,
         };
         picker.rebuild(cx);
         picker
@@ -224,6 +243,234 @@ impl EmojiPicker {
             self.list.splice(0..self.rows.len(), self.rows.len());
         }
         cx.notify();
+    }
+
+    fn switch_tab(&mut self, tab: PickerTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        let placeholder = match tab {
+            PickerTab::Emoji => "search emoji~",
+            PickerTab::Gifs => "search GIFs (KLIPY)~",
+        };
+        self.search.update(cx, |s, cx| {
+            s.set_placeholder(placeholder, window, cx);
+            s.set_value("", window, cx);
+        });
+        match tab {
+            PickerTab::Emoji => self.rebuild(cx),
+            PickerTab::Gifs => self.fetch_gifs(cx),
+        }
+    }
+
+    fn fetch_gifs(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().trim().to_owned();
+        let configured_key = self.store.read(cx).prefs.klipy_api_key.clone();
+        let Some(api_key) = horo_core::gif::resolve_api_key(&configured_key) else {
+            self.gif_results.clear();
+            self.gif_loading = false;
+            self.gif_error = None;
+            cx.notify();
+            return;
+        };
+        self.gif_epoch = self.gif_epoch.wrapping_add(1);
+        let epoch = self.gif_epoch;
+        self.gif_loading = true;
+        self.gif_error = None;
+        cx.notify();
+        let backend = crate::backend::Backend::global(cx);
+        let task = backend.run(async move {
+            if query.is_empty() {
+                horo_core::gif::trending(&api_key, 24).await
+            } else {
+                horo_core::gif::search(&api_key, &query, 24).await
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |picker, cx| {
+                if picker.gif_epoch != epoch {
+                    return;
+                }
+                picker.gif_loading = false;
+                match outcome {
+                    Ok(Ok(items)) => {
+                        picker.gif_results = items;
+                        picker.gif_error = None;
+                    }
+                    Ok(Err(e)) => {
+                        picker.gif_error = Some(e.to_string().into());
+                    }
+                    Err(e) => {
+                        picker.gif_error = Some(e.to_string().into());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_favorite_gif(&mut self, gif: &horo_core::gif::GifResult, cx: &mut Context<Self>) {
+        let fav = crate::prefs::FavoriteGif {
+            id: gif.id.clone(),
+            title: gif.title.clone(),
+            url: gif.url.clone(),
+            preview_url: gif.preview_url.clone(),
+            width: gif.width,
+            height: gif.height,
+        };
+        self.store.update(cx, |s, cx| {
+            s.update_prefs(
+                |p| {
+                    if let Some(pos) = p.favorite_gifs.iter().position(|g| g.url == fav.url) {
+                        p.favorite_gifs.remove(pos);
+                    } else {
+                        p.favorite_gifs.insert(0, fav);
+                    }
+                },
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn render_gifs(&self, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let (favorites, has_key) = {
+            let store = self.store.read(cx);
+            (
+                store.prefs.favorite_gifs.clone(),
+                horo_core::gif::resolve_api_key(&store.prefs.klipy_api_key).is_some(),
+            )
+        };
+        let query = self.search.read(cx).value().trim().to_owned();
+        let mut items: Vec<(horo_core::gif::GifResult, bool)> = Vec::new();
+        if query.is_empty() {
+            for f in &favorites {
+                items.push((
+                    horo_core::gif::GifResult {
+                        id: f.id.clone(),
+                        title: f.title.clone(),
+                        url: f.url.clone(),
+                        preview_url: f.preview_url.clone(),
+                        width: f.width,
+                        height: f.height,
+                    },
+                    true,
+                ));
+            }
+        }
+        for g in &self.gif_results {
+            let is_fav = favorites.iter().any(|f| f.url == g.url);
+            if query.is_empty() && is_fav {
+                continue;
+            }
+            items.push((g.clone(), is_fav));
+        }
+
+        let mut body = v_flex().id("gif-scroll").flex_1().min_h_0().overflow_y_scroll().px(space(10.)).pb(space(10.)).gap(space(8.));
+
+        if !has_key {
+            body = body.child(
+                v_flex()
+                    .p(space(10.))
+                    .rounded(corner(10.))
+                    .bg(palette.card)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .gap(zpx(4.))
+                    .child(div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).text_color(palette.text).child("free GIF search via KLIPY"))
+                    .child(
+                        div()
+                            .text_size(text(11.))
+                            .text_color(palette.text_secondary)
+                            .child("get a free API key at partner.klipy.com and paste it in Settings → Emotes & Stickers (or set HORO_KLIPY_KEY)."),
+                    ),
+            );
+        }
+
+        if let Some(err) = &self.gif_error {
+            body = body.child(div().text_xs().text_color(palette.danger).child(err.clone()));
+        } else if self.gif_loading && items.is_empty() {
+            body = body.child(div().py_6().flex().justify_center().text_xs().text_color(palette.text_tertiary).child("loading GIFs…"));
+        } else if items.is_empty() && has_key {
+            body = body.child(div().py_6().flex().justify_center().text_xs().text_color(palette.text_tertiary).child("no GIFs found~"));
+        }
+
+        for (row_ix, pair) in items.chunks(2).enumerate() {
+            let mut row = h_flex().gap(space(8.)).w_full();
+            for (col_ix, (gif, is_fav)) in pair.iter().enumerate() {
+                let gif_pick = gif.clone();
+                let gif_fav = gif.clone();
+                let preview_img = Media::remote_image(&gif.preview_url, cx);
+                let title = gif.title.clone();
+                let fav_star = if *is_fav { "★" } else { "☆" };
+                let fav_color = if *is_fav { palette.idle } else { palette.text_tertiary };
+                row = row.child(
+                    div()
+                        .id(("gif-tile", row_ix * 2 + col_ix))
+                        .relative()
+                        .flex_1()
+                        .h(zpx(96.))
+                        .rounded(corner(10.))
+                        .overflow_hidden()
+                        .bg(palette.card)
+                        .border_1()
+                        .border_color(palette.border_subtle)
+                        .cursor_pointer()
+                        .hover(|d| d.border_color(palette.accent))
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(PickerEvent::Pick(Picked::Gif {
+                                title: gif_pick.title.clone(),
+                                url: gif_pick.url.clone(),
+                            }));
+                        }))
+                        .when_some(preview_img, |d, image| {
+                            d.child(gpui::img(image).id(("gif-img", row_ix * 2 + col_ix)).size_full().object_fit(gpui::ObjectFit::Cover))
+                        })
+                        .child(
+                            div()
+                                .id(("gif-fav", row_ix * 2 + col_ix))
+                                .absolute()
+                                .top(zpx(4.))
+                                .right(zpx(4.))
+                                .px(zpx(5.))
+                                .py(zpx(1.))
+                                .rounded(corner(6.))
+                                .bg(Hsla { a: 0.72, ..palette.app })
+                                .text_xs()
+                                .text_color(fav_color)
+                                .cursor_pointer()
+                                .child(fav_star)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_favorite_gif(&gif_fav, cx);
+                                })),
+                        )
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .px(zpx(6.))
+                                .py(zpx(2.))
+                                .bg(Hsla { a: 0.65, ..palette.app })
+                                .text_size(text(10.))
+                                .text_color(palette.text)
+                                .truncate()
+                                .child(title),
+                        ),
+                );
+            }
+            if pair.len() == 1 {
+                row = row.child(div().flex_1());
+            }
+            body = body.child(row);
+        }
+
+        body.into_any_element()
     }
 
     fn jump_to(&mut self, row: usize, cx: &mut Context<Self>) {
@@ -385,6 +632,44 @@ impl Render for EmojiPicker {
                     cx.emit(PickerEvent::Close);
                 }
             }))
+            .when(self.stickers, |d| {
+                let emoji_on = self.tab == PickerTab::Emoji;
+                let gifs_on = self.tab == PickerTab::Gifs;
+                d.child(
+                    h_flex()
+                        .gap(space(6.))
+                        .px(space(12.))
+                        .pt(space(8.))
+                        .child(
+                            div()
+                                .id("tab-emoji")
+                                .px(space(10.))
+                                .py(zpx(4.))
+                                .rounded(corner(8.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(if emoji_on { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
+                                .bg(if emoji_on { Hsla { a: 0.16, ..palette.accent } } else { palette.card })
+                                .text_color(if emoji_on { palette.accent } else { palette.text_secondary })
+                                .child("emoji & stickers")
+                                .on_click(cx.listener(|this, _, window, cx| this.switch_tab(PickerTab::Emoji, window, cx))),
+                        )
+                        .child(
+                            div()
+                                .id("tab-gifs")
+                                .px(space(10.))
+                                .py(zpx(4.))
+                                .rounded(corner(8.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(if gifs_on { gpui::FontWeight::SEMIBOLD } else { gpui::FontWeight::NORMAL })
+                                .bg(if gifs_on { Hsla { a: 0.16, ..palette.accent } } else { palette.card })
+                                .text_color(if gifs_on { palette.accent } else { palette.text_secondary })
+                                .child("GIFs")
+                                .on_click(cx.listener(|this, _, window, cx| this.switch_tab(PickerTab::Gifs, window, cx))),
+                        ),
+                )
+            })
             .child(
                 div().px(space(12.)).pt(space(10.)).pb(space(8.)).child(
                     h_flex()
@@ -399,8 +684,12 @@ impl Render for EmojiPicker {
                         .child(div().flex_1().min_w_0().text_size(text(13.)).child(Input::new(&self.search).appearance(false))),
                 ),
             )
-            .when(!searching, |d| d.child(rail))
-            .child(grid)
-            .child(self.footer(&palette, cx))
+            .when(self.tab == PickerTab::Emoji && !searching, |d| d.child(rail))
+            .child(if self.tab == PickerTab::Emoji {
+                grid.into_any_element()
+            } else {
+                self.render_gifs(&palette, cx)
+            })
+            .when(self.tab == PickerTab::Emoji, |d| d.child(self.footer(&palette, cx)))
     }
 }

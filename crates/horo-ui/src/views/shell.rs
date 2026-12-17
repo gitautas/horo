@@ -925,19 +925,20 @@ impl Shell {
             this.status_menu = None;
             cx.notify();
         };
-        use horo_core::matrix::presence::OwnPresence;
+        use crate::prefs::PresenceMode;
         let mut list = menu::frame("status-menu", palette)
             .on_mouse_down_out(cx.listener(move |this, _, _, cx| close(this, cx)))
             .child(menu::caption("status", palette));
 
         for (id, label_text, target, shown_match) in [
-            ("st-online", "online", OwnPresence::Online, presence::Shown::Online),
-            ("st-away", "away", OwnPresence::Unavailable, presence::Shown::Away),
-            ("st-offline", "invisible", OwnPresence::Offline, presence::Shown::Offline),
+            ("st-online", "online", PresenceMode::Online, presence::Shown::Online),
+            ("st-away", "away", PresenceMode::Away, presence::Shown::Away),
+            ("st-dnd", "do not disturb", PresenceMode::Dnd, presence::Shown::Dnd),
+            ("st-offline", "invisible", PresenceMode::Invisible, presence::Shown::Offline),
         ] {
             list = list.child(menu::item(id, label_text, true, Some(current_shown == shown_match), palette).on_click(cx.listener(move |this, _, _, cx| {
                 close(this, cx);
-                this.store.update(cx, |s, cx| s.set_manual_presence(target, cx));
+                this.store.update(cx, |s, cx| s.set_presence_mode(target, cx));
             })));
         }
 
@@ -1792,6 +1793,30 @@ impl Shell {
                 )
             });
 
+        let call_hover_preview: Option<String> = room.has_active_call.then(|| {
+            let store = self.store.read(cx);
+            if let Some(call) = store.call.as_ref().filter(|c| c.room_id == room.id && c.is_live()) {
+                let names: Vec<String> = call
+                    .participants
+                    .iter()
+                    .map(|p| {
+                        let base = if p.name.is_empty() { crate::call::user_of(&p.identity).to_owned() } else { p.name.clone() };
+                        if p.screen { format!("{base} (LIVE)") } else { base }
+                    })
+                    .collect();
+                if names.is_empty() {
+                    "active call".to_owned()
+                } else {
+                    format!("in call: {}", names.join(", "))
+                }
+            } else {
+                "active call — click to view or join".to_owned()
+            }
+        });
+        let has_live_stream = self.store.read(cx).call.as_ref().is_some_and(|c| {
+            c.room_id == room.id && c.is_live() && (c.sharing || c.participants.iter().any(|p| p.screen))
+        });
+
         let name = h_flex()
             .gap(space(5.))
             .min_w_0()
@@ -1803,6 +1828,20 @@ impl Shell {
                     .text_color(if room.has_unread { palette.text } else { palette.text_secondary })
                     .child(room.name.clone()),
             )
+            .when(has_live_stream, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(space(5.))
+                        .py(zpx(1.))
+                        .rounded_full()
+                        .bg(palette.danger)
+                        .text_size(text(9.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(palette.app)
+                        .child("LIVE"),
+                )
+            })
             .when(room.is_encrypted, |d| d.child(voice::icon("icons/shield-check.svg").size(zpx(12.)).text_color(palette.accent).flex_none()))
             .when(room.is_muted, |d| d.child(voice::icon("icons/bell-off.svg").size(zpx(12.)).text_color(palette.text_tertiary).flex_none()));
 
@@ -1871,6 +1910,9 @@ impl Shell {
                 }])
             })
             .when(!selected, |row| row.hover(|row| row.bg(Hsla { a: 0.05, ..palette.text })))
+            .when_some(call_hover_preview, |row, tip| {
+                row.tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx))
+            })
             .when(cfg!(not(desktop)), |row| row.active(|row| row.bg(Hsla { a: 0.1, ..palette.text })))
             .child(face)
             .map(|row| {
@@ -2621,6 +2663,7 @@ impl Shell {
                     .child(div().size(zpx(7.)).rounded_full().flex_none().bg(match state {
                         presence::Shown::Online => palette.online,
                         presence::Shown::Away => palette.idle,
+                        presence::Shown::Dnd => palette.danger,
                         presence::Shown::Offline => palette.offline,
                     }))
                     .child(presence::line(&dto, state, now))
@@ -3122,11 +3165,12 @@ impl Render for Shell {
                         | std::mem::take(&mut this.inbox_open)
                         | std::mem::take(&mut this.shortcuts_open);
                     let closed_call = this.store.read(cx).call_participant_menu.is_some()
-                        || this.store.read(cx).call.as_ref().is_some_and(|c| c.mixer_open || c.stats_open);
+                        || this.store.read(cx).call.as_ref().is_some_and(|c| c.mixer_open || c.soundboard_open || c.stats_open);
                     if closed_call {
                         this.store.update(cx, |s, cx| {
                             s.close_participant_menu(cx);
                             s.close_call_mixer(cx);
+                            s.close_call_soundboard(cx);
                             s.close_call_stats(cx);
                         });
                     }
@@ -3258,6 +3302,7 @@ impl Render for Shell {
             .children(voice::floating(&self.store, &palette, window, cx))
             .children(voice::fullscreen(&self.store, &palette, window, cx))
             .children(voice::mixer(&self.store, &palette, window, cx))
+            .children(voice::soundboard_popover(&self.store, &palette, cx))
             .children(voice::stats_popover(&self.store, &palette, cx))
             .children(voice::participant_menu(&self.store, &palette, window, cx))
             .children(self.settings.clone())

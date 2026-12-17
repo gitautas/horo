@@ -565,15 +565,76 @@ fn rounded_corner_mask(radius: gpui::Pixels, mask_bg: Hsla) -> AnyElement {
 /// One tile, drawn at `size`. Clicking it focuses it; clicking the focused
 /// one goes back to everyone alike.
 fn draw(tile: &Tile, size: Size, focused: bool, mask_bg: Hsla, store: &Entity<Store>, palette: &Palette, cx: &mut App) -> AnyElement {
-    let (screens, own_screen, own_identity) = {
+    let (screens, own_screen, own_identity, watching_screens) = {
         let s = store.read(cx);
         let live = s.call_live.as_ref();
-        (live.map(|l| l.screens.clone()), live.map(|l| l.own_screen.clone()), s.call.as_ref().and_then(|c| c.identity.clone()))
+        (
+            live.map(|l| l.screens.clone()),
+            live.map(|l| l.own_screen.clone()),
+            s.call.as_ref().and_then(|c| c.identity.clone()),
+            s.call.as_ref().map(|c| c.watching_screens.clone()).unwrap_or_default(),
+        )
     };
     let radius = zpx(16.);
     // Every picture is shown whole, letterboxed in its tile: a camera's
     // shape needn't be the tile's, and cropping cut people off.
     let fit = gpui::ObjectFit::Contain;
+    let unwatched_remote_screen = match &tile.shows {
+        Shows::Screen { identity } if !watching_screens.contains(identity) => Some(identity.clone()),
+        _ => None,
+    };
+    if let Some(streamer_id) = unwatched_remote_screen {
+        let person = &tile.person;
+        let streamer_name = person.real_name.clone();
+        let watch_store = store.clone();
+        let watch_id = streamer_id.clone();
+        return div()
+            .id(gpui::SharedString::from(format!("watch-tile-{}", tile.key)))
+            .relative()
+            .flex_none()
+            .overflow_hidden()
+            .rounded(radius)
+            .bg(palette.card)
+            .border_1()
+            .border_color(palette.border)
+            .map(|d| match size {
+                Size::Fixed(w, h) => d.w(zpx(w)).h(zpx(h)),
+                Size::Fill => d.absolute().inset_0(),
+            })
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(space(8.))
+            .child(
+                div()
+                    .px(space(8.))
+                    .py(zpx(2.))
+                    .rounded_full()
+                    .bg(palette.danger)
+                    .text_size(text(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(palette.app)
+                    .child("LIVE"),
+            )
+            .child(
+                div()
+                    .text_size(text(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(palette.text)
+                    .child(format!("{streamer_name} is streaming")),
+            )
+            .child(
+                Button::new(gpui::SharedString::from(format!("watch-btn-{}", tile.key)))
+                    .small()
+                    .primary()
+                    .label("watch stream")
+                    .on_click(move |_, _, cx| {
+                        watch_store.update(cx, |s, cx| s.watch_screen(watch_id.clone(), cx));
+                    }),
+            )
+            .into_any_element();
+    }
     let picture = match &tile.shows {
         Shows::Screen { identity } => screens.as_ref().and_then(|s| camera_picture(s, &screen_key(identity), fit, radius, cx)),
         Shows::Camera { identity } => screens.as_ref().and_then(|s| camera_picture(s, identity, fit, radius, cx)),
@@ -1728,6 +1789,108 @@ pub fn mixer(store: &Entity<Store>, palette: &Palette, window: &mut gpui::Window
 
 /// Floating connection stats popover (jitter buffer delay, packet loss, echo
 /// canceller status, and active streams).
+/// Floating call soundboard popover with one-click built-in sound pads.
+pub fn soundboard_popover(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> Option<AnyElement> {
+    let (open, muted) = {
+        let state = store.read(cx);
+        let open = state.call.as_ref().is_some_and(|c| c.is_live() && c.soundboard_open);
+        (open, state.prefs.soundboard_muted)
+    };
+    if !open {
+        return None;
+    }
+    let close_out = store.clone();
+    let close_btn = store.clone();
+    let mute_store = store.clone();
+    let mut grid = v_flex().gap(space(6.));
+    for pair in crate::sounds::SOUNDBOARD_PRESETS.chunks(2) {
+        let mut row = h_flex().gap(space(6.));
+        for &(id, name, emoji) in pair {
+            let play_store = store.clone();
+            row = row.child(
+                div()
+                    .id(SharedString::from(format!("sb-{id}")))
+                    .flex_1()
+                    .px(space(10.))
+                    .py(space(7.))
+                    .rounded(corner(10.))
+                    .bg(palette.inset)
+                    .border_1()
+                    .border_color(palette.border_subtle)
+                    .cursor_pointer()
+                    .hover(|d| d.border_color(palette.accent).bg(palette.card))
+                    .on_click(move |_, _, cx| {
+                        play_store.update(cx, |s, cx| s.play_soundboard_preset(id, cx));
+                    })
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(space(6.))
+                            .child(div().text_sm().child(emoji))
+                            .child(div().text_xs().text_color(palette.text).truncate().child(name)),
+                    ),
+            );
+        }
+        grid = grid.child(row);
+    }
+
+    Some(
+        div()
+            .id("call-soundboard-popover")
+            .occlude()
+            .absolute()
+            .right(space(22.))
+            .bottom(space(78.))
+            .w(zpx(270.))
+            .p(space(12.))
+            .rounded(corner(16.))
+            .bg(palette.raised)
+            .border_1()
+            .border_color(palette.border)
+            .shadow_lg()
+            .on_mouse_down_out(move |_, _, cx| close_out.update(cx, |s, cx| s.close_call_soundboard(cx)))
+            .child(
+                v_flex()
+                    .gap(space(10.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(palette.text).child("soundboard"))
+                            .child(
+                                h_flex()
+                                    .gap(space(6.))
+                                    .items_center()
+                                    .child(
+                                        Button::new("sb-mute-toggle")
+                                            .small()
+                                            .ghost()
+                                            .label(if muted { "unmute" } else { "mute" })
+                                            .on_click(move |_, _, cx| {
+                                                mute_store.update(cx, |s, cx| s.update_prefs(|p| p.soundboard_muted = !muted, cx));
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("sb-close")
+                                            .px(space(6.))
+                                            .py(zpx(2.))
+                                            .rounded(corner(6.))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(palette.text_tertiary)
+                                            .hover(|d| d.bg(palette.inset).text_color(palette.text))
+                                            .child("✕")
+                                            .on_click(move |_, _, cx| close_btn.update(cx, |s, cx| s.close_call_soundboard(cx))),
+                                    ),
+                            ),
+                    )
+                    .child(grid),
+            )
+            .into_any_element(),
+    )
+}
+
 pub fn stats_popover(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> Option<AnyElement> {
     let open = store.read(cx).call.as_ref().is_some_and(|c| c.is_live() && c.stats_open);
     if !open {
@@ -1851,8 +2014,9 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
             )
         })
     };
-    let (mute, deafen, mixer_store, stats_store, leave) = (store.clone(), store.clone(), store.clone(), store.clone(), store.clone());
-    let (muted, deafened, mixer_open, stats_open) = (call.muted, call.deafened, call.mixer_open, call.stats_open);
+    let (mute, deafen, sb_store, mixer_store, stats_store, leave) =
+        (store.clone(), store.clone(), store.clone(), store.clone(), store.clone(), store.clone());
+    let (muted, deafened, sb_open, mixer_open, stats_open) = (call.muted, call.deafened, call.soundboard_open, call.mixer_open, call.stats_open);
     row.child(
         Button::new(SharedString::from(format!("{prefix}-call-mute")))
             .ghost()
@@ -1868,6 +2032,14 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
             .tooltip(if deafened { "undeafen" } else { "deafen" })
             .when(deafened, |b| b.danger())
             .on_click(move |_, _, cx| deafen.update(cx, |s, cx| s.set_call_deafened(!deafened, cx))),
+    )
+    .child(
+        Button::new(SharedString::from(format!("{prefix}-call-soundboard")))
+            .ghost()
+            .icon(icon("icons/bell.svg"))
+            .tooltip("soundboard")
+            .when(sb_open, |b| b.primary())
+            .on_click(move |_, _, cx| sb_store.update(cx, |s, cx| s.toggle_call_soundboard(cx))),
     )
     .child(
         Button::new(SharedString::from(format!("{prefix}-call-mixer")))

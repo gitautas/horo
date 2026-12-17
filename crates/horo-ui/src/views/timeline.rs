@@ -96,6 +96,8 @@ pub struct Timeline {
     search: Option<Entity<InputState>>,
     search_matches: Vec<usize>,
     search_cursor: usize,
+    /// How many older history pages we've auto-loaded for the current search.
+    search_pages: u32,
     /// Pinned messages popover (`m.room.pinned_events`).
     pins_open: bool,
     pins: Option<Vec<TimelineItemDto>>,
@@ -112,6 +114,8 @@ pub struct Timeline {
     editing: Option<InlineEdit>,
     /// Message text being forwarded to another room/DM, plus its room filter input.
     forwarding: Option<(String, Entity<InputState>)>,
+    /// Multi-selected message event IDs (in selection order) for bulk copy / forward / delete.
+    selected_events: Vec<String>,
 }
 
 struct InlineEdit {
@@ -284,6 +288,7 @@ impl Timeline {
             search: None,
             search_matches: Vec::new(),
             search_cursor: 0,
+            search_pages: 0,
             pins_open: false,
             pins: None,
             pinned_ids: HashSet::new(),
@@ -293,6 +298,7 @@ impl Timeline {
             joining_invites: HashSet::new(),
             editing: None,
             forwarding: None,
+            selected_events: Vec::new(),
         };
 
         let backend = Backend::global(cx);
@@ -331,6 +337,9 @@ impl Timeline {
         }
         self.store.update(cx, |s, _| s.scroll_anchor = None);
         self.resume_scroll(cx);
+        if self.search.is_some() {
+            self.recompute_search_matches(false, cx);
+        }
         cx.notify();
     }
 
@@ -438,6 +447,9 @@ impl Timeline {
             self.load_pins(cx);
         }
         self.resume_scroll(cx);
+        if self.search.is_some() {
+            self.recompute_search_matches(false, cx);
+        }
         cx.notify();
     }
 
@@ -465,6 +477,18 @@ impl Timeline {
                         if !at_start && timeline.fill_pages < MAX_FILL_PAGES && timeline.shown_messages() < FILL_UNTIL {
                             timeline.fill_pages += 1;
                             timeline.paginate(cx);
+                        }
+                        if timeline.search.is_some() {
+                            let had_matches = !timeline.search_matches.is_empty();
+                            timeline.recompute_search_matches(!had_matches, cx);
+                            if !at_start
+                                && timeline.search_matches.is_empty()
+                                && timeline.search_pages < MAX_SEARCH_PAGES
+                                && timeline.search.as_ref().is_some_and(|s| !s.read(cx).value().trim().is_empty())
+                            {
+                                timeline.search_pages += 1;
+                                timeline.paginate(cx);
+                            }
                         }
                         timeline.resume_scroll(cx);
                     }
@@ -519,10 +543,20 @@ impl Timeline {
     }
 
     fn update_search(&mut self, cx: &mut Context<Self>) {
+        self.search_pages = 0;
+        self.recompute_search_matches(true, cx);
+        let has_query = self.search.as_ref().is_some_and(|s| !s.read(cx).value().trim().is_empty());
+        if has_query && self.search_matches.is_empty() && !self.at_start {
+            self.search_pages = 1;
+            self.paginate(cx);
+        }
+        cx.notify();
+    }
+
+    fn recompute_search_matches(&mut self, scroll_to_first: bool, cx: &mut Context<Self>) {
         let Some(input) = &self.search else { return };
         let raw = input.read(cx).value().trim().to_owned();
         self.search_matches.clear();
-        self.search_cursor = 0;
         if !raw.is_empty() {
             let filter = SearchFilter::parse(&raw);
             for (ix, item) in self.items.iter().enumerate().rev() {
@@ -533,15 +567,20 @@ impl Timeline {
                 if !worth_showing(&event.content) || is_system(&event.content) {
                     continue;
                 }
-                if filter.matches(event) {
+                if filter.matches(event, &self.pinned_ids) {
                     self.search_matches.push(ix);
                 }
             }
         }
-        if let Some(&ix) = self.search_matches.first() {
+        if self.search_matches.is_empty() {
+            self.search_cursor = 0;
+        } else if self.search_cursor >= self.search_matches.len() {
+            self.search_cursor = 0;
+        }
+        if scroll_to_first && let Some(&ix) = self.search_matches.first() {
+            self.search_cursor = 0;
             self.list.scroll_to_reveal_item(ix);
         }
-        cx.notify();
     }
 
     fn step_search(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1065,29 +1104,41 @@ impl Timeline {
         let total = self.search_matches.len();
         let count_label = if !has_query {
             String::new()
+        } else if total == 0 && self.paginating {
+            "searching older…".to_owned()
+        } else if total == 0 && !self.at_start {
+            "no matches yet".to_owned()
         } else if total == 0 {
             "no matches".to_owned()
         } else {
             format!("{} / {}", self.search_cursor + 1, total)
         };
+        let raw_query = input.read(cx).value().to_string();
         let chip = |id: &'static str, token: &'static str, label: &'static str| {
+            let active = !token.ends_with(':') && raw_query.split_whitespace().any(|t| t.eq_ignore_ascii_case(token));
             div()
                 .id(id)
                 .px(space(7.))
                 .py(zpx(2.))
                 .rounded_full()
-                .bg(palette.raised)
+                .bg(if active { gpui::Hsla { a: 0.16, ..palette.accent } } else { palette.raised })
                 .border_1()
-                .border_color(palette.border_subtle)
+                .border_color(if active { palette.accent } else { palette.border_subtle })
                 .text_size(text(10.5))
-                .text_color(palette.text_tertiary)
+                .text_color(if active { palette.accent } else { palette.text_tertiary })
                 .cursor_pointer()
                 .hover(|d| d.text_color(palette.text).border_color(palette.accent))
                 .child(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(search) = &this.search {
                         let cur = search.read(cx).value().to_string();
-                        let next = if cur.trim().is_empty() { token.to_owned() } else { format!("{} {token}", cur.trim_end()) };
+                        let next = if !token.ends_with(':') && cur.split_whitespace().any(|t| t.eq_ignore_ascii_case(token)) {
+                            cur.split_whitespace().filter(|t| !t.eq_ignore_ascii_case(token)).collect::<Vec<_>>().join(" ")
+                        } else if cur.trim().is_empty() {
+                            token.to_owned()
+                        } else {
+                            format!("{} {token}", cur.trim_end())
+                        };
                         search.update(cx, |s, cx| {
                             s.set_value(next, window, cx);
                             s.focus(window, cx);
@@ -1122,6 +1173,27 @@ impl Timeline {
                         .child(div().flex_1().min_w_0().text_size(text(13.)).child(Input::new(input).appearance(false)))
                         .when(!count_label.is_empty(), |d| {
                             d.child(div().flex_none().font_family(palette.mono_font.clone()).text_size(text(11.)).text_color(palette.text_tertiary).child(count_label))
+                        })
+                        .when(has_query && !self.at_start && !self.paginating, |d| {
+                            d.child(
+                                div()
+                                    .id("search-load-older")
+                                    .px(space(7.))
+                                    .py(zpx(2.))
+                                    .rounded(corner(6.))
+                                    .bg(palette.raised)
+                                    .border_1()
+                                    .border_color(palette.border_subtle)
+                                    .cursor_pointer()
+                                    .text_size(text(10.5))
+                                    .text_color(palette.accent)
+                                    .hover(|d| d.border_color(palette.accent))
+                                    .child("search older")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.search_pages = 0;
+                                        this.paginate(cx);
+                                    })),
+                            )
                         })
                         .child(
                             div()
@@ -1167,13 +1239,66 @@ impl Timeline {
                 )
                 .child(
                     h_flex()
+                        .flex_wrap()
                         .gap(space(6.))
                         .px(space(4.))
                         .child(chip("sf-image", "has:image", "has:image"))
+                        .child(chip("sf-video", "has:video", "has:video"))
+                        .child(chip("sf-audio", "has:audio", "has:audio"))
                         .child(chip("sf-link", "has:link", "has:link"))
                         .child(chip("sf-file", "has:file", "has:file"))
-                        .child(chip("sf-from", "from:", "from:")),
+                        .child(chip("sf-pinned", "is:pinned", "is:pinned"))
+                        .child(chip("sf-from", "from:", "from:"))
+                        .child(chip("sf-before", "before:", "before:"))
+                        .child(chip("sf-after", "after:", "after:")),
                 )
+                .when(has_query && total > 0, |col| {
+                    let preview_rows: Vec<AnyElement> = self
+                        .search_matches
+                        .iter()
+                        .enumerate()
+                        .take(30)
+                        .filter_map(|(match_idx, &item_ix)| {
+                            let ev = self.items.get(item_ix)?.event.as_deref()?;
+                            let who = ev.sender_name.as_deref().unwrap_or_else(|| localpart(&ev.sender)).to_owned();
+                            let (raw_txt, _) = body_text(&ev.content);
+                            let snippet: String = raw_txt.replace('\n', " ").chars().take(90).collect();
+                            let active = match_idx == self.search_cursor;
+                            let time = time_label(ev.timestamp);
+                            Some(
+                                h_flex()
+                                    .id(SharedString::from(format!("sr-{match_idx}")))
+                                    .w_full()
+                                    .items_center()
+                                    .gap(space(8.))
+                                    .px(space(10.))
+                                    .py(zpx(4.))
+                                    .rounded(corner(8.))
+                                    .bg(if active { gpui::Hsla { a: 0.14, ..palette.accent } } else { palette.raised })
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(palette.card))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.search_cursor = match_idx;
+                                        this.list.scroll_to_reveal_item(item_ix);
+                                        cx.notify();
+                                    }))
+                                    .child(div().flex_none().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(palette.text).child(who))
+                                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(palette.text_secondary).child(snippet))
+                                    .child(div().flex_none().font_family(palette.mono_font.clone()).text_size(text(10.)).text_color(palette.text_tertiary).child(time))
+                                    .into_any_element(),
+                            )
+                        })
+                        .collect();
+                    col.child(
+                        v_flex()
+                            .id("search-results-list")
+                            .max_h(zpx(180.))
+                            .overflow_y_scroll()
+                            .gap(zpx(3.))
+                            .px(space(2.))
+                            .children(preview_rows),
+                    )
+                })
                 .into_any_element(),
         )
     }
@@ -1738,6 +1863,7 @@ impl Render for Timeline {
                 .w_full(),
             )
             .child(self.footer(&palette, cx))
+            .children(self.selection_bar(&palette, cx))
             .children(jump_bar)
             .children(self.pins_popover(&palette, cx))
             .children(self.forward_modal(&palette, cx))
@@ -1839,6 +1965,13 @@ impl Timeline {
             close(this, cx);
         })));
         if reactable {
+            let sel_id = id.clone();
+            let selected = self.selected_events.contains(&id);
+            let sel_label = if selected { "deselect message" } else { "select message" };
+            list = list.child(menu::item("mm-select", sel_label, true, Some(selected), palette).on_click(cx.listener(move |this, _, _, cx| {
+                close(this, cx);
+                this.toggle_selected(&sel_id, cx);
+            })));
             let pin_id = id.clone();
             let pinned = self.pinned_ids.contains(&id);
             let label = if pinned { "unpin message" } else { "pin message" };
@@ -1898,6 +2031,130 @@ impl Timeline {
             ));
         }
         Some(menu::place(at, list))
+    }
+
+    fn toggle_selected(&mut self, event_id: &str, cx: &mut Context<Self>) {
+        if let Some(pos) = self.selected_events.iter().position(|id| id == event_id) {
+            self.selected_events.remove(pos);
+        } else {
+            self.selected_events.push(event_id.to_owned());
+        }
+        cx.notify();
+    }
+
+    fn selected_event_dtos(&self) -> Vec<&EventItemDto> {
+        self.items
+            .iter()
+            .filter_map(|i| i.event.as_deref())
+            .filter(|e| e.event_id.as_deref().is_some_and(|id| self.selected_events.iter().any(|s| s == id)))
+            .collect()
+    }
+
+    fn selection_bar(&self, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use gpui_component::{Sizable as _, button::{Button, ButtonVariants as _}};
+        if self.selected_events.is_empty() {
+            return None;
+        }
+        let count = self.selected_events.len();
+        let own_ids: Vec<String> = self
+            .selected_event_dtos()
+            .into_iter()
+            .filter(|e| e.is_own)
+            .filter_map(|e| e.event_id.clone())
+            .collect();
+        let can_delete = !own_ids.is_empty();
+        Some(
+            h_flex()
+                .id("multi-select-bar")
+                .mx(space(22.))
+                .mb(space(6.))
+                .px(space(14.))
+                .py(space(8.))
+                .rounded(corner(12.))
+                .bg(palette.raised)
+                .border_1()
+                .border_color(palette.accent)
+                .shadow_md()
+                .items_center()
+                .gap(space(10.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(palette.text)
+                        .child(format!("{count} selected")),
+                )
+                .child(div().flex_1())
+                .child(
+                    Button::new("ms-copy")
+                        .small()
+                        .ghost()
+                        .label("copy")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let joined = this
+                                .selected_event_dtos()
+                                .into_iter()
+                                .map(|e| {
+                                    let who = e.sender_name.as_deref().unwrap_or(&e.sender);
+                                    let (txt, _) = body_text(&e.content);
+                                    format!("{who}: {txt}")
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(joined));
+                            this.selected_events.clear();
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("ms-forward")
+                        .small()
+                        .ghost()
+                        .label("forward…")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let joined = this
+                                .selected_event_dtos()
+                                .into_iter()
+                                .map(|e| body_text(&e.content).0)
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            this.selected_events.clear();
+                            if !joined.is_empty() {
+                                this.start_forward(joined, window, cx);
+                            }
+                            cx.notify();
+                        })),
+                )
+                .when(can_delete, |bar| {
+                    let ids = own_ids.clone();
+                    bar.child(
+                        Button::new("ms-delete")
+                            .small()
+                            .danger()
+                            .label(format!("delete ({})", ids.len()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let to_delete = ids.clone();
+                                this.selected_events.clear();
+                                for eid in to_delete {
+                                    this.redact(eid, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                })
+                .child(
+                    Button::new("ms-cancel")
+                        .small()
+                        .ghost()
+                        .label("cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.selected_events.clear();
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 }
 
@@ -3527,7 +3784,23 @@ impl Timeline {
                 c.child(div().mt(zpx(6.)).text_size(text(11.5)).text_color(palette.danger).child("couldn't send — it'll retry when you're back online"))
             });
 
-        let column = if continues {
+        let compact = self.store.read(cx).prefs.timeline_density == crate::prefs::TimelineDensity::Compact;
+        let selecting = !self.selected_events.is_empty();
+        let is_selected = event.event_id.as_deref().is_some_and(|id| self.selected_events.iter().any(|s| s == id));
+
+        let column = if compact {
+            div()
+                .w(zpx(44.))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .pt(zpx(2.))
+                .font_family(palette.mono_font.clone())
+                .text_size(text(10.))
+                .text_color(palette.text_tertiary)
+                .child(time_label(event.timestamp))
+                .into_any_element()
+        } else if continues {
             // The time, quietly, when the pointer is on the row.
             div()
                 .w(zpx(40.))
@@ -3558,31 +3831,37 @@ impl Timeline {
                 .into_any_element()
         };
 
-        let actions = if is_editing { None } else { self.actions(event, &name, palette, cx) };
+        let actions = if is_editing || selecting { None } else { self.actions(event, &name, palette, cx) };
 
         h_flex()
             .w_full()
             .px(space(22.))
-            .when(!continues, |d| d.pt(space(14.)))
+            .when(!continues, |d| d.pt(if compact { space(4.) } else { space(14.) }))
             .child(
                 v_flex()
                     .group("message")
                     .relative()
                     .w_full()
                     .px(space(8.))
-                    .py(zpx(3.))
+                    .py(if compact { zpx(1.5) } else { zpx(3.) })
                     .rounded(corner(8.))
-                    .when(!event.is_highlighted && !search_hit && !is_editing, |row| row.hover(|row| row.bg(gpui::Hsla { a: 0.035, ..palette.text })))
-                    .when(event.is_highlighted && !search_hit && !is_editing, |row| {
+                    .when(!event.is_highlighted && !search_hit && !is_editing && !is_selected, |row| row.hover(|row| row.bg(gpui::Hsla { a: 0.035, ..palette.text })))
+                    .when(event.is_highlighted && !search_hit && !is_editing && !is_selected, |row| {
                         row.border_l_2()
                             .border_color(palette.idle)
                             .bg(gpui::Hsla { a: 0.09, ..palette.idle })
                             .hover(|row| row.bg(gpui::Hsla { a: 0.13, ..palette.idle }))
                     })
+                    .when(is_selected, |row| {
+                        row.border_l_2()
+                            .border_color(palette.accent)
+                            .bg(gpui::Hsla { a: 0.14, ..palette.accent })
+                    })
                     .when(is_editing, |row| row.bg(gpui::Hsla { a: 0.06, ..palette.accent }))
                     .when(search_hit && !is_editing, |row| row.bg(gpui::Hsla { a: 0.16, ..palette.accent }))
                     .when(pending, |row| row.opacity(0.72))
                     .when_some(event.event_id.clone(), |row, id| {
+                        let sel_id = id.clone();
                         row.on_mouse_down(
                             gpui::MouseButton::Right,
                             cx.listener(move |this, down: &gpui::MouseDownEvent, _, cx| {
@@ -3591,10 +3870,19 @@ impl Timeline {
                                 cx.notify();
                             }),
                         )
+                        .when(selecting, |row| {
+                            row.cursor_pointer().on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.toggle_selected(&sel_id, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                        })
                     })
                     .children(actions)
                     .children(reply_header)
-                    .child(h_flex().w_full().items_start().gap(space(12.)).child(column).child(content)),
+                    .child(h_flex().w_full().items_start().gap(if compact { space(8.) } else { space(12.) }).child(column).child(content)),
             )
             .into_any_element()
     }
@@ -3630,32 +3918,118 @@ fn reaction(r: &ReactionDto, known: &HashMap<String, horo_core::matrix::packs::P
         .into_any_element()
 }
 
-/// Structured room-search filter (`from:`, `has:image|link|file|video`,
-/// `before:YYYY-MM-DD`, `after:YYYY-MM-DD`, plus free-text terms).
+/// Structured room-search filter (`from:`, `has:image|link|file|video|audio|poll|sticker`,
+/// `is:pinned`, `mentions:`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`, `during:YYYY-MM-DD`,
+/// quoted `"exact phrases"`, plus free-text terms).
 struct SearchFilter {
     from: Option<String>,
+    mentions: Option<String>,
     has_image: bool,
     has_link: bool,
     has_file: bool,
     has_video: bool,
+    has_audio: bool,
+    has_poll: bool,
+    has_sticker: bool,
+    is_pinned: bool,
+    before_date: Option<chrono::NaiveDate>,
+    after_date: Option<chrono::NaiveDate>,
+    during_date: Option<chrono::NaiveDate>,
     terms: Vec<String>,
+}
+
+/// Maximum older history pages auto-fetched while searching when no matches
+/// are found in the currently loaded window.
+const MAX_SEARCH_PAGES: u32 = 8;
+
+fn split_search_tokens(raw: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in raw.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                if !in_quotes && !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !cur.is_empty() {
+                    parts.push(std::mem::take(&mut cur));
+                }
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    // Merge `key: value` (with space after colon) into `key:value` so typing
+    // `has: audio` or `from: alice` works just like `has:audio` / `from:alice`.
+    let mut merged = Vec::with_capacity(parts.len());
+    let mut iter = parts.into_iter();
+    while let Some(tok) = iter.next() {
+        let lower = tok.to_ascii_lowercase();
+        let is_prefix = matches!(lower.as_str(), "has:" | "from:" | "mentions:" | "is:" | "before:" | "after:" | "during:");
+        if is_prefix && let Some(next) = iter.next() {
+            merged.push(format!("{tok}{next}"));
+        } else {
+            merged.push(tok);
+        }
+    }
+    merged
+}
+
+fn parse_search_date(s: &str) -> Option<chrono::NaiveDate> {
+    chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok()
 }
 
 impl SearchFilter {
     fn parse(raw: &str) -> Self {
-        let mut f = Self { from: None, has_image: false, has_link: false, has_file: false, has_video: false, terms: Vec::new() };
-        for tok in raw.split_whitespace() {
+        let mut f = Self {
+            from: None,
+            mentions: None,
+            has_image: false,
+            has_link: false,
+            has_file: false,
+            has_video: false,
+            has_audio: false,
+            has_poll: false,
+            has_sticker: false,
+            is_pinned: false,
+            before_date: None,
+            after_date: None,
+            during_date: None,
+            terms: Vec::new(),
+        };
+        for tok in split_search_tokens(raw) {
             let lower = tok.to_ascii_lowercase();
             if let Some(who) = lower.strip_prefix("from:") {
                 if !who.is_empty() {
                     f.from = Some(who.trim_start_matches('@').to_owned());
                 }
+            } else if let Some(who) = lower.strip_prefix("mentions:") {
+                if !who.is_empty() {
+                    f.mentions = Some(who.trim_start_matches('@').to_owned());
+                }
+            } else if let Some(date) = lower.strip_prefix("before:") {
+                f.before_date = parse_search_date(date);
+            } else if let Some(date) = lower.strip_prefix("after:") {
+                f.after_date = parse_search_date(date);
+            } else if let Some(date) = lower.strip_prefix("during:") {
+                f.during_date = parse_search_date(date);
+            } else if lower == "is:pinned" || lower == "has:pin" {
+                f.is_pinned = true;
             } else if let Some(kind) = lower.strip_prefix("has:") {
                 match kind {
                     "image" | "img" | "photo" => f.has_image = true,
                     "link" | "url" => f.has_link = true,
                     "file" | "attachment" => f.has_file = true,
                     "video" => f.has_video = true,
+                    "audio" | "voice" => f.has_audio = true,
+                    "poll" => f.has_poll = true,
+                    "sticker" => f.has_sticker = true,
                     _ => {}
                 }
             } else {
@@ -3665,7 +4039,7 @@ impl SearchFilter {
         f
     }
 
-    fn matches(&self, event: &EventItemDto) -> bool {
+    fn matches(&self, event: &EventItemDto, pinned_ids: &HashSet<String>) -> bool {
         let (text_body, _) = body_text(&event.content);
         let lower_body = text_body.to_lowercase();
         let sender = event.sender_name.as_deref().unwrap_or(event.sender.as_str()).to_lowercase();
@@ -3676,25 +4050,93 @@ impl SearchFilter {
         {
             return false;
         }
-        if self.has_image && !matches!(event.content, ContentDto::Image { .. } | ContentDto::Sticker { .. }) {
+        if let Some(who) = &self.mentions
+            && !lower_body.contains(who)
+        {
             return false;
         }
-        if self.has_video && !matches!(event.content, ContentDto::Video { .. }) {
+        if self.has_image && !is_image_content(&event.content) {
             return false;
         }
-        if self.has_file && !matches!(event.content, ContentDto::File { .. } | ContentDto::Audio { .. }) {
+        if self.has_video && !is_video_content(&event.content) {
             return false;
         }
-        if self.has_link && !(lower_body.contains("http://") || lower_body.contains("https://")) {
+        if self.has_audio && !is_audio_content(&event.content) {
             return false;
+        }
+        if self.has_file && !matches!(event.content, ContentDto::File { .. }) {
+            return false;
+        }
+        if self.has_poll && !matches!(event.content, ContentDto::Poll { .. }) {
+            return false;
+        }
+        if self.has_sticker && !matches!(event.content, ContentDto::Sticker { .. }) {
+            return false;
+        }
+        if self.is_pinned && !event.event_id.as_deref().is_some_and(|id| pinned_ids.contains(id)) {
+            return false;
+        }
+        if self.has_link && !(lower_body.contains("http://") || lower_body.contains("https://") || lower_body.contains("www.")) {
+            return false;
+        }
+        if self.before_date.is_some() || self.after_date.is_some() || self.during_date.is_some() {
+            let Some(date) = local(event.timestamp).map(|dt| dt.date_naive()) else { return false };
+            if let Some(before) = self.before_date && date >= before {
+                return false;
+            }
+            if let Some(after) = self.after_date && date <= after {
+                return false;
+            }
+            if let Some(during) = self.during_date && date != during {
+                return false;
+            }
         }
         self.terms.iter().all(|t| lower_body.contains(t) || sender.contains(t))
     }
 }
 
+fn is_audio_content(content: &ContentDto) -> bool {
+    match content {
+        ContentDto::Audio { .. } => true,
+        ContentDto::File { body, media } => {
+            media.mimetype.as_deref().is_some_and(|m| m.starts_with("audio/"))
+                || matches!(
+                    body.rsplit('.').next().map(str::to_ascii_lowercase).as_deref(),
+                    Some("mp3" | "ogg" | "opus" | "wav" | "flac" | "m4a" | "aac" | "weba")
+                )
+        }
+        _ => false,
+    }
+}
+
+fn is_image_content(content: &ContentDto) -> bool {
+    match content {
+        ContentDto::Image { .. } | ContentDto::Sticker { .. } => true,
+        ContentDto::File { media, .. } => media.mimetype.as_deref().is_some_and(|m| m.starts_with("image/")),
+        _ => false,
+    }
+}
+
+fn is_video_content(content: &ContentDto) -> bool {
+    match content {
+        ContentDto::Video { .. } => true,
+        ContentDto::File { media, .. } => media.mimetype.as_deref().is_some_and(|m| m.starts_with("video/")),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Seen, clock, empty_divider, wave_heights};
+    use super::{SearchFilter, Seen, clock, empty_divider, wave_heights};
+
+    #[test]
+    fn search_filter_handles_spaces_after_colons_and_dates() {
+        let f = SearchFilter::parse("has: audio from: @alice before: 2026-12-31");
+        assert!(f.has_audio);
+        assert_eq!(f.from.as_deref(), Some("alice"));
+        assert_eq!(f.before_date, chrono::NaiveDate::from_ymd_opt(2026, 12, 31));
+        assert!(f.terms.is_empty());
+    }
 
     #[test]
     fn dividers_over_nothing_drawn_are_dropped() {

@@ -208,6 +208,7 @@ jobs:
           # Windows x64: aws-lc-sys (matrix-sdk -> reqwest -> rustls) needs
           # NASM objects; use AWS's prebuilt, CI-verified ones.
           AWS_LC_SYS_PREBUILT_NASM: '1'
+          HORO_KLIPY_KEY: ${{ secrets.HORO_KLIPY_KEY }}
         run: cargo build --release --locked -p horo-desktop --target ${{ matrix.target }}
 
       # cargo-packager 0.11.8 saves the AppRun it downloads as 0764, and the
@@ -329,6 +330,7 @@ jobs:
       - name: Build
         env:
           RELEASE: '1'
+          HORO_KLIPY_KEY: ${{ secrets.HORO_KLIPY_KEY }}
         run: apps/ios/ios/build.sh ipa
 
       - name: Collect the .ipa
@@ -410,6 +412,7 @@ jobs:
           HORO_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           HORO_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           HORO_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          HORO_KLIPY_KEY: ${{ secrets.HORO_KLIPY_KEY }}
         run: apps/android/android/build.sh
 
       - name: Collect the .apk

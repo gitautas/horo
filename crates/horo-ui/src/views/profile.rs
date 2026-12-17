@@ -268,6 +268,7 @@ impl Render for ProfileCard {
                     .child(div().size(zpx(7.)).rounded_full().bg(match shown {
                         presence::Shown::Online => palette.online,
                         presence::Shown::Away => palette.idle,
+                        presence::Shown::Dnd => palette.danger,
                         presence::Shown::Offline => palette.offline,
                     }))
                     .child(presence::line(&dto, shown, now))

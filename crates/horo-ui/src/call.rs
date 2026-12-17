@@ -324,8 +324,12 @@ pub struct CallView {
     pub screen_audio_volumes: std::collections::HashMap<String, f32>,
     /// Whether the per-user call volume mixer popover is open.
     pub mixer_open: bool,
+    /// Whether the call soundboard popover is open.
+    pub soundboard_open: bool,
     /// Whether the call connection stats popover is open.
     pub stats_open: bool,
+    /// Remote participant identities whose screen share the user has opted in to watch.
+    pub watching_screens: std::collections::HashSet<String>,
     /// User minimized the bottom-right mini call modal.
     pub pip_hidden: bool,
     /// The pointer is over the mini call window: its controls show.
@@ -508,7 +512,9 @@ impl Store {
             participant_volumes: std::collections::HashMap::new(),
             screen_audio_volumes: std::collections::HashMap::new(),
             mixer_open: false,
+            soundboard_open: false,
             stats_open: false,
+            watching_screens: std::collections::HashSet::new(),
             pip_hidden: false,
             pip_hovered: false,
             popped_out: false,
@@ -601,6 +607,7 @@ impl Store {
                         if let Some(view) = &mut store.call {
                             view.identity = Some(call.identity.clone());
                         }
+                        call.set_attenuation(store.prefs.audio_attenuation);
                         for gone in audio.fallen_back() {
                             tracing::info!("the chosen {} wouldn't open ({}); using the system default", gone.which, gone.reason);
                             store.show_banner(
@@ -1056,6 +1063,73 @@ impl Store {
             }
         }
         self.sync_global_ptt(cx);
+    }
+
+    /// Set screen-share audio attenuation (`0.0..=1.0`): live in the call now,
+    /// and (`save`) persisted for future calls.
+    pub fn set_audio_attenuation(&mut self, amount: f32, save: bool, cx: &mut Context<Self>) {
+        let clamped = amount.clamp(0.0, 1.0);
+        if let Some(live) = &self.call_live {
+            live.call.set_attenuation(clamped);
+        }
+        self.prefs.audio_attenuation = clamped;
+        if save {
+            self.prefs.save(&Backend::global(cx).data_dir);
+        }
+        cx.notify();
+    }
+
+    /// Toggle the call soundboard popover.
+    pub fn toggle_call_soundboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = &mut self.call {
+            view.soundboard_open = !view.soundboard_open;
+            if view.soundboard_open {
+                view.mixer_open = false;
+                view.stats_open = false;
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn close_call_soundboard(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = &mut self.call
+            && view.soundboard_open
+        {
+            view.soundboard_open = false;
+            cx.notify();
+        }
+    }
+
+    /// Play a built-in soundboard preset into the active call.
+    pub fn play_soundboard_preset(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.prefs.soundboard_muted {
+            return;
+        }
+        let Some(live) = &self.call_live else { return };
+        let samples = crate::sounds::synthesize_soundboard(id);
+        live.call.play_soundboard(samples, self.prefs.soundboard_volume);
+        cx.notify();
+    }
+
+    /// Opt in to watching a remote participant's screen share ("Watch Stream").
+    pub fn watch_screen(&mut self, identity: String, cx: &mut Context<Self>) {
+        if let Some(view) = &mut self.call {
+            view.watching_screens.insert(identity.clone());
+            view.focus = FocusMode::Pinned(horo_rtc::call::screen_key(&identity));
+            cx.notify();
+        }
+    }
+
+    /// Stop watching a remote participant's screen share.
+    pub fn stop_watching_screen(&mut self, identity: &str, cx: &mut Context<Self>) {
+        if let Some(view) = &mut self.call {
+            view.watching_screens.remove(identity);
+            let key = horo_rtc::call::screen_key(identity);
+            if matches!(&view.focus, FocusMode::Pinned(k) if k == &key) {
+                view.focus = FocusMode::Grid;
+            }
+            cx.notify();
+        }
     }
 
     /// Move the noise gate's threshold: in the call now, and (`save`) for

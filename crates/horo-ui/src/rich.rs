@@ -25,6 +25,8 @@ pub struct Marks {
     pub link: bool,
     /// A link to a person (`https://matrix.to/#/@user:server`): a pill.
     pub mention: bool,
+    /// A Discord-style dynamic timestamp (`<t:UNIX:R>`): rendered as a pill.
+    pub timestamp: bool,
 }
 
 /// The user a `matrix.to` link points at, if it points at one.
@@ -123,6 +125,14 @@ impl Inline {
         let mut cursor = 0;
         let bytes = text.as_bytes();
         while let Some(at) = find_bare_entity(bytes, cursor) {
+            if let Some((len, epoch, style)) = parse_discord_timestamp(&text[at..]) {
+                self.push(&text[cursor..at], marks);
+                let now_epoch = chrono::Utc::now().timestamp();
+                let formatted = format_discord_timestamp(epoch, style, now_epoch);
+                self.push(&format!(" {formatted} "), Marks { timestamp: true, ..marks });
+                cursor = at + len;
+                continue;
+            }
             // Find the end of the non-whitespace token (stopping before `<` or `"`).
             let mut end = at;
             while end < bytes.len() && !bytes[end].is_ascii_whitespace() && !matches!(bytes[end], b'<' | b'"' | b'\'') {
@@ -395,6 +405,9 @@ fn find_bare_entity(bytes: &[u8], mut from: usize) -> Option<usize> {
         {
             return Some(from);
         }
+        if rest.len() >= 5 && &rest[..3] == b"<t:" {
+            return Some(from);
+        }
         if bytes[from] == b'@'
             && (from == 0 || !matches!(bytes[from - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' | b'.' | b'@'))
         {
@@ -403,6 +416,72 @@ fn find_bare_entity(bytes: &[u8], mut from: usize) -> Option<usize> {
         from += 1;
     }
     None
+}
+
+/// Parse a Discord-style dynamic timestamp at the start of `s`:
+/// `<t:1700000000>` or `<t:1700000000:R>` (styles: `t`, `T`, `d`, `D`, `f`, `F`, `R`).
+/// Returns `(consumed_bytes, unix_epoch_secs, style_char)`.
+pub fn parse_discord_timestamp(s: &str) -> Option<(usize, i64, char)> {
+    let rest = s.strip_prefix("<t:")?;
+    let close = rest.find('>')?;
+    let inner = &rest[..close];
+    let (num_str, style) = match inner.split_once(':') {
+        Some((n, st)) => {
+            let mut chars = st.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() || !matches!(ch, 't' | 'T' | 'd' | 'D' | 'f' | 'F' | 'R') {
+                return None;
+            }
+            (n, ch)
+        }
+        None => (inner, 'f'),
+    };
+    if num_str.is_empty() {
+        return None;
+    }
+    let epoch: i64 = num_str.parse().ok()?;
+    Some((3 + close + 1, epoch, style))
+}
+
+/// Format a Unix epoch timestamp according to Discord's `<t:UNIX:style>` rules
+/// in the user's local timezone.
+pub fn format_discord_timestamp(epoch: i64, style: char, now_epoch: i64) -> String {
+    use chrono::{Local, TimeZone};
+    if style == 'R' {
+        let diff = epoch - now_epoch;
+        let abs = diff.unsigned_abs();
+        if abs < 45 {
+            return if diff >= 0 { "in a few seconds".into() } else { "just now".into() };
+        }
+        let (val, unit) = if abs < 3600 {
+            ((abs + 30) / 60, "minute")
+        } else if abs < 86_400 {
+            ((abs + 1800) / 3600, "hour")
+        } else if abs < 86_400 * 30 {
+            ((abs + 43_200) / 86_400, "day")
+        } else if abs < 86_400 * 365 {
+            ((abs + 86_400 * 15) / (86_400 * 30), "month")
+        } else {
+            ((abs + 86_400 * 182) / (86_400 * 365), "year")
+        };
+        let plural = if val == 1 { "" } else { "s" };
+        return if diff >= 0 {
+            format!("in {val} {unit}{plural}")
+        } else {
+            format!("{val} {unit}{plural} ago")
+        };
+    }
+    let Some(dt) = Local.timestamp_opt(epoch, 0).single() else {
+        return epoch.to_string();
+    };
+    match style {
+        't' => dt.format("%H:%M").to_string(),
+        'T' => dt.format("%H:%M:%S").to_string(),
+        'd' => dt.format("%Y-%m-%d").to_string(),
+        'D' => dt.format("%-d %B %Y").to_string(),
+        'F' => dt.format("%A, %-d %B %Y %H:%M").to_string(),
+        _ => dt.format("%-d %B %Y %H:%M").to_string(), // 'f' default
+    }
 }
 
 /// Validate a bare Matrix user ID (`@localpart:server.tld`).

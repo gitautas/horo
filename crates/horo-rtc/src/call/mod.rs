@@ -289,6 +289,65 @@ fn frame_dbfs(frame: &[f32; FRAME]) -> f32 {
     if rms > 1e-6 { (20.0 * rms.log10()).clamp(-127.0, 0.0) } else { -127.0 }
 }
 
+/// Shared soundboard clip buffer: plays into both the outgoing microphone
+/// track and the local loudspeaker (sidetone).
+#[derive(Default)]
+struct SoundboardBuf {
+    tx: Vec<f32>,
+    tx_pos: usize,
+    rx: Vec<f32>,
+    rx_pos: usize,
+}
+
+impl SoundboardBuf {
+    fn play(&mut self, samples: Vec<f32>, volume: f32) {
+        let vol = volume.clamp(0.0, 2.0);
+        let scaled: Vec<f32> = samples.into_iter().map(|s| (s * vol).clamp(-1.0, 1.0)).collect();
+        self.tx = scaled.clone();
+        self.tx_pos = 0;
+        self.rx = scaled;
+        self.rx_pos = 0;
+    }
+
+    fn stop(&mut self) {
+        self.tx.clear();
+        self.tx_pos = 0;
+        self.rx.clear();
+        self.rx_pos = 0;
+    }
+
+    fn pull_tx(&mut self, frame: &mut [f32; FRAME]) -> bool {
+        if self.tx_pos >= self.tx.len() {
+            return false;
+        }
+        let n = (self.tx.len() - self.tx_pos).min(FRAME);
+        for i in 0..n {
+            frame[i] = (frame[i] + self.tx[self.tx_pos + i]).clamp(-1.0, 1.0);
+        }
+        self.tx_pos += n;
+        if self.tx_pos >= self.tx.len() {
+            self.tx.clear();
+            self.tx_pos = 0;
+        }
+        true
+    }
+
+    fn pull_rx(&mut self, frame: &mut [f32; FRAME]) -> bool {
+        if self.rx_pos >= self.rx.len() {
+            return false;
+        }
+        frame.fill(0.0);
+        let n = (self.rx.len() - self.rx_pos).min(FRAME);
+        frame[..n].copy_from_slice(&self.rx[self.rx_pos..self.rx_pos + n]);
+        self.rx_pos += n;
+        if self.rx_pos >= self.rx.len() {
+            self.rx.clear();
+            self.rx_pos = 0;
+        }
+        true
+    }
+}
+
 /// A joined call. Dropping it leaves.
 pub struct Call {
     commands: mpsc::UnboundedSender<Command>,
@@ -298,6 +357,11 @@ pub struct Call {
     /// The noise gate's threshold (dBFS, as f32 bits), read by the
     /// microphone each frame.
     gate: Arc<AtomicU32>,
+    /// Audio attenuation amount (`0.0..=1.0`, as f32 bits) applied to
+    /// screen-share audio when someone is speaking.
+    attenuation: Arc<AtomicU32>,
+    /// Active soundboard clip played into outgoing audio and local sidetone.
+    soundboard: Arc<Mutex<SoundboardBuf>>,
     /// Our own identity in the room.
     pub identity: String,
     task: tokio::task::JoinHandle<()>,
@@ -441,6 +505,8 @@ impl Call {
         let mut gate = NoiseGate::new(crate::audio::SAMPLE_RATE);
         gate.set_threshold(options.gate_threshold);
         let threshold = Arc::new(AtomicU32::new(options.gate_threshold.to_bits()));
+        let attenuation = Arc::new(AtomicU32::new(0.5f32.to_bits()));
+        let soundboard = Arc::new(Mutex::new(SoundboardBuf::default()));
         let microphone = Microphone {
             gate,
             threshold: threshold.clone(),
@@ -451,6 +517,7 @@ impl Call {
             muted: muted.clone(),
             events: events_tx,
             echo: None,
+            soundboard: soundboard.clone(),
         };
         let deafened = Arc::new(AtomicBool::new(false));
         let speaker = Speaker {
@@ -460,8 +527,20 @@ impl Call {
             deafened: deafened.clone(),
             local_speaking: local_speaking_tx,
             last_speaking: Vec::new(),
+            attenuation: attenuation.clone(),
+            duck_gain: 1.0,
+            soundboard: soundboard.clone(),
         };
-        Ok(Joined { call: Call { commands, muted, deafened, remotes, gate: threshold, identity, task }, microphone, speaker, events, screens, camera, screen, screen_audio })
+        Ok(Joined {
+            call: Call { commands, muted, deafened, remotes, gate: threshold, attenuation, soundboard, identity, task },
+            microphone,
+            speaker,
+            events,
+            screens,
+            camera,
+            screen,
+            screen_audio,
+        })
     }
 
     /// Stop sending the microphone, and tell the room.
@@ -524,6 +603,27 @@ impl Call {
     /// [`GATE_OFF_DB`] or below nothing is cut).
     pub fn set_gate_threshold(&self, db: f32) {
         self.gate.store(db.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Set screen-share audio attenuation (`0.0` = off, `1.0` = full ducking
+    /// while someone is speaking).
+    pub fn set_attenuation(&self, amount: f32) {
+        let clamped = amount.clamp(0.0, 1.0);
+        self.attenuation.store(clamped.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Play a 48 kHz mono PCM soundboard clip into the call and local speaker.
+    pub fn play_soundboard(&self, samples: Vec<f32>, volume: f32) {
+        if let Ok(mut sb) = self.soundboard.lock() {
+            sb.play(samples, volume);
+        }
+    }
+
+    /// Stop any currently playing soundboard clip.
+    pub fn stop_soundboard(&self) {
+        if let Ok(mut sb) = self.soundboard.lock() {
+            sb.stop();
+        }
     }
 
     pub fn is_deafened(&self) -> bool {
@@ -1714,6 +1814,7 @@ pub struct Microphone {
     muted: Arc<AtomicBool>,
     events: mpsc::UnboundedSender<CallEvent>,
     echo: Option<EchoCanceller>,
+    soundboard: Arc<Mutex<SoundboardBuf>>,
 }
 
 impl Microphone {
@@ -1748,7 +1849,12 @@ impl Microphone {
         // stretch of audio squeezed together.
         let rtp = self.rtp;
         self.rtp += FRAME as u64;
-        if self.muted.load(Ordering::Relaxed) {
+        let is_muted = self.muted.load(Ordering::Relaxed);
+        if is_muted {
+            frame.fill(0.0);
+        }
+        let has_soundboard = self.soundboard.lock().ok().is_some_and(|mut sb| sb.pull_tx(&mut frame));
+        if is_muted && !has_soundboard {
             return;
         }
         let db = frame_dbfs(&frame);
@@ -1774,6 +1880,9 @@ pub struct Speaker {
     /// Reports locally detected remote speakers to the engine.
     local_speaking: mpsc::UnboundedSender<Vec<String>>,
     last_speaking: Vec<String>,
+    attenuation: Arc<AtomicU32>,
+    duck_gain: f32,
+    soundboard: Arc<Mutex<SoundboardBuf>>,
 }
 
 impl Speaker {
@@ -1804,6 +1913,7 @@ impl Speaker {
         let Remotes { tracks, volumes, screen_volumes } = &mut *remotes;
         let live = tracks.values_mut().filter(|r| now.duration_since(r.last_packet) <= IDLE);
         let mut used = 0;
+        let mut screen_indices: Vec<usize> = Vec::new();
         let mut speaking_now = Vec::new();
         for remote in live {
             if used == self.frames.len() {
@@ -1831,10 +1941,34 @@ impl Speaker {
                         *s *= gain;
                     }
                 }
+                if remote.screen_audio {
+                    screen_indices.push(used);
+                }
                 used += 1;
             }
         }
         drop(remotes);
+        // Smoothly attenuate (duck) screen-share audio while anyone is speaking.
+        let atten = f32::from_bits(self.attenuation.load(Ordering::Relaxed)).clamp(0.0, 1.0);
+        let target_duck = if !speaking_now.is_empty() && atten > 0.001 { 1.0 - atten } else { 1.0 };
+        let alpha = if target_duck < self.duck_gain { 0.35 } else { 0.08 };
+        self.duck_gain += (target_duck - self.duck_gain) * alpha;
+        if (self.duck_gain - 1.0).abs() > 0.001 {
+            for idx in screen_indices {
+                for s in &mut self.frames[idx] {
+                    *s *= self.duck_gain;
+                }
+            }
+        }
+        // Mix local soundboard sidetone into the speaker unless deafened.
+        if !self.deafened.load(Ordering::Relaxed) {
+            if used == self.frames.len() {
+                self.frames.push([0.0; FRAME]);
+            }
+            if self.soundboard.lock().ok().is_some_and(|mut sb| sb.pull_rx(&mut self.frames[used])) {
+                used += 1;
+            }
+        }
         speaking_now.sort();
         if speaking_now != self.last_speaking {
             self.last_speaking = speaking_now.clone();

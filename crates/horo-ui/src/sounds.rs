@@ -252,6 +252,74 @@ pub fn start_ringback(volume: f32, output: Option<String>) -> Ringback {
     Ringback { stop }
 }
 
+/// Built-in soundboard presets (id, display name, emoji).
+pub const SOUNDBOARD_PRESETS: &[(&str, &str, &str)] = &[
+    ("airhorn", "airhorn", "📯"),
+    ("rimshot", "rimshot", "🥁"),
+    ("ding", "ding!", "🔔"),
+    ("sad", "sad trombone", "🎺"),
+    ("boing", "boing", "🌀"),
+    ("fanfare", "fanfare", "🎉"),
+    ("cricket", "crickets", "🦗"),
+    ("quack", "quack", "🦆"),
+];
+
+/// Synthesize a 48 kHz mono PCM soundboard clip for a built-in preset id.
+pub fn synthesize_soundboard(id: &str) -> Vec<f32> {
+    let notes: Vec<Note> = match id {
+        "airhorn" => vec![
+            note(0.0, 440.0, 0.14, Triangle, 0.9),
+            note(0.0, 554.0, 0.14, Triangle, 0.8),
+            note(0.16, 440.0, 0.14, Triangle, 0.9),
+            note(0.16, 554.0, 0.14, Triangle, 0.8),
+            note(0.32, 440.0, 0.45, Triangle, 0.95),
+            note(0.32, 554.0, 0.45, Triangle, 0.85),
+            note(0.32, 660.0, 0.45, Triangle, 0.75),
+        ],
+        "rimshot" => vec![
+            note(0.0, 140.0, 0.08, Triangle, 0.9),
+            note(0.14, 180.0, 0.08, Triangle, 0.85),
+            note(0.28, 820.0, 0.30, Triangle, 0.5),
+            note(0.28, 1240.0, 0.25, Sine, 0.4),
+        ],
+        "ding" => vec![
+            note(0.0, 1046.5, 0.55, Sine, 0.9),
+            note(0.0, 2093.0, 0.40, Sine, 0.45),
+        ],
+        "sad" => vec![
+            note(0.0, 311.1, 0.26, Triangle, 0.85),
+            note(0.28, 293.7, 0.26, Triangle, 0.85),
+            note(0.56, 277.2, 0.26, Triangle, 0.85),
+            slide(0.84, 261.6, 233.0, 0.55, 0.85),
+        ],
+        "boing" => vec![
+            slide(0.0, 180.0, 620.0, 0.18, 0.85),
+            slide(0.18, 620.0, 260.0, 0.14, 0.7),
+            slide(0.32, 260.0, 440.0, 0.16, 0.55),
+        ],
+        "fanfare" => vec![
+            note(0.0, 523.25, 0.11, Triangle, 0.8),
+            note(0.12, 659.25, 0.11, Triangle, 0.8),
+            note(0.24, 783.99, 0.11, Triangle, 0.85),
+            note(0.36, 1046.5, 0.42, Triangle, 0.9),
+        ],
+        "cricket" => vec![
+            note(0.0, 4100.0, 0.04, Sine, 0.5),
+            note(0.06, 4100.0, 0.04, Sine, 0.5),
+            note(0.12, 4100.0, 0.04, Sine, 0.5),
+            note(0.38, 4100.0, 0.04, Sine, 0.5),
+            note(0.44, 4100.0, 0.04, Sine, 0.5),
+            note(0.50, 4100.0, 0.04, Sine, 0.5),
+        ],
+        "quack" => vec![
+            slide(0.0, 540.0, 320.0, 0.13, 0.85),
+            slide(0.16, 520.0, 300.0, 0.15, 0.85),
+        ],
+        _ => vec![note(0.0, 880.0, 0.18, Sine, 0.8)],
+    };
+    render(&notes, 1.0)
+}
+
 /// Short synthesized cues for voice call events (Discord-style).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallCue {

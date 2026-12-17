@@ -15,6 +15,7 @@ pub enum Picked {
     Unicode(String),
     Emote(PackImageDto),
     Sticker(PackImageDto),
+    Gif { title: String, url: String },
 }
 
 /// Shortcode → image, for everything usable as an inline emote.
@@ -61,6 +62,7 @@ pub fn reaction_key(picked: &Picked) -> String {
     match picked {
         Picked::Unicode(emoji) => emoji.clone(),
         Picked::Emote(image) | Picked::Sticker(image) => image.url.clone(),
+        Picked::Gif { url, .. } => url.clone(),
     }
 }
 

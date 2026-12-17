@@ -306,6 +306,10 @@ impl Composer {
                     this.send_sticker(image.clone(), cx);
                     None
                 }
+                PickerEvent::Pick(Picked::Gif { title, url }) => {
+                    this.send_gif(title.clone(), url.clone(), cx);
+                    None
+                }
                 PickerEvent::Close => None,
             };
             this.input.update(cx, |state, cx| {
@@ -319,6 +323,33 @@ impl Composer {
         .detach();
         self.picker = Some((at, picker));
         cx.notify();
+    }
+
+    fn send_gif(&mut self, title: String, url: String, cx: &mut Context<Self>) {
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let (state, room_id, thread) = (backend.state.clone(), self.room_id.clone(), self.thread_root.clone());
+            async move {
+                let core = state.core().await?;
+                let bytes = horo_core::gif::download_bytes(&url).await?;
+                let slug: String = title
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .take(40)
+                    .collect();
+                let name = if slug.is_empty() { "animation.gif".to_owned() } else { format!("{slug}.gif") };
+                timeline::send_attachment_data(&core, &room_id, thread.as_deref(), &name, Some("image/gif".into()), bytes, None).await
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Err(e)) = task.await {
+                let _ = this.update(cx, |composer, cx| {
+                    composer.error = Some(format!("couldn't send GIF: {e}").into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     fn send_sticker(&mut self, image: horo_core::matrix::packs::PackImageDto, cx: &mut Context<Self>) {
@@ -794,7 +825,7 @@ impl Composer {
             cx.notify();
             return;
         }
-        let (body, msgtype) = expand_slash_command(&raw_body);
+        let (body, msgtype, silent) = expand_slash_command(&raw_body);
         if body.is_empty() {
             cx.notify();
             return;
@@ -804,8 +835,12 @@ impl Composer {
         self.save_draft(cx);
         self.stop_typing(cx);
         self.error = None;
-        let mentions = std::mem::take(&mut self.mentions);
-        let role_mentions = std::mem::take(&mut self.role_mentions);
+        let mentions = if silent { Vec::new() } else { std::mem::take(&mut self.mentions) };
+        let role_mentions = if silent { Vec::new() } else { std::mem::take(&mut self.role_mentions) };
+        if silent {
+            self.mentions.clear();
+            self.role_mentions.clear();
+        }
         let backend = Backend::global(cx);
         let job = {
             let (state, room_id, body, msgtype, mode) = (backend.state.clone(), self.room_id.clone(), body.clone(), msgtype.map(str::to_owned), mode.clone());
@@ -1274,10 +1309,18 @@ impl Render for Composer {
 }
 
 /// Expand Discord/Matrix slash commands (`/shrug`, `/tableflip`, `/unflip`,
-/// `/lenny`, `/me`, `/spoiler`) into `(body, optional msgtype)`.
-fn expand_slash_command(input: &str) -> (String, Option<&'static str>) {
+/// `/lenny`, `/me`, `/spoiler`, `/silent`, `/ts`, `/timestamp`) and `@silent`
+/// into `(body, optional msgtype, silent)`.
+fn expand_slash_command(input: &str) -> (String, Option<&'static str>, bool) {
+    // Discord-style `@silent <message>`: send as `m.notice` with no mentions.
+    if let Some(rest) = input.strip_prefix("@silent").filter(|r| r.starts_with(char::is_whitespace)) {
+        let trimmed = rest.trim();
+        if !trimmed.is_empty() {
+            return (trimmed.to_owned(), Some("m.notice"), true);
+        }
+    }
     let Some(rest) = input.strip_prefix('/') else {
-        return (input.to_owned(), None);
+        return (input.to_owned(), None, false);
     };
     let (cmd, arg) = match rest.split_once(char::is_whitespace) {
         Some((c, a)) => (c, a.trim()),
@@ -1291,30 +1334,65 @@ fn expand_slash_command(input: &str) -> (String, Option<&'static str>) {
         }
     };
     match cmd.to_ascii_lowercase().as_str() {
-        "shrug" => (append(r"¯\_(ツ)_/¯"), None),
-        "tableflip" => (append("(╯°□°)╯︵ ┻━┻"), None),
-        "unflip" => (append("┬─┬ノ( º _ ºノ)"), None),
-        "lenny" => (append("( ͡° ͜ʖ ͡°)"), None),
-        "me" if !arg.is_empty() => (arg.to_owned(), Some("m.emote")),
-        "spoiler" if !arg.is_empty() => (format!("||{arg}||"), None),
-        _ => (input.to_owned(), None),
+        "shrug" => (append(r"¯\_(ツ)_/¯"), None, false),
+        "tableflip" => (append("(╯°□°)╯︵ ┻━┻"), None, false),
+        "unflip" => (append("┬─┬ノ( º _ ºノ)"), None, false),
+        "lenny" => (append("( ͡° ͜ʖ ͡°)"), None, false),
+        "me" if !arg.is_empty() => (arg.to_owned(), Some("m.emote"), false),
+        "spoiler" if !arg.is_empty() => (format!("||{arg}||"), None, false),
+        "silent" if !arg.is_empty() => (arg.to_owned(), Some("m.notice"), true),
+        "ts" | "timestamp" => {
+            let now = chrono::Utc::now().timestamp();
+            let offset = parse_relative_offset(arg).unwrap_or(0);
+            let style = if offset != 0 { 'R' } else { 'f' };
+            (format!("<t:{}:{style}>", now + offset), None, false)
+        }
+        _ => (input.to_owned(), None, false),
     }
+}
+
+/// Parse a simple relative offset like `+30m`, `+2h`, `-1d`, `+90s` into seconds.
+fn parse_relative_offset(arg: &str) -> Option<i64> {
+    let s = arg.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("now") {
+        return Some(0);
+    }
+    let (sign, body) = if let Some(b) = s.strip_prefix('+') {
+        (1i64, b)
+    } else if let Some(b) = s.strip_prefix('-') {
+        (-1i64, b)
+    } else {
+        (1i64, s)
+    };
+    let (num_str, mult) = match body.as_bytes().last()? {
+        b's' | b'S' => (&body[..body.len() - 1], 1),
+        b'm' | b'M' => (&body[..body.len() - 1], 60),
+        b'h' | b'H' => (&body[..body.len() - 1], 3600),
+        b'd' | b'D' => (&body[..body.len() - 1], 86_400),
+        _ => return None,
+    };
+    let n: i64 = num_str.parse().ok()?;
+    Some(sign * n * mult)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::expand_slash_command;
+    use super::{expand_slash_command, parse_relative_offset};
 
     #[test]
     fn slash_commands_expand_cleanly() {
-        assert_eq!(expand_slash_command("/shrug"), (r"¯\_(ツ)_/¯".to_owned(), None));
-        assert_eq!(expand_slash_command("/shrug idk"), (r"idk ¯\_(ツ)_/¯".to_owned(), None));
-        assert_eq!(expand_slash_command("/tableflip"), ("(╯°□°)╯︵ ┻━┻".to_owned(), None));
-        assert_eq!(expand_slash_command("/unflip calm"), ("calm ┬─┬ノ( º _ ºノ)".to_owned(), None));
-        assert_eq!(expand_slash_command("/lenny"), ("( ͡° ͜ʖ ͡°)".to_owned(), None));
-        assert_eq!(expand_slash_command("/me waves"), ("waves".to_owned(), Some("m.emote")));
-        assert_eq!(expand_slash_command("/spoiler secret"), ("||secret||".to_owned(), None));
-        assert_eq!(expand_slash_command("/unknown hi"), ("/unknown hi".to_owned(), None));
+        assert_eq!(expand_slash_command("/shrug"), (r"¯\_(ツ)_/¯".to_owned(), None, false));
+        assert_eq!(expand_slash_command("/shrug idk"), (r"idk ¯\_(ツ)_/¯".to_owned(), None, false));
+        assert_eq!(expand_slash_command("/tableflip"), ("(╯°□°)╯︵ ┻━┻".to_owned(), None, false));
+        assert_eq!(expand_slash_command("/unflip calm"), ("calm ┬─┬ノ( º _ ºノ)".to_owned(), None, false));
+        assert_eq!(expand_slash_command("/lenny"), ("( ͡° ͜ʖ ͡°)".to_owned(), None, false));
+        assert_eq!(expand_slash_command("/me waves"), ("waves".to_owned(), Some("m.emote"), false));
+        assert_eq!(expand_slash_command("/spoiler secret"), ("||secret||".to_owned(), None, false));
+        assert_eq!(expand_slash_command("@silent late night"), ("late night".to_owned(), Some("m.notice"), true));
+        assert_eq!(expand_slash_command("/silent quiet msg"), ("quiet msg".to_owned(), Some("m.notice"), true));
+        assert_eq!(expand_slash_command("/unknown hi"), ("/unknown hi".to_owned(), None, false));
+        assert_eq!(parse_relative_offset("+2h"), Some(7200));
+        assert_eq!(parse_relative_offset("-30m"), Some(-1800));
     }
     use chrono::TimeZone;
     use gpui::{ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat};

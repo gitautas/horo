@@ -362,7 +362,7 @@ fn runs(inline: &Inline, colour: Hsla, spoilers_revealed: bool, palette: &Palett
             color: ink,
             background_color: if marks.spoiler {
                 Some(if spoilers_revealed { Hsla { a: 0.14, ..palette.text_tertiary } } else { ink })
-            } else if marks.code {
+            } else if marks.code || marks.timestamp {
                 Some(palette.inset)
             } else if marks.mention {
                 Some(Hsla { a: 0.24, ..palette.accent })
@@ -401,9 +401,15 @@ pub fn picture(
 ) -> AnyElement {
     let max = if sticker { STICKER_MAX } else { PICTURE_MAX };
     let (w, h) = fit(media.width, media.height, max, 48.);
-    let source = media.thumbnail_mxc.clone().or_else(|| media.mxc.clone());
-    // Twice the drawn size, for Retina screens.
-    let size = Some(((w * 2.) as u32, (h * 2.) as u32));
+    let is_gif = media.mimetype.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("image/gif"));
+    let source = if is_gif {
+        media.mxc.clone().or_else(|| media.thumbnail_mxc.clone())
+    } else {
+        media.thumbnail_mxc.clone().or_else(|| media.mxc.clone())
+    };
+    // Twice the drawn size, for Retina screens — except GIFs, where thumbnails
+    // flatten the animation into a single static frame.
+    let size = if is_gif { None } else { Some(((w * 2.) as u32, (h * 2.) as u32)) };
     let (image, cutout) = source
         .as_deref()
         .and_then(|mxc| Media::image_with_cutout(mxc, size, cx))
@@ -432,7 +438,14 @@ pub fn picture(
     let frame = match image {
         // Rounded itself: gpui clips children to a rectangle, whatever the
         // frame's corners.
-        Some(image) => frame.child(img(image).size_full().aspect_ratio(w / h).when(!frameless, |i| i.rounded(zpx(10.))).object_fit(gpui::ObjectFit::Contain)),
+        Some(image) => frame.child(
+            img(image)
+                .id(ElementId::Name(SharedString::from(format!("{id}/img"))))
+                .size_full()
+                .aspect_ratio(w / h)
+                .when(!frameless, |i| i.rounded(zpx(10.)))
+                .object_fit(gpui::ObjectFit::Contain),
+        ),
         None => frame.flex().items_center().justify_center().child(div().text_xs().text_color(palette.text_tertiary).child("loading…")),
     };
     frame.on_click(move |_, _, cx| on_open(cx)).into_any_element()

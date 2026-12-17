@@ -393,6 +393,14 @@ const SPACES_EVERY: Duration = Duration::from_secs(2);
 
 impl Store {
     pub fn new(cx: &mut Context<Self>) -> Store {
+        let prefs = Prefs::load(&Backend::global(cx).data_dir);
+        let manual_presence = match prefs.presence_mode {
+            crate::prefs::PresenceMode::Online => None,
+            crate::prefs::PresenceMode::Away => Some(OwnPresence::Unavailable),
+            crate::prefs::PresenceMode::Dnd => Some(OwnPresence::Online),
+            crate::prefs::PresenceMode::Invisible => Some(OwnPresence::Offline),
+        };
+        let away = matches!(prefs.presence_mode, crate::prefs::PresenceMode::Away);
         let mut store = Store {
             phase: Phase::Restoring,
             error: None,
@@ -418,7 +426,7 @@ impl Store {
             settings_list: false,
             lightbox: None,
             banner: None,
-            prefs: Prefs::load(&Backend::global(cx).data_dir),
+            prefs,
             watch: Watch::default(),
             window_active: true,
             sounded: [None, None],
@@ -434,8 +442,8 @@ impl Store {
             update_watch: false,
             zoom_epoch: 0,
             last_activity: Instant::now(),
-            away: false,
-            manual_presence: None,
+            away,
+            manual_presence,
             profile_card: None,
             call: None,
             call_live: None,
@@ -839,6 +847,9 @@ impl Store {
                     store.watch.reset();
                     store.alert(cx);
                     store.watch_presence(cx);
+                    if let Some(own) = store.manual_presence {
+                        store.publish_own(own, cx);
+                    }
                     store.spaces_fetched = None;
                     store.refresh_spaces(cx);
                     store.apply_resume(cx);
@@ -1443,19 +1454,52 @@ impl Store {
         }
     }
 
+    /// Manually pick Online, Away, Do Not Disturb, or Invisible from the bottom-left user bar.
+    pub fn set_presence_mode(&mut self, mode: crate::prefs::PresenceMode, cx: &mut Context<Self>) {
+        use crate::prefs::PresenceMode;
+        self.prefs.presence_mode = mode;
+        self.prefs.save(&Backend::global(cx).data_dir);
+        let own = match mode {
+            PresenceMode::Online => {
+                self.manual_presence = None;
+                self.away = false;
+                OwnPresence::Online
+            }
+            PresenceMode::Away => {
+                self.manual_presence = Some(OwnPresence::Unavailable);
+                self.away = true;
+                OwnPresence::Unavailable
+            }
+            PresenceMode::Dnd => {
+                self.manual_presence = Some(OwnPresence::Online);
+                self.away = false;
+                OwnPresence::Online
+            }
+            PresenceMode::Invisible => {
+                self.manual_presence = Some(OwnPresence::Offline);
+                self.away = false;
+                OwnPresence::Offline
+            }
+        };
+        self.publish_own(own, cx);
+        cx.notify();
+    }
+
     /// Manually pick Online, Away, or Invisible from the bottom-left user bar.
     pub fn set_manual_presence(&mut self, presence: OwnPresence, cx: &mut Context<Self>) {
-        self.manual_presence = match presence {
-            OwnPresence::Online => None,
-            other => Some(other),
+        let mode = match presence {
+            OwnPresence::Online => crate::prefs::PresenceMode::Online,
+            OwnPresence::Unavailable => crate::prefs::PresenceMode::Away,
+            OwnPresence::Offline => crate::prefs::PresenceMode::Invisible,
         };
-        self.away = matches!(presence, OwnPresence::Unavailable);
-        self.publish_own(presence, cx);
-        cx.notify();
+        self.set_presence_mode(mode, cx);
     }
 
     /// Effective status shown in the bottom-left user bar.
     pub fn shown_own_presence(&self) -> (crate::presence::Shown, &'static str) {
+        if self.prefs.presence_mode == crate::prefs::PresenceMode::Dnd {
+            return (crate::presence::Shown::Dnd, "do not disturb");
+        }
         match self.manual_presence {
             Some(OwnPresence::Offline) => (crate::presence::Shown::Offline, "invisible"),
             Some(OwnPresence::Unavailable) => (crate::presence::Shown::Away, "away"),

@@ -15,6 +15,7 @@ use horo_core::matrix::presence::{Availability, PresenceDto};
 pub enum Shown {
     Online,
     Away,
+    Dnd,
     Offline,
 }
 
@@ -23,6 +24,7 @@ impl Shown {
         match self {
             Shown::Online => "online",
             Shown::Away => "away",
+            Shown::Dnd => "do not disturb",
             Shown::Offline => "offline",
         }
     }
@@ -68,7 +70,7 @@ pub fn last_seen(last_active_ms: Option<u64>, now_ms: u64) -> String {
 
 /// The line under a name: "online", or "away · last seen 12m ago".
 pub fn line(presence: &PresenceDto, shown: Shown, now_ms: u64) -> String {
-    let seen = if shown == Shown::Online { String::new() } else { last_seen(presence.last_active, now_ms) };
+    let seen = if matches!(shown, Shown::Online | Shown::Dnd) { String::new() } else { last_seen(presence.last_active, now_ms) };
     if seen.is_empty() { shown.word().to_owned() } else { format!("{} · last seen {seen}", shown.word()) }
 }
 

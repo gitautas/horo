@@ -76,6 +76,51 @@ impl RoomNotifyOverride {
     }
 }
 
+/// User-selected presence mode (persisted across restarts).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PresenceMode {
+    #[default]
+    Online,
+    Away,
+    /// Suppresses all desktop notifications, sounds, and call ringing.
+    Dnd,
+    /// Reports offline presence to the homeserver while staying connected.
+    Invisible,
+}
+
+/// Timeline message layout density (Discord-style Cozy vs Compact).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TimelineDensity {
+    #[default]
+    Cozy,
+    Compact,
+}
+
+/// A favorite GIF saved locally for quick reuse in the GIF picker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FavoriteGif {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub preview_url: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// A custom soundboard clip stored locally.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundboardClip {
+    pub id: String,
+    pub name: String,
+    pub emoji: String,
+    /// Local path to an audio file (`.ogg`/`.wav`), or `None` for built-in cues.
+    pub path: Option<String>,
+}
+
 /// A custom collapsible sidebar folder grouping rooms.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -182,6 +227,23 @@ pub struct Prefs {
     pub room_notify_overrides: std::collections::HashMap<String, RoomNotifyOverride>,
     /// Custom collapsible sidebar room folders.
     pub room_folders: Vec<RoomFolder>,
+    /// Selected presence mode (online, away, do not disturb, invisible).
+    pub presence_mode: PresenceMode,
+    /// Timeline layout density (cozy vs compact).
+    pub timeline_density: TimelineDensity,
+    /// Audio attenuation (0.0 = off, up to 1.0 = full ducking) applied to
+    /// screen-share audio while someone is speaking in a call.
+    pub audio_attenuation: f32,
+    /// Soundboard playback volume (`0.0..=1.0`).
+    pub soundboard_volume: f32,
+    /// Mute incoming/local soundboard clips.
+    pub soundboard_muted: bool,
+    /// User-added custom soundboard clips.
+    pub soundboard_clips: Vec<SoundboardClip>,
+    /// Optional KLIPY API key for free GIF search (falls back to `HORO_KLIPY_KEY`).
+    pub klipy_api_key: String,
+    /// Favorited GIFs for quick access in the GIF picker.
+    pub favorite_gifs: Vec<FavoriteGif>,
 }
 
 /// How many recent reactions are kept.
@@ -255,6 +317,14 @@ impl Default for Prefs {
             bookmarks: Vec::new(),
             room_notify_overrides: std::collections::HashMap::new(),
             room_folders: Vec::new(),
+            presence_mode: PresenceMode::default(),
+            timeline_density: TimelineDensity::default(),
+            audio_attenuation: 0.5,
+            soundboard_volume: 0.7,
+            soundboard_muted: false,
+            soundboard_clips: Vec::new(),
+            klipy_api_key: String::new(),
+            favorite_gifs: Vec::new(),
         }
     }
 }

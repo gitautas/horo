@@ -8,6 +8,7 @@
 pub mod dto;
 pub mod error;
 pub mod events;
+pub mod gif;
 pub mod link_preview;
 pub mod matrix;
 pub mod media_metadata;

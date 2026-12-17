@@ -57,10 +57,14 @@ pub struct Settings {
     volume: Entity<SliderState>,
     /// The noise gate's threshold, in dBFS.
     sensitivity: Entity<SliderState>,
-    /// Appearance: message text size, zoom, and a font typed by name.
+    /// Appearance: message text size, zoom, font, and free KLIPY GIF key.
     text_size: Entity<SliderState>,
     zoom: Entity<SliderState>,
     font: Entity<InputState>,
+    klipy_key: Entity<InputState>,
+    /// Voice attenuation (ducking) and soundboard volume sliders.
+    attenuation: Entity<SliderState>,
+    soundboard_volume: Entity<SliderState>,
     /// Microphones and speakers, once listed.
     devices: Option<(Vec<DeviceInfo>, Vec<DeviceInfo>)>,
     /// The chosen microphone, listened to while the voice section is open.
@@ -233,6 +237,33 @@ impl Settings {
             }
         })
         .detach();
+        let klipy_key = cx.new(|cx| InputState::new(window, cx).placeholder("paste free key from partner.klipy.com").default_value(prefs.klipy_api_key.clone()));
+        cx.subscribe(&klipy_key, |this, input, event: &InputEvent, cx| {
+            if let InputEvent::PressEnter { .. } | InputEvent::Blur | InputEvent::Change = event {
+                let key = input.read(cx).value().trim().to_owned();
+                if key != this.store.read(cx).prefs.klipy_api_key {
+                    this.store.update(cx, |s, cx| s.update_prefs(|p| p.klipy_api_key = key, cx));
+                }
+            }
+        })
+        .detach();
+        let attenuation = cx.new(|_| SliderState::new().min(0.0).max(1.0).step(0.05).default_value(prefs.audio_attenuation));
+        cx.subscribe(&attenuation, |this, _, event: &SliderEvent, cx| {
+            let v = match event {
+                SliderEvent::Change(r) | SliderEvent::Release(r) => r.start(),
+            };
+            let save = matches!(event, SliderEvent::Release(_));
+            this.store.update(cx, |s, cx| s.set_audio_attenuation(v, save, cx));
+        })
+        .detach();
+        let soundboard_volume = cx.new(|_| SliderState::new().min(0.0).max(1.0).step(0.05).default_value(prefs.soundboard_volume));
+        cx.subscribe(&soundboard_volume, |this, _, event: &SliderEvent, cx| {
+            if let SliderEvent::Release(r) = event {
+                let v = r.start();
+                this.store.update(cx, |s, cx| s.update_prefs(|p| p.soundboard_volume = v, cx));
+            }
+        })
+        .detach();
 
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -258,6 +289,9 @@ impl Settings {
             text_size,
             zoom,
             font,
+            klipy_key,
+            attenuation,
+            soundboard_volume,
             devices: None,
             meter: None,
             loopback: None,
@@ -971,6 +1005,47 @@ impl Settings {
                             ),
                     ),
             )
+            .child(
+                card(palette)
+                    .child(field(
+                        palette,
+                        "attenuation",
+                        Some("how much screen-share audio ducks while someone is speaking in a call."),
+                    ))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().flex_1().child(Slider::new(&self.attenuation)))
+                            .child(
+                                div()
+                                    .w(zpx(40.))
+                                    .font_family(palette.mono_font.clone())
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .child(format!("{:.0}%", prefs.audio_attenuation * 100.)),
+                            ),
+                    )
+                    .child(field(
+                        palette,
+                        "soundboard volume",
+                        Some("loudness of soundboard clips played in calls."),
+                    ))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_3()
+                            .child(div().flex_1().child(Slider::new(&self.soundboard_volume)))
+                            .child(
+                                div()
+                                    .w(zpx(40.))
+                                    .font_family(palette.mono_font.clone())
+                                    .text_xs()
+                                    .text_color(palette.text_secondary)
+                                    .child(format!("{:.0}%", prefs.soundboard_volume * 100.)),
+                            ),
+                    ),
+            )
             .child(div().text_xs().text_color(palette.text_tertiary).child(
                 "echo cancellation and noise suppression are always on: horo's own, the same on every platform.",
             ))
@@ -1429,6 +1504,33 @@ impl Settings {
                     .child(Input::new(&self.font))
                     .child(field(palette, "message text", None))
                     .child(slider_row(&self.text_size, format!("{}px", prefs.message_font_size)))
+                    .child(field(palette, "message density", Some("cozy shows avatars and breathing room; compact fits more messages on screen.")))
+                    .child(
+                        h_flex().gap_2().children([
+                            (crate::prefs::TimelineDensity::Cozy, "cozy"),
+                            (crate::prefs::TimelineDensity::Compact, "compact"),
+                        ].into_iter().map(|(density, label)| {
+                            let on = prefs.timeline_density == density;
+                            div()
+                                .id(SharedString::from(format!("density-{label}")))
+                                .px(space(12.))
+                                .py(zpx(6.))
+                                .rounded(corner(8.))
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                .bg(if on { gpui::Hsla { a: 0.16, ..palette.accent } } else { palette.inset })
+                                .border_1()
+                                .border_color(if on { palette.accent } else { palette.border })
+                                .text_color(if on { palette.accent } else { palette.text_secondary })
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.update(cx, |s, cx| {
+                                        s.set_appearance(|p| p.timeline_density = density, cx);
+                                    });
+                                }))
+                        })),
+                    )
                     .child(
                         div()
                             .p(space(12.))
@@ -1559,7 +1661,19 @@ impl Render for Settings {
                 let prefs = self.store.read(cx).prefs.clone();
                 self.notifications(&prefs, &palette, cx)
             }
-            (SettingsSection::Packs, _) => self.packs.clone().map(|s| s.into_any_element()).unwrap_or_else(|| div().into_any_element()),
+            (SettingsSection::Packs, _) => v_flex()
+                .gap(space(16.))
+                .child(
+                    card(&palette)
+                        .child(field(
+                            &palette,
+                            "KLIPY GIF API key",
+                            Some("optional free key from partner.klipy.com for GIF search in the emoji & GIF picker."),
+                        ))
+                        .child(Input::new(&self.klipy_key)),
+                )
+                .children(self.packs.clone())
+                .into_any_element(),
             (SettingsSection::Appearance, _) => {
                 let prefs = self.store.read(cx).prefs.clone();
                 self.appearance(&prefs, &palette, window, cx)
@@ -1703,7 +1817,22 @@ impl Settings {
                         if key == "escape" {
                             this.recording_ptt = false;
                         } else if !key.is_empty() {
-                            let normalized = key.to_lowercase();
+                            let m = event.keystroke.modifiers;
+                            let mut parts: Vec<String> = Vec::new();
+                            if m.control {
+                                parts.push("control".into());
+                            }
+                            if m.alt {
+                                parts.push("alt".into());
+                            }
+                            if m.shift {
+                                parts.push("shift".into());
+                            }
+                            if m.platform {
+                                parts.push("super".into());
+                            }
+                            parts.push(key.to_lowercase());
+                            let normalized = parts.join("+");
                             this.recording_ptt = false;
                             this.store.update(cx, |s, cx| s.update_prefs(|p| p.ptt_key = normalized, cx));
                         }
@@ -1881,7 +2010,7 @@ fn section_matches(section: SettingsSection, needle: &str) -> bool {
         SettingsSection::Security => &["device", "verify", "backup", "recovery", "key", "encryption", "cross-signing"],
         SettingsSection::Voice => &["mic", "microphone", "speaker", "audio", "camera", "video", "noise", "gate", "sensitivity", "call", "push", "ptt", "keybind", "shortcut"],
         SettingsSection::Notifications => &["banner", "sound", "volume", "ring", "alert", "ping", "mute"],
-        SettingsSection::Packs => &["emoji", "emote", "sticker", "pack", "shortcode"],
+        SettingsSection::Packs => &["emoji", "emote", "sticker", "pack", "shortcode", "gif", "klipy"],
         SettingsSection::Appearance => &["theme", "accent", "color", "colour", "shade", "contrast", "font", "text", "size", "zoom", "link", "preview"],
         SettingsSection::About => &["version", "update", "changelog", "gpui", "matrix"],
     };
@@ -1909,8 +2038,21 @@ fn field(palette: &Palette, label: &str, hint: Option<&str>) -> gpui::Div {
         .children(hint.map(|h| div().text_xs().text_color(palette.text_tertiary).child(SharedString::from(h.to_owned()))))
 }
 
-/// Human-friendly label for a saved Push-to-Talk key name.
+/// Human-friendly label for a saved Push-to-Talk key or chord name.
 fn format_ptt_key(key: &str) -> String {
+    if key.contains('+') && key != "+" {
+        return key
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(format_single_key)
+            .collect::<Vec<_>>()
+            .join(" + ");
+    }
+    format_single_key(key)
+}
+
+fn format_single_key(key: &str) -> String {
     match key.to_ascii_lowercase().as_str() {
         "`" => "` (Backtick)".into(),
         " " | "space" => "Space".into(),
@@ -1919,9 +2061,10 @@ fn format_ptt_key(key: &str) -> String {
         "backspace" => "Backspace".into(),
         "delete" => "Delete".into(),
         "capslock" => "Caps Lock".into(),
-        "alt" => if cfg!(target_os = "macos") { "Option (Alt)".into() } else { "Alt".into() },
-        "control" => "Ctrl".into(),
+        "alt" | "option" => if cfg!(target_os = "macos") { "Option".into() } else { "Alt".into() },
+        "control" | "ctrl" => "Ctrl".into(),
         "shift" => "Shift".into(),
+        "super" | "meta" | "platform" | "cmd" => if cfg!(target_os = "macos") { "Cmd".into() } else { "Super".into() },
         "up" => "↑".into(),
         "down" => "↓".into(),
         "left" => "←".into(),

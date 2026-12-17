@@ -129,6 +129,7 @@ pub fn presence_dot(shown: Shown, size: Pixels, ring: Hsla, palette: &Palette) -
     let colour = match shown {
         Shown::Online => palette.online,
         Shown::Away => palette.idle,
+        Shown::Dnd => palette.danger,
         Shown::Offline => palette.offline,
     };
     div().absolute().right(gpui::px(-2.)).bottom(gpui::px(-2.)).size(size).rounded_full().bg(colour).border_2().border_color(ring)

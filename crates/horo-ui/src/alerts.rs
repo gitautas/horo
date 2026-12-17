@@ -75,12 +75,16 @@ impl Watch {
             return Outcome::default();
         };
         let mut outcome = Outcome::default();
+        let dnd = prefs.presence_mode == crate::prefs::PresenceMode::Dnd;
         let mut ring = false;
         let mut chirp = false;
         for room in rooms {
             let now = Seen::of(room);
             // A room we've only just heard of has nothing to compare with.
             let Some(before) = seen.insert(room.id.clone(), now) else { continue };
+            if dnd {
+                continue;
+            }
 
             let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let locally_muted = prefs.room_notify_overrides.get(&room.id).is_some_and(|o| o.is_muted_now(now_secs));
