@@ -401,15 +401,18 @@ pub fn picture(
 ) -> AnyElement {
     let max = if sticker { STICKER_MAX } else { PICTURE_MAX };
     let (w, h) = fit(media.width, media.height, max, 48.);
-    let is_gif = media.mimetype.as_deref().is_some_and(|m| m.eq_ignore_ascii_case("image/gif"));
-    let source = if is_gif {
+    let fetch_original = media
+        .mimetype
+        .as_deref()
+        .is_some_and(|m| m.eq_ignore_ascii_case("image/gif") || m.eq_ignore_ascii_case("image/svg+xml"));
+    let source = if fetch_original {
         media.mxc.clone().or_else(|| media.thumbnail_mxc.clone())
     } else {
         media.thumbnail_mxc.clone().or_else(|| media.mxc.clone())
     };
-    // Twice the drawn size, for Retina screens — except GIFs, where thumbnails
-    // flatten the animation into a single static frame.
-    let size = if is_gif { None } else { Some(((w * 2.) as u32, (h * 2.) as u32)) };
+    // Twice the drawn size, for Retina screens — except GIFs (thumbnails
+    // flatten animation) and SVGs (homeservers often don't thumbnail SVG).
+    let size = if fetch_original { None } else { Some(((w * 2.) as u32, (h * 2.) as u32)) };
     let (image, cutout) = source
         .as_deref()
         .and_then(|mxc| Media::image_with_cutout(mxc, size, cx))

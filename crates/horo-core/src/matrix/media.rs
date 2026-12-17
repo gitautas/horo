@@ -235,12 +235,20 @@ fn sniff_mime(bytes: &[u8]) -> Option<&'static str> {
         [0x00, 0x00, 0x00, _, b'f', b't', b'y', b'p', ..] => Some("video/mp4"),
         [b'O', b'g', b'g', b'S', ..] => Some("audio/ogg"),
         [b'I', b'D', b'3', ..] | [0xFF, 0xFB, ..] => Some("audio/mpeg"),
-        _ if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") => {
-            // SVG can carry script, so never serve it as an image; let it
-            // download as an opaque blob instead.
-            None
+        _ => {
+            // Trim optional UTF-8 BOM and leading ASCII whitespace before
+            // checking for SVG markup (GPUI rasterizes SVG safely via usvg
+            // with no scripting or network access).
+            let trimmed = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+            let trimmed = trimmed.iter().position(|b| !b.is_ascii_whitespace()).map_or(&[][..], |i| &trimmed[i..]);
+            if trimmed.starts_with(b"<svg")
+                || (trimmed.starts_with(b"<?xml") && trimmed.windows(4).take(512).any(|w| w == b"<svg"))
+            {
+                Some("image/svg+xml")
+            } else {
+                None
+            }
         }
-        _ => None,
     }
 }
 
@@ -480,8 +488,9 @@ mod tests {
         assert_eq!(sniff_mime(&[b'M', b'M', 0x00, 0x2A, 0, 0, 0, 8]), Some("image/tiff"));
         assert_eq!(sniff_mime(&[b'B', b'M', 0x3A, 0, 0, 0, 0, 0, 0, 0, 0x36, 0]), Some("image/bmp"));
         assert_eq!(sniff_mime(b"BMW is a car maker"), None);
-        // SVG can carry script, so it must never be served as a renderable image.
-        assert_eq!(sniff_mime(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"), None);
+        // GPUI rasterizes SVG safely via usvg (no scripting or external fetches).
+        assert_eq!(sniff_mime(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"), Some("image/svg+xml"));
+        assert_eq!(sniff_mime(b"  <?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\">"), Some("image/svg+xml"));
         assert_eq!(sniff_mime(b"whatever this is"), None);
     }
 

@@ -2,8 +2,7 @@ name: Install build dependencies
 description: >-
   The system packages the workspace builds against, for whichever OS the
   runner is. ci.yml and release.yml both use it, so CI builds against exactly
-  what the release does. A no-op on macOS (the Intel cross-build's nasm stays
-  in release.yml, since only that row needs it).
+  what the release does. A no-op on macOS.
 
 runs:
   using: composite

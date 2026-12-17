@@ -409,7 +409,6 @@ mod tests {
             "pub_date": "2026-11-27T00:00:00Z",
             "platforms": {
                 "macos-aarch64": { "url": format!("http://{addr}/bundle.app.tar.gz"), "signature": sig, "format": "app" },
-                "macos-x86_64": { "url": format!("http://{addr}/bundle.app.tar.gz"), "signature": sig, "format": "app" },
                 "linux-x86_64": { "url": format!("http://{addr}/bundle.AppImage"), "signature": sig, "format": "appimage" },
                 "linux-aarch64": { "url": format!("http://{addr}/bundle.AppImage"), "signature": sig, "format": "appimage" },
                 "linux-x86_64-deb": { "url": format!("http://{addr}/bundle_amd64.deb"), "signature": sig, "format": "appimage" },

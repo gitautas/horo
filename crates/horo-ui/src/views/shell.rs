@@ -1506,7 +1506,7 @@ impl Shell {
                                     .hover(|d| d.border_color(palette.accent))
                             }
                         })
-                        .child(img(logo(palette)).w(zpx(34.)).h(zpx(34. * 295.9 / 830.3)).flex_none()),
+                        .child(img(logo(palette)).size(zpx(28.)).flex_none()),
                 )
                 // What's here is written to you, mention or not.
                 .when(home_unread.count > 0, |d| d.child(unread_badge(home_unread.count, true, palette)))
@@ -3584,7 +3584,7 @@ pub fn resize_handle(pane: Pane, palette: &Palette) -> impl IntoElement {
 pub(crate) fn logo(palette: &Palette) -> std::sync::Arc<gpui::Image> {
     static LOGO: [std::sync::OnceLock<std::sync::Arc<gpui::Image>>; 2] = [std::sync::OnceLock::new(), std::sync::OnceLock::new()];
     let light = palette.text.l < palette.app.l;
-    LOGO[light as usize].get_or_init(|| std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, if light { String::from_utf8_lossy(crate::LOGO).replace("#fbecdc", "#0e1011").replace("#f2ba25", "#664400").into_bytes() } else { crate::LOGO.to_vec() }))).clone()
+    LOGO[light as usize].get_or_init(|| std::sync::Arc::new(gpui::Image::from_bytes(gpui::ImageFormat::Svg, if light { String::from_utf8_lossy(crate::LOGO).replace("#f7efe3", "#2b302e").replace("#e6b450", "#d49626").into_bytes() } else { crate::LOGO.to_vec() }))).clone()
 }
 
 /// A tile in the rail: a space's picture, or its initials on its accent

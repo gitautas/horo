@@ -143,11 +143,6 @@ jobs:
             target: aarch64-apple-darwin
             arch: aarch64
             formats: app,dmg
-          - name: macos-x86_64
-            platform: macos-latest          # Intel, cross-compiled on arm64
-            target: x86_64-apple-darwin
-            arch: x86_64
-            formats: app,dmg
           - name: linux-x86_64
             platform: ubuntu-24.04          # PipeWire 1.0 + glibc 2.39 baseline (Ubuntu 24.04+)
             target: x86_64-unknown-linux-gnu
@@ -177,12 +172,6 @@ jobs:
           submodules: true
 
       - uses: ./.github/actions/build-deps
-
-      # The Intel Mac row cross-builds libvpx with its x86 assembly
-      # (`--as=nasm` in crates/horo-rtc/build.rs); the runner has no nasm.
-      - name: Install libvpx build tools (Intel macOS)
-        if: matrix.target == 'x86_64-apple-darwin'
-        run: brew install nasm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -527,7 +516,6 @@ jobs:
             echo "${key} -> ${name} (${format})"
           done <<'TARGETS'
           macos-aarch64	app	_aarch64\.app\.tar\.gz$
-          macos-x86_64	app	_x86_64\.app\.tar\.gz$
           linux-x86_64	appimage	_(amd64|x86_64)\.AppImage$
           linux-aarch64	appimage	_(arm64|aarch64)\.AppImage$
           linux-x86_64-deb	appimage	_amd64\.deb$

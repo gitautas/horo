@@ -23,7 +23,7 @@ so a change to it takes effect for the next tag only once it is on `main`.
 
 | Platform | What users download | What the updater installs |
 |---|---|---|
-| macOS (Apple Silicon, Intel) | `.dmg` | `.app.tar.gz` |
+| macOS (Apple Silicon) | `.dmg` | `.app.tar.gz` |
 | Windows x64 | `-setup.exe` (NSIS, per user) | the same installer |
 | Linux x64, arm64 | `.AppImage`, `.deb` | the `.AppImage` or `.deb` (via `pkexec`) |
 
