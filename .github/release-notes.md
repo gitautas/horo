@@ -1,22 +1,8 @@
-## What's new in v0.14.0
+## What's new in v0.15.0
 
-### Voice & calls
-- **Global Push-to-Talk keybinds everywhere**: Push-to-Talk now works when horo isn't focused on macOS and Windows too (not just Linux/X11), and supports modifier chords like `Ctrl+Shift+V`.
-- **Audio attenuation**: Screen-share audio automatically ducks while someone in the call is speaking, with a slider in **Settings → Voice**.
-- **Call soundboard**: Play built-in sound clips right into your call from the new soundboard button in the call bar, with its own volume slider and mute toggle.
-- **Watch Stream & live previews**: Shared screens in calls now show a **Watch Stream** card until you choose to watch, and sidebar rooms show a **LIVE** badge and hover preview of who is in the call or streaming.
-
-### GIFs & animated images
-- **GIF picker & favorites**: Search and browse trending GIFs directly in the emoji picker (powered by KLIPY, with optional custom key in **Settings → Emotes & Stickers**) and star favorites for quick reuse.
-- **Animated GIFs**: GIFs now animate smoothly both in the picker previews and in the chat timeline.
-
-### Messaging, search & presence
-- **Smarter room search**: Filter by `from:`, `has:image|video|audio|file|link|poll|sticker`, `is:pinned`, `mentions:`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`, `during:YYYY-MM-DD`, and quoted `"exact phrases"` (spaces after colons like `has: audio` work too). Search automatically loads older room history when needed and shows a scrollable results list.
-- **Dynamic timestamps**: Send and read `<t:UNIX:style>` timestamps that adapt to everyone's local timezone, or type `/ts +2h` / `/ts now`.
-- **Cozy & Compact density**: Switch between Cozy and Compact message layouts in **Settings → Appearance**.
-- **Silent messages**: Prefix a message with `@silent ` or `/silent ` to send it without notifying anyone.
-- **Multi-select messages**: Right-click a message → **select message** to select multiple messages and copy, forward, or delete them together.
-- **Do Not Disturb & Invisible modes**: Set **Do Not Disturb** (silences all notifications, sounds, and call ringing) or **Invisible** from the bottom-left status menu; your choice now persists across restarts.
+- **New horo logo & app icons**: Redesigned the app logo and desktop icons (macOS, Linux, Windows) with a new wolf-tail speech-bubble mark, refreshed in-app rail and login sizing, and adapted light-mode colors.
+- **Inline SVG image rendering**: SVG images shared in chat now render inline safely via `usvg`.
+- **Platform & build cleanup**: macOS builds now target Apple Silicon (`aarch64`) only, and removed remaining legacy Tauri updater compatibility code.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
@@ -38,7 +24,7 @@ the old one. Your account and messages stay.
 These builds are **not code-signed** yet, so each OS warns on first launch. This is
 expected; here is how to get past it.
 
-### macOS — `.dmg` (Apple Silicon: `aarch64`, Intel: `x64`)
+### macOS — `.dmg` (Apple Silicon: `aarch64`)
 
 The app is ad-hoc signed but not notarized. On first launch macOS will refuse to
 open it ("Apple could not verify…"). Either:
