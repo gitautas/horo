@@ -1,24 +1,22 @@
-## What's new in v0.13.1
+## What's new in v0.14.0
 
-### Shared screens reach everyone in the call
+### Voice & calls
+- **Global Push-to-Talk keybinds everywhere**: Push-to-Talk now works when horo isn't focused on macOS and Windows too (not just Linux/X11), and supports modifier chords like `Ctrl+Shift+V`.
+- **Audio attenuation**: Screen-share audio automatically ducks while someone in the call is speaking, with a slider in **Settings → Voice**.
+- **Call soundboard**: Play built-in sound clips right into your call from the new soundboard button in the call bar, with its own volume slider and mute toggle.
+- **Watch Stream & live previews**: Shared screens in calls now show a **Watch Stream** card until you choose to watch, and sidebar rooms show a **LIVE** badge and hover preview of who is in the call or streaming.
 
-People whose computer can't play H.264 video (some Linux machines, for
-example) saw nothing when you shared your screen, even though they could see
-your camera. They now get your screen too. Only the person sharing needs this
-update.
+### GIFs & animated images
+- **GIF picker & favorites**: Search and browse trending GIFs directly in the emoji picker (powered by KLIPY, with optional custom key in **Settings → Emotes & Stickers**) and star favorites for quick reuse.
+- **Animated GIFs**: GIFs now animate smoothly both in the picker previews and in the chat timeline.
 
-A window that isn't changing also shows up straight away now, instead of
-staying blank until something on it moves.
-
-### If you're coming from v0.12
-
-v0.13.0 kept the screen from dimming or sleeping during a call on macOS,
-Windows, Linux and iPhone, and brought video to the iPhone and iPad app:
-videos in messages, other people's cameras and shared screens in calls, and
-your own camera. It also fixed upright phone videos playing on their side on
-macOS. Before that, v0.12 brought the iPhone and iPad app, an early Android
-test build, and removing the location from photos and videos before they're
-sent.
+### Messaging, search & presence
+- **Smarter room search**: Filter by `from:`, `has:image|video|audio|file|link|poll|sticker`, `is:pinned`, `mentions:`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`, `during:YYYY-MM-DD`, and quoted `"exact phrases"` (spaces after colons like `has: audio` work too). Search automatically loads older room history when needed and shows a scrollable results list.
+- **Dynamic timestamps**: Send and read `<t:UNIX:style>` timestamps that adapt to everyone's local timezone, or type `/ts +2h` / `/ts now`.
+- **Cozy & Compact density**: Switch between Cozy and Compact message layouts in **Settings → Appearance**.
+- **Silent messages**: Prefix a message with `@silent ` or `/silent ` to send it without notifying anyone.
+- **Multi-select messages**: Right-click a message → **select message** to select multiple messages and copy, forward, or delete them together.
+- **Do Not Disturb & Invisible modes**: Set **Do Not Disturb** (silences all notifications, sounds, and call ringing) or **Invisible** from the bottom-left status menu; your choice now persists across restarts.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
