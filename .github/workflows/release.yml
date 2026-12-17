@@ -1,9 +1,7 @@
 name: Release
 
-# The gpui desktop app, packaged by cargo-packager, plus the `latest.json` that
-# installed copies poll. The manifest also serves installs of the old Tauri
-# app: same signing key, same address, and each macOS entry listed under both
-# updaters' platform names, so those installs update straight into this one.
+# The desktop app, packaged by cargo-packager, plus the `latest.json` that
+# installed copies poll.
 
 on:
   # Pushing a `v*` tag runs CI (ci.yml); when that run finishes, this one
@@ -164,9 +162,7 @@ jobs:
             platform: windows-latest
             target: x86_64-pc-windows-msvc
             arch: x86_64
-            # NSIS only: it installs per user, so an update needs no elevation
-            # prompt the app can't answer (the Tauri releases' updates used it
-            # too; their MSI is gone).
+            # NSIS only: installs per user, so updates need no elevation prompt.
             formats: nsis
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 90
@@ -356,7 +352,8 @@ jobs:
           path: dist-release/*
 
   # The Android app, as an arm64 .apk for sideloading (apps/android). Signed
-  # with the release key the Tauri app's APKs carried (the ANDROID_KEYSTORE_*
+  # Signed with the release keystore in ANDROID_KEYSTORE_* secrets so each
+  # release can install over the previous one.
   # and ANDROID_KEY_* secrets), so it installs over them and over each other:
   # Android only replaces an app with one signed by the same key. Not in
   # latest.json: the app doesn't update itself on Android yet.
@@ -480,10 +477,8 @@ jobs:
       # build row, because parallel read-modify-writes of one asset lose
       # entries.
       #
-      # Two updaters read it. The gpui app's (cargo-packager-updater) keys
-      # platforms `macos-*`, `linux-*`, `windows-*` and needs `format`; the old
-      # Tauri app's keys macOS as `darwin-*` and ignores `format`. Linux and
-      # Windows keys are spelled alike, so only macOS is listed twice.
+      # `cargo-packager-updater` keys platforms `macos-*`, `linux-*`, and
+      # `windows-*` and requires `format`.
       #
       # The `linux-*-deb` entries serve horo's own Debian/Ubuntu updater, which
       # asks for them by name (`.target("linux-<arch>-deb")`). They say
@@ -510,10 +505,10 @@ jobs:
           gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" --jq '.body' > notes.txt
 
           platforms='{}'
-          while IFS='	' read -r keys format pattern; do
+          while IFS='	' read -r key format pattern; do
             name="$(grep -iE -- "${pattern}" <(cut -f2 assets.tsv) | head -n1 || true)"
             if [ -z "${name}" ]; then
-              echo "::error::No updater bundle for ${keys} matched /${pattern}/"
+              echo "::error::No updater bundle for ${key} matched /${pattern}/"
               exit 1
             fi
 
@@ -526,15 +521,13 @@ jobs:
             signature="$(gh api "repos/${GITHUB_REPOSITORY}/releases/assets/${sig_id}" \
               -H 'Accept: application/octet-stream')"
 
-            for key in ${keys//,/ }; do
-              platforms="$(jq -n --argjson p "${platforms}" --arg k "${key}" \
-                --arg url "${base}/${name}" --arg sig "${signature}" --arg format "${format}" \
-                '$p + { ($k): { signature: $sig, url: $url, format: $format } }')"
-              echo "${key} -> ${name} (${format})"
-            done
+            platforms="$(jq -n --argjson p "${platforms}" --arg k "${key}" \
+              --arg url "${base}/${name}" --arg sig "${signature}" --arg format "${format}" \
+              '$p + { ($k): { signature: $sig, url: $url, format: $format } }')"
+            echo "${key} -> ${name} (${format})"
           done <<'TARGETS'
-          macos-aarch64,darwin-aarch64	app	_aarch64\.app\.tar\.gz$
-          macos-x86_64,darwin-x86_64	app	_x86_64\.app\.tar\.gz$
+          macos-aarch64	app	_aarch64\.app\.tar\.gz$
+          macos-x86_64	app	_x86_64\.app\.tar\.gz$
           linux-x86_64	appimage	_(amd64|x86_64)\.AppImage$
           linux-aarch64	appimage	_(arm64|aarch64)\.AppImage$
           linux-x86_64-deb	appimage	_amd64\.deb$

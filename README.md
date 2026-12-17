@@ -46,11 +46,9 @@ HORO_TEST_HOMESERVER=http://localhost:8008 cargo test -p horo-core --test homese
 ```
 
 See [docs/releasing.md](docs/releasing.md) for packaging and release
-instructions. Tagging `v*` builds every desktop platform and publishes a signed
+instructions. Tagging `v*` builds every platform and publishes a signed
 release using `TAURI_SIGNING_PRIVATE_KEY` (and
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) in GitHub Actions secrets. The secrets
-keep the Tauri app's names because it is still that key: installs of the old
-app update with it too.
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) in GitHub Actions secrets.
 
 ## License
 Licensed under the [GNU Affero General Public License v3.0 or later](LICENSE) (`AGPL-3.0-or-later`).

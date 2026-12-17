@@ -15,18 +15,13 @@ path = "src/main.rs"
 # Installers and the updater's archives: `cargo build --release -p
 # horo-desktop`, then `cargo packager --release -p horo-desktop` (add
 # `--target <triple>` to both to cross-build; see docs/releasing.md).
-# The identifier is the Tauri app's, so an install updated from it keeps
-# its data, keychain entry and notification permission.
 [package.metadata.packager]
 product-name = "horo"
 identifier = "lt.uwu.uwum"
 description = "a cute matrix client"
 long-description = "horo — a Matrix client with end-to-end encryption and LiveKit voice, in the UwU design system."
 homepage = "https://github.com/gitautas/horo"
-# What the Tauri installer called the manufacturer (it had no publisher, so
-# the identifier's second part): the NSIS installer files the install under
-# HKCU\Software\<publisher>\horo, and matching it lets an update find a
-# Tauri install wherever the user put it, and leaves no stale key behind.
+# The NSIS installer stores its uninstall key under HKCU\Software\<publisher>\horo.
 publisher = "uwu"
 category = "SocialNetworking"
 icons = [
@@ -51,8 +46,7 @@ info-plist-path = "packaging/Info.plist"
 entitlements = "packaging/entitlements.plist"
 
 [package.metadata.packager.nsis]
-# Per user, in %LOCALAPPDATA%, as the Tauri installer did: no admin prompt,
-# and an update from that install lands in the same place.
+# Per user, in %LOCALAPPDATA%: no admin prompt required.
 installer-mode = "currentUser"
 
 # What the binary loads at run time: a display server's keyboard maps,

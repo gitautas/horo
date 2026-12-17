@@ -227,9 +227,9 @@ fn shortcuts() -> Vec<gpui::KeyBinding> {
     keys
 }
 
-/// The menu bar, as the Tauri build's: horo, Edit, View, Window. Edit's
-/// items drive whichever text field has focus (gpui-component's own
-/// actions), and are the system's own on macOS.
+/// The menu bar: horo, Edit, View, Window. Edit's items drive whichever text
+/// field has focus (gpui-component's own actions), and are the system's own on
+/// macOS.
 fn menus() -> Vec<gpui::Menu> {
     use gpui::{Menu, MenuItem, OsAction};
     use gpui_component::input;
@@ -290,9 +290,8 @@ pub fn open_window(cx: &mut App) -> anyhow::Result<()> {
     let window_bounds = saved.map_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1180.), px(780.)), cx)), |w| w.window_bounds());
     let options = WindowOptions {
         window_bounds: Some(window_bounds),
-        // No title bar: the traffic lights sit over the spaces rail, as the
-        // Tauri build's overlay title bar has them, and the columns' tops
-        // drag the window.
+        // Overlay title bar: the traffic lights sit over the spaces rail, and
+        // the columns' tops drag the window.
         titlebar: Some(TitlebarOptions {
             title: Some("horo".into()),
             appears_transparent: true,

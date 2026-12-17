@@ -16,7 +16,7 @@ use std::path::Path;
 
 use cargo_packager_updater::{Config, UpdaterBuilder, WindowsConfig, WindowsUpdateInstallMode};
 
-/// The bundle identifier of the released app (and of the Tauri app it
+/// The bundle identifier of the released app.
 /// replaces); dev bundles have their own, so they never update in place.
 #[cfg(target_os = "macos")]
 const RELEASE_IDENTIFIER: &str = "lt.uwu.uwum";
@@ -385,9 +385,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Confirm `cargo-packager-updater` accepts the dual-updater `latest.json`
-    /// written by `.github/workflows/release.yml` (with both `darwin-*` for
-    /// Tauri installs, `macos-*` for gpui installs, and `linux-*-deb` for
+    /// Confirm `cargo-packager-updater` accepts the `latest.json` written by
+    /// `.github/workflows/release.yml` (with `macos-*` and `linux-*-deb` for
     /// Debian/Ubuntu installs). When `HORO_UPDATER_TEST_DIR` points at a
     /// downloaded CI artifact directory, also downloads and verifies its real
     /// `.app.tar.gz` + `.sig` against `horo_core::update::PUBKEY`.
@@ -410,9 +409,7 @@ mod tests {
             "pub_date": "2026-11-27T00:00:00Z",
             "platforms": {
                 "macos-aarch64": { "url": format!("http://{addr}/bundle.app.tar.gz"), "signature": sig, "format": "app" },
-                "darwin-aarch64": { "url": format!("http://{addr}/bundle.app.tar.gz"), "signature": sig, "format": "app" },
                 "macos-x86_64": { "url": format!("http://{addr}/bundle.app.tar.gz"), "signature": sig, "format": "app" },
-                "darwin-x86_64": { "url": format!("http://{addr}/bundle.app.tar.gz"), "signature": sig, "format": "app" },
                 "linux-x86_64": { "url": format!("http://{addr}/bundle.AppImage"), "signature": sig, "format": "appimage" },
                 "linux-aarch64": { "url": format!("http://{addr}/bundle.AppImage"), "signature": sig, "format": "appimage" },
                 "linux-x86_64-deb": { "url": format!("http://{addr}/bundle_amd64.deb"), "signature": sig, "format": "appimage" },

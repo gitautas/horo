@@ -71,10 +71,9 @@ impl Backend {
     }
 
     /// Where the app keeps its session and stores, per platform: the
-    /// platform's app-data directory under the bundle identifier, where
-    /// the Tauri app kept them, so an install updated from it carries on
-    /// signed in with its keys. `HORO_DATA` points elsewhere (dev builds do,
-    /// so they never share the installed app's store).
+    /// platform's app-data directory under the bundle identifier. `HORO_DATA`
+    /// points elsewhere (dev builds use it so they never share the installed
+    /// app's store).
     pub fn default_data_dir() -> PathBuf {
         const IDENTIFIER: &str = "lt.uwu.uwum";
         let base = std::env::var_os("HORO_DATA").map(PathBuf::from);

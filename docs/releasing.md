@@ -38,26 +38,16 @@ signature; the app installs only a bundle that verifies against
 `horo_core::update::PUBKEY` (see `crates/horo-ui/src/updater.rs`).
 
 The private half is the `TAURI_SIGNING_PRIVATE_KEY` repository secret (and
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, if it has one). The names are from the
-Tauri app, whose key this still is: lose it and no installed copy can ever
-update again; leak it and anyone can push an update to every user.
+`TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, if it has one): lose it and no installed
+copy can ever update again; leak it and anyone can push an update to every user.
 
-The Android `.apk` is signed with the release key the Tauri app's APKs
-carried: `ANDROID_KEYSTORE_BASE64` (the keystore, base64),
+The Android `.apk` is signed with the release keystore in
+`ANDROID_KEYSTORE_BASE64` (base64-encoded keystore),
 `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS` and `ANDROID_KEY_PASSWORD`.
 Android only installs an `.apk` over an app signed with the same key, so this
-is what lets the gpui app replace a Tauri install, and each release the last.
-Lose or change it and every Android install has to be uninstalled (and signed
-in again); without it the release job fails rather than sign with another.
-
-### Installs of the Tauri app
-
-The Tauri app polls the same address with the same key. `latest.json` lists
-each macOS bundle under both updaters' names (`darwin-*` for Tauri,
-`macos-*` for cargo-packager-updater; Linux and Windows are spelled alike),
-so a Tauri install updates straight into the gpui app. The gpui app keeps
-the Tauri app's identifier (`lt.uwu.uwum`), data directory and keychain
-entry, so it starts signed in, with the same keys.
+lets each release update the previous one. Lose or change it and every Android
+install has to be uninstalled (and signed in again); without it the release job
+fails rather than sign with another.
 
 ## Building locally
 
