@@ -454,6 +454,38 @@ pub fn picture(
     frame.on_click(move |_, _, cx| on_open(cx)).into_any_element()
 }
 
+/// A remote `https://` GIF (e.g. from KLIPY's CDN), fetched directly from the
+/// CDN without uploading or proxying through the Matrix homeserver.
+pub fn remote_gif(id: &str, url: &str, palette: &Palette, cx: &mut App) -> AnyElement {
+    let image = Media::remote_image(url, cx);
+    let (w, h) = image
+        .as_ref()
+        .and_then(|img| imagesize::blob_size(img.bytes()).ok())
+        .map(|s| fit(Some(s.width as u64), Some(s.height as u64), PICTURE_MAX, 48.))
+        .unwrap_or_else(|| fit(None, None, PICTURE_MAX, 48.));
+    let open_url = url.to_owned();
+    let frame = div()
+        .id(ElementId::Name(SharedString::from(format!("{id}/remote-gif"))))
+        .w(zpx(w))
+        .h(zpx(h))
+        .rounded(zpx(10.))
+        .overflow_hidden()
+        .when(image.is_none(), |d| d.bg(palette.inset))
+        .cursor_pointer();
+    let frame = match image {
+        Some(image) => frame.child(
+            img(image)
+                .id(ElementId::Name(SharedString::from(format!("{id}/remote-gif-img"))))
+                .size_full()
+                .aspect_ratio(w / h)
+                .rounded(zpx(10.))
+                .object_fit(gpui::ObjectFit::Contain),
+        ),
+        None => frame.flex().items_center().justify_center().child(div().text_xs().text_color(palette.text_tertiary).child("loading…")),
+    };
+    frame.on_click(move |_, _, cx| cx.open_url(&open_url)).into_any_element()
+}
+
 /// What a card's click does.
 #[derive(Clone)]
 pub enum Open {

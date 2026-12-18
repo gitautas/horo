@@ -306,8 +306,8 @@ impl Composer {
                     this.send_sticker(image.clone(), cx);
                     None
                 }
-                PickerEvent::Pick(Picked::Gif { title, url }) => {
-                    this.send_gif(title.clone(), url.clone(), cx);
+                PickerEvent::Pick(Picked::Gif { url, .. }) => {
+                    this.send_gif(url.clone(), cx);
                     None
                 }
                 PickerEvent::Close => None,
@@ -325,29 +325,41 @@ impl Composer {
         cx.notify();
     }
 
-    fn send_gif(&mut self, title: String, url: String, cx: &mut Context<Self>) {
+    fn send_gif(&mut self, url: String, cx: &mut Context<Self>) {
+        let mode = std::mem::replace(&mut self.mode, Mode::Write);
+        self.error = None;
         let backend = Backend::global(cx);
         let task = backend.run({
-            let (state, room_id, thread) = (backend.state.clone(), self.room_id.clone(), self.thread_root.clone());
+            let (state, room_id, thread_root) = (backend.state.clone(), self.room_id.clone(), self.thread_root.clone());
             async move {
                 let core = state.core().await?;
-                let bytes = horo_core::gif::download_bytes(&url).await?;
-                let slug: String = title
-                    .chars()
-                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                    .take(40)
-                    .collect();
-                let name = if slug.is_empty() { "animation.gif".to_owned() } else { format!("{slug}.gif") };
-                timeline::send_attachment_data(&core, &room_id, thread.as_deref(), &name, Some("image/gif".into()), bytes, None).await
+                let reply_to = match mode {
+                    Mode::Reply { event_id, .. } => Some(event_id),
+                    Mode::Write => None,
+                };
+                let options = SendOptions {
+                    body: url,
+                    markdown: false,
+                    reply_to,
+                    thread_root,
+                    msgtype: None,
+                    emotes: Vec::new(),
+                    mentions: Vec::new(),
+                    role_mentions: Vec::new(),
+                };
+                timeline::send(&core, &room_id, options).await
             }
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(Err(e)) = task.await {
-                let _ = this.update(cx, |composer, cx| {
-                    composer.error = Some(format!("couldn't send GIF: {e}").into());
-                    cx.notify();
-                });
-            }
+            let err = match task.await {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            let _ = this.update(cx, |composer, cx| {
+                composer.error = Some(format!("couldn't send GIF: {err}").into());
+                cx.notify();
+            });
         })
         .detach();
     }

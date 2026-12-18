@@ -14,7 +14,7 @@ const KLIPY_BASE: &str = "https://api.klipy.com/api/v1";
 pub struct GifResult {
     pub id: String,
     pub title: String,
-    /// Full GIF URL suitable for uploading/sending.
+    /// Full GIF URL on KLIPY's CDN, sent directly without uploading to the homeserver.
     pub url: String,
     /// Smaller preview URL (GIF/WebP/PNG) for the picker grid.
     pub preview_url: String,
@@ -56,23 +56,22 @@ pub async fn search(api_key: &str, query: &str, limit: u32) -> Result<Vec<GifRes
     fetch(&url).await
 }
 
-/// Download raw image bytes for a GIF URL (capped at 16 MiB).
-pub async fn download_bytes(url: &str) -> Result<Vec<u8>> {
-    const MAX_BYTES: usize = 16 * 1024 * 1024;
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .user_agent("horo/gif-picker")
-        .build()
-        .map_err(|e| Error::Other(e.to_string()))?;
-    let resp = client.get(url).send().await.map_err(|e| Error::Other(e.to_string()))?;
-    if !resp.status().is_success() {
-        return Err(Error::Other(format!("GIF download failed: HTTP {}", resp.status())));
+/// If `body` is a standalone `https://` direct `.gif` URL (such as a KLIPY CDN
+/// link), return the trimmed URL so the timeline can render it inline without
+/// duplicating the raw link or uploading bytes to the Matrix homeserver.
+pub fn standalone_gif_url(body: &str) -> Option<&str> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
     }
-    let bytes = resp.bytes().await.map_err(|e| Error::Other(e.to_string()))?;
-    if bytes.len() > MAX_BYTES {
-        return Err(Error::Other("GIF exceeds 16 MiB limit".into()));
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return None;
     }
-    Ok(bytes.to_vec())
+    if !parsed.path().to_ascii_lowercase().ends_with(".gif") {
+        return None;
+    }
+    Some(trimmed)
 }
 
 async fn fetch(url: &str) -> Result<Vec<GifResult>> {
@@ -167,7 +166,22 @@ fn extract_dims(obj: Option<&serde_json::Value>) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_response;
+    use super::{parse_response, standalone_gif_url};
+
+    #[test]
+    fn detects_standalone_gif_urls() {
+        assert_eq!(
+            standalone_gif_url("https://static.klipy.com/cat/md.gif"),
+            Some("https://static.klipy.com/cat/md.gif")
+        );
+        assert_eq!(
+            standalone_gif_url("  https://media.klipy.com/wave.GIF?v=1  "),
+            Some("https://media.klipy.com/wave.GIF?v=1")
+        );
+        assert_eq!(standalone_gif_url("http://static.klipy.com/md.gif"), None);
+        assert_eq!(standalone_gif_url("check this out https://static.klipy.com/md.gif"), None);
+        assert_eq!(standalone_gif_url("https://static.klipy.com/photo.png"), None);
+    }
 
     #[test]
     fn parses_klipy_v1_and_tenor_compat_shapes() {

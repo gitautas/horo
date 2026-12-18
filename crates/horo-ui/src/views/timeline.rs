@@ -2750,6 +2750,10 @@ impl Timeline {
             }),
         };
         match &event.content {
+            ContentDto::Text { body, .. } if horo_core::gif::standalone_gif_url(body).is_some() => {
+                let url = horo_core::gif::standalone_gif_url(body).unwrap();
+                content::remote_gif(&id, url, palette, cx)
+            }
             ContentDto::Text { formatted: Some(html), .. } | ContentDto::Notice { formatted: Some(html), .. } if !event.is_emoji_only => {
                 let colour = if matches!(event.content, ContentDto::Notice { .. }) { palette.text_secondary } else { palette.text };
                 let blocks = self.blocks(html);
@@ -3455,6 +3459,9 @@ impl Timeline {
             ContentDto::Text { body, .. } => body,
             _ => return None,
         };
+        if horo_core::gif::standalone_gif_url(body).is_some() {
+            return None;
+        }
         let url = horo_core::link_preview::first_url(body)?;
         match self.link_previews.get(&url).cloned() {
             Some(LinkPreviewState::Ready(preview)) => {

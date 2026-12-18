@@ -237,7 +237,7 @@ pub async fn fetch(url: &str) -> Option<LinkPreview> {
     parse_html(url, &final_url, &host, &html)
 }
 
-/// Fetch a remote `https://` image (capped at 8 MiB) for embed thumbnails.
+/// Fetch a remote `https://` image (capped at 16 MiB) for embed thumbnails and CDN GIFs.
 pub async fn fetch_image(url: &str) -> Option<(String, Vec<u8>)> {
     let parsed = url::Url::parse(url).ok()?;
     if !is_safe_url(&parsed) {
@@ -269,7 +269,7 @@ pub async fn fetch_image(url: &str) -> Option<(String, Vec<u8>)> {
         _ => return None,
     };
 
-    const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+    const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
     if resp.content_length().is_some_and(|n| n as usize > MAX_IMAGE_BYTES) {
         return None;
     }
