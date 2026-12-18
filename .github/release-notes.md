@@ -1,8 +1,7 @@
-## What's new in v0.15.0
+## What's new in v0.15.1
 
-- **New horo logo & app icons**: Redesigned the app logo and desktop icons (macOS, Linux, Windows) with a new wolf-tail speech-bubble mark, refreshed in-app rail and login sizing, and adapted light-mode colors.
-- **Inline SVG image rendering**: SVG images shared in chat now render inline safely via `usvg`.
-- **Platform & build cleanup**: macOS builds now target Apple Silicon (`aarch64`) only, and removed remaining legacy Tauri updater compatibility code.
+- **KLIPY CDN GIFs**: GIFs picked from KLIPY are now sent as direct CDN URLs and rendered inline in the timeline instead of uploading copies to your Matrix homeserver, avoiding homeserver media storage growth.
+- **Cleaner room message previews**: Stripped Matrix reply fallback prefixes from room list message previews.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
