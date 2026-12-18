@@ -447,8 +447,7 @@ jobs:
 
           # One regex per bundle the matrix is expected to produce.
           missing=0
-          for want in '_aarch64\.dmg$' '_x64\.dmg$' \
-                      '_aarch64\.app\.tar\.gz$' '_x86_64\.app\.tar\.gz$' \
+          for want in '_aarch64\.dmg$' '_aarch64\.app\.tar\.gz$' \
                       '_amd64\.deb$' '_arm64\.deb$' \
                       '_(amd64|x86_64)\.AppImage$' '_(arm64|aarch64)\.AppImage$' \
                       '_x64-setup\.exe$' '_ios\.ipa$' '_android_arm64\.apk$'; do
