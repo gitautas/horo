@@ -1,0 +1,12 @@
+name: Hello World
+
+on:
+  pull_request:
+
+permissions: {}
+
+jobs:
+  hello-world:
+    runs-on: [self-hosted, macOS, ARM64, macerel]
+    steps:
+      - run: echo "hello world"
