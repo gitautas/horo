@@ -3,6 +3,9 @@
 //! A timeline is opened when the user selects a room and closed when they leave
 //! it. Threads get their own timeline keyed by `<room_id>|<thread_root>`, so a
 //! thread panel and the main timeline can be open side by side.
+//!
+//! An old message opens with what was said around it, apart from the live
+//! timeline: wherever a thread's root goes, [`around`] names that view.
 
 use std::sync::Arc;
 
@@ -20,7 +23,7 @@ use matrix_sdk::{
     },
 };
 use matrix_sdk_ui::timeline::{
-    RoomExt, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineReadReceiptTracking,
+    RoomExt, TimelineEventFocusThreadMode, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineReadReceiptTracking,
 };
 
 use crate::{
@@ -36,6 +39,17 @@ use crate::{
 
 /// How many events a single "load older messages" step fetches.
 pub const PAGE_SIZE: u16 = 40;
+
+/// The view of a room around one message, to pass as a `thread_root`. (An
+/// event ID starts with `$`, so this can't be mistaken for a thread.)
+pub fn around(event_id: &str) -> String {
+    format!("@{event_id}")
+}
+
+/// The message a view made by [`around`] is of; `None` for a real thread.
+pub fn around_what(thread_root: &str) -> Option<&str> {
+    thread_root.strip_prefix('@')
+}
 
 /// Key under which a timeline is stored. Threads are namespaced under their room.
 pub fn timeline_key(room_id: &RoomId, thread_root: Option<&str>) -> String {
@@ -75,6 +89,13 @@ pub async fn open(
     let room = core.room(&room_id.to_owned())?;
 
     let focus = match &thread_root {
+        // In a thread, that thread; otherwise the room, its threads' replies
+        // left out as in the live timeline.
+        Some(root) if let Some(target) = around_what(root) => TimelineFocus::Event {
+            target: EventId::parse(target)?,
+            num_context_events: PAGE_SIZE,
+            thread_mode: TimelineEventFocusThreadMode::Automatic { hide_threaded_events: true },
+        },
         Some(root) => TimelineFocus::Thread { root_event_id: EventId::parse(root)? },
         // Threaded replies are hidden from the live timeline because we surface
         // them through the thread summary chip instead, as the design does.
@@ -648,6 +669,11 @@ pub async fn paginate_back(
     // `true` means we've hit the start of the timeline.
     let reached_start = timeline.paginate_backwards(PAGE_SIZE).await?;
     Ok(reached_start)
+}
+
+/// Newer messages, for a view [`around`] an old one; `true` at the newest.
+pub async fn paginate_forward(core: &MatrixCore, room_id: &RoomId, thread_root: Option<&str>) -> Result<bool> {
+    Ok(get(core, room_id, thread_root).await?.paginate_forwards(PAGE_SIZE).await?)
 }
 
 pub async fn toggle_reaction(

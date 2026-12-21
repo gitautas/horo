@@ -189,6 +189,9 @@ pub struct Prefs {
     pub space_order: Vec<String>,
     /// Show OpenGraph link preview cards under pasted URLs.
     pub link_previews: bool,
+    /// Show them in encrypted rooms too. Off by default: fetching a preview
+    /// tells the linked site about a message only the room should know of.
+    pub link_previews_encrypted: bool,
     /// Private per-user notes (Discord-style), keyed by Matrix user ID.
     pub user_notes: std::collections::HashMap<String, String>,
     /// Cached custom status text (synced with MSC4133 `chat.commet.profile_status`).
@@ -301,6 +304,7 @@ impl Default for Prefs {
             collapsed_categories: Vec::new(),
             space_order: Vec::new(),
             link_previews: true,
+            link_previews_encrypted: false,
             user_notes: std::collections::HashMap::new(),
             custom_status: String::new(),
             screen_quality: ScreenQuality::default(),
@@ -339,6 +343,11 @@ impl Prefs {
         self.recent_reactions.retain(|k| k != key);
         self.recent_reactions.insert(0, key.to_owned());
         self.recent_reactions.truncate(MAX_RECENT_REACTIONS);
+    }
+
+    /// Whether links in a room may be fetched for a preview card.
+    pub fn previews_links(&self, room_encrypted: bool) -> bool {
+        self.link_previews && (!room_encrypted || self.link_previews_encrypted)
     }
 
     pub fn load(data_dir: &Path) -> Prefs {
@@ -383,6 +392,19 @@ mod tests {
         changed.save(&dir);
         assert_eq!(Prefs::load(&dir), changed);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn encrypted_rooms_preview_links_only_when_asked() {
+        // Settings saved before the encrypted-room choice existed.
+        let mut prefs: Prefs = serde_json::from_str(r#"{"linkPreviews":true}"#).unwrap();
+        assert!(prefs.previews_links(false));
+        assert!(!prefs.previews_links(true));
+        prefs.link_previews_encrypted = true;
+        assert!(prefs.previews_links(true));
+        prefs.link_previews = false;
+        assert!(!prefs.previews_links(true));
+        assert!(!prefs.previews_links(false));
     }
 
     #[test]

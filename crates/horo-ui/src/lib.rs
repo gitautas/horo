@@ -100,6 +100,8 @@ gpui::actions!(
         OpenQuickSwitcher,
         /// Search messages in the open room (⌘F on macOS, Ctrl+F elsewhere).
         FindInRoom,
+        /// Search messages everywhere (⌘⇧F on macOS, Ctrl+Shift+F elsewhere).
+        SearchMessages,
         /// Step to the previous / next channel in the sidebar (Alt+↑ / Alt+↓).
         PrevRoom,
         NextRoom,
@@ -205,8 +207,13 @@ fn shortcuts() -> Vec<gpui::KeyBinding> {
     let rtc_debug = "alt-cmd-shift-d";
     #[cfg(not(target_os = "macos"))]
     let rtc_debug = "ctrl-alt-shift-d";
+    #[cfg(target_os = "macos")]
+    let search = "cmd-shift-f";
+    #[cfg(not(target_os = "macos"))]
+    let search = "ctrl-shift-f";
     #[allow(unused_mut)]
     let mut keys = vec![
+        KeyBinding::new(search, SearchMessages, None),
         KeyBinding::new(zoom[0], ZoomIn, None),
         KeyBinding::new(zoom[1], ZoomIn, None),
         KeyBinding::new(zoom[2], ZoomOut, None),
@@ -266,6 +273,7 @@ fn menus() -> Vec<gpui::Menu> {
             vec![
                 MenuItem::action("Quick Switcher…", OpenQuickSwitcher),
                 MenuItem::action("Find in Room…", FindInRoom),
+                MenuItem::action("Search Messages…", SearchMessages),
                 MenuItem::separator(),
                 MenuItem::action("Zoom In", ZoomIn),
                 MenuItem::action("Zoom Out", ZoomOut),

@@ -25,13 +25,13 @@ use crate::theme::zpx;
 use crate::views::swipe;
 use crate::{
     backend::Backend,
-    FindInRoom, NextRoom, NextUnreadRoom, OpenQuickSwitcher, OpenSettings, PrevRoom, PrevUnreadRoom,
+    FindInRoom, NextRoom, NextUnreadRoom, OpenQuickSwitcher, OpenSettings, PrevRoom, PrevUnreadRoom, SearchMessages,
     presence,
     media::Media,
     rooms::{self, Filter, View},
     store::{Phase, SettingsSection, Store, Tone},
     theme::{Palette, corner, heading, label, space, text},
-    views::{menu, avatar::{accent_for, avatar, initials, presence_dot, room_avatar, with_presence}, composer::Composer, profile::{ProfileCard, same_target}, quick_switcher::{self, QuickSwitcher}, room_info::{OpenRoomSettings, RoomInfo}, room_settings::RoomSettings, space_settings::{self, SpaceSection, SpaceSettings}, invite_pane::InvitePane, invite_to_space::InviteToSpace, leave_space::LeaveSpace, category_dialog::CategoryDialog, explore::{Explore, Closed}, create_room::CreateRoom,
+    views::{menu, avatar::{accent_for, avatar, initials, presence_dot, room_avatar, with_presence}, composer::Composer, profile::{ProfileCard, same_target}, quick_switcher::{self, QuickSwitcher}, message_search::MessageSearch, room_info::{OpenRoomSettings, RoomInfo}, room_settings::RoomSettings, space_settings::{self, SpaceSection, SpaceSettings}, invite_pane::InvitePane, invite_to_space::InviteToSpace, leave_space::LeaveSpace, category_dialog::CategoryDialog, explore::{Explore, Closed}, create_room::CreateRoom,
         settings::Settings, timeline::{Timeline, TimelineAction}, verification, lightbox, voice},
 };
 
@@ -65,6 +65,7 @@ pub struct Shell {
     settings: Option<Entity<Settings>>,
     /// The ⌘K quick switcher, while it's open.
     quick_switcher: Option<Entity<QuickSwitcher>>,
+    message_search: Option<Entity<MessageSearch>>,
     /// The bottom-left status picker popover, when open.
     status_menu: Option<gpui::Point<gpui::Pixels>>,
     /// Inline custom status input inside `status_menu`.
@@ -110,6 +111,7 @@ impl Shell {
             this.follow_room(window, cx);
             this.follow_space(cx);
             this.follow_settings(window, cx);
+            this.follow_search(window, cx);
             this.follow_profile(window, cx);
             cx.notify()
         })
@@ -137,7 +139,7 @@ impl Shell {
             }
         })
         .detach();
-        let mut shell = Shell { store, timeline: None, info: None, explore: None, create: None, room_settings: None, invite: None, space_menu: None, room_menu: None, room_menu_can_delete: None, category_menu: None, category_dialog: None, invite_to_space: None, space_settings: None, leave_space: None, browse: None, settings: None, quick_switcher: None, status_menu: None, status_input, profile: None, focus, search, filter: Filter::All, filters_open: false, space_hierarchy: None, joining: HashSet::new(), inbox_open: false, inbox_tab: InboxTab::Unreads, shortcuts_open: false, #[cfg(not(desktop))] swiping_back: None, #[cfg(not(desktop))] searching: false };
+        let mut shell = Shell { store, timeline: None, info: None, explore: None, create: None, room_settings: None, invite: None, space_menu: None, room_menu: None, room_menu_can_delete: None, category_menu: None, category_dialog: None, invite_to_space: None, space_settings: None, leave_space: None, browse: None, settings: None, quick_switcher: None, message_search: None, status_menu: None, status_input, profile: None, focus, search, filter: Filter::All, filters_open: false, space_hierarchy: None, joining: HashSet::new(), inbox_open: false, inbox_tab: InboxTab::Unreads, shortcuts_open: false, #[cfg(not(desktop))] swiping_back: None, #[cfg(not(desktop))] searching: false };
         shell.follow_room(window, cx);
         shell.follow_space(cx);
         shell.follow_settings(window, cx);
@@ -316,6 +318,19 @@ impl Shell {
             self.settings = Some(cx.new(|cx| Settings::new(store, window, cx)));
         } else if !open {
             self.settings = None;
+        }
+    }
+
+    /// Build the message search when it opens; drop it, and what it read
+    /// into memory, when it closes.
+    fn follow_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.store.read(cx).message_search.clone() {
+            Some(request) if self.message_search.is_none() => {
+                let store = self.store.clone();
+                self.message_search = Some(cx.new(|cx| MessageSearch::new(store, request, window, cx)));
+            }
+            Some(_) => {}
+            None => self.message_search = None,
         }
     }
 
@@ -825,6 +840,7 @@ impl Shell {
         let rows: &[(&str, String)] = &[
             ("Quick switcher", format!("{mod_key}K")),
             ("Search in room", format!("{mod_key}F")),
+            ("Search all messages", format!("{mod_key}Shift+F")),
             ("Settings", format!("{mod_key},")),
             ("Keyboard shortcuts", format!("{mod_key}/")),
             ("Previous / next room", "Alt+↑ / Alt+↓".into()),
@@ -2868,7 +2884,11 @@ impl Shell {
     fn room_pane(&self, palette: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let store = self.store.read(cx);
         let room = store.room.as_ref().and_then(|id| store.rooms.iter().find(|r| r.id == *id)).cloned();
-        let (thread, thread_preview) = (store.thread.clone(), store.thread_preview.clone());
+        let (thread, thread_preview) = (
+            // Around an old message isn't in a thread.
+            store.thread.clone().filter(|t| horo_core::matrix::timeline::around_what(t).is_none()),
+            store.thread_preview.clone(),
+        );
 
         let header = room.as_ref().map(|r| self.room_header(r, palette, cx));
         // A thread replaces the room's timeline, said in a bar above it
@@ -2915,7 +2935,7 @@ impl Shell {
                         .on_click(cx.listener(|this, _, _, cx| this.store.update(cx, |s, cx| s.open_thread(None, cx)))),
                 )
         });
-        let in_thread = self.store.read(cx).thread.is_some();
+        let in_thread = thread.is_some();
         let (waiting, empty_account) = {
             let s = self.store.read(cx);
             let synced = matches!(s.sync, Some(SyncState::Running));
@@ -3255,6 +3275,13 @@ impl Render for Shell {
                     timeline.update(cx, |t, cx| t.open_search(window, cx));
                 }
             }))
+            .on_action(cx.listener(|this, _: &SearchMessages, _, cx| {
+                this.store.update(cx, |s, cx| {
+                    let last = s.last_message_search.clone();
+                    let (room, query) = last.map_or((None, String::new()), |l| (l.room, l.query));
+                    s.search_messages(room, query, cx);
+                });
+            }))
             .on_action(cx.listener(|this, _: &PrevRoom, _, cx| this.step_room(-1, false, cx)))
             .on_action(cx.listener(|this, _: &NextRoom, _, cx| this.step_room(1, false, cx)))
             .on_action(cx.listener(|this, _: &PrevUnreadRoom, _, cx| this.step_room(-1, true, cx)))
@@ -3308,6 +3335,7 @@ impl Render for Shell {
             .children(self.settings.clone())
             .children(self.shortcuts_modal(&palette, cx))
             .children(self.quick_switcher.clone())
+            .children(self.message_search.clone())
             .children(lightbox::lightbox(&self.store, &palette, window, cx))
             .children(voice::ringing(&self.store, &palette, cx))
             .children(self.explore.clone())

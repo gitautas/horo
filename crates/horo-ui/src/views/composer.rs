@@ -184,12 +184,9 @@ impl Composer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Composer {
-        let draft_key = match &thread_root {
-            Some(root) => format!("{room_id}/{root}"),
-            None => room_id.to_string(),
-        };
+        let draft_key = draft_key(&room_id, thread_root.as_deref());
         let saved_draft = store.read(cx).drafts.get(&draft_key).cloned().unwrap_or_default();
-        let placeholder = if thread_root.is_some() { "reply in the thread~".to_owned() } else { format!("say something cute in {room_name}~") };
+        let placeholder = if thread_root.as_deref().is_some_and(|t| timeline::around_what(t).is_none()) { "reply in the thread~".to_owned() } else { format!("say something cute in {room_name}~") };
         let input = cx.new(|cx| {
             let mut state = TextareaState::new(window, cx);
             state.set_auto_grow(1, 10, cx);
@@ -251,9 +248,14 @@ impl Composer {
     }
 
     fn draft_key(&self) -> String {
-        match &self.thread_root {
-            Some(root) => format!("{}/{root}", self.room_id),
-            None => self.room_id.to_string(),
+        draft_key(&self.room_id, self.thread_root.as_deref())
+    }
+
+    /// Something went out. From beside an old message, back to the newest,
+    /// where it shows.
+    fn sent(&self, cx: &mut Context<Self>) {
+        if self.thread_root.as_deref().and_then(timeline::around_what).is_some() {
+            self.store.update(cx, |s, cx| s.open_thread(None, cx));
         }
     }
 
@@ -352,7 +354,10 @@ impl Composer {
         });
         cx.spawn(async move |this, cx| {
             let err = match task.await {
-                Ok(Ok(())) => return,
+                Ok(Ok(())) => {
+                    let _ = this.update(cx, |composer, cx| composer.sent(cx));
+                    return;
+                }
                 Ok(Err(e)) => e.to_string(),
                 Err(e) => e.to_string(),
             };
@@ -380,7 +385,10 @@ impl Composer {
         });
         cx.spawn(async move |this, cx| {
             let error = match task.await {
-                Ok(Ok(())) => return,
+                Ok(Ok(())) => {
+                    let _ = this.update(cx, |composer, cx| composer.sent(cx));
+                    return;
+                }
                 Ok(Err(e)) => e.to_string(),
                 Err(e) => e.to_string(),
             };
@@ -597,7 +605,10 @@ impl Composer {
         });
         cx.spawn(async move |this, cx| {
             let error = match task.await {
-                Ok(Ok(())) => return,
+                Ok(Ok(())) => {
+                    let _ = this.update(cx, |composer, cx| composer.sent(cx));
+                    return;
+                }
                 Ok(Err(e)) => e.to_string(),
                 Err(e) => e.to_string(),
             };
@@ -790,7 +801,11 @@ impl Composer {
         let uploaded = (!files.is_empty()).then(|| self.upload(files, cx));
         if raw_body.is_empty() {
             if let Some(uploaded) = uploaded {
-                uploaded.detach();
+                cx.spawn(async move |this, cx| {
+                    uploaded.await;
+                    let _ = this.update(cx, |composer, cx| composer.sent(cx));
+                })
+                .detach();
             }
             cx.notify();
             return;
@@ -826,12 +841,13 @@ impl Composer {
                     Ok(Err(e)) => Some(e.to_string()),
                     Err(e) => Some(e.to_string()),
                 };
-                if let Some(e) = err {
-                    let _ = this.update(cx, |composer, cx| {
+                let _ = this.update(cx, |composer, cx| match err {
+                    Some(e) => {
                         composer.error = Some(format!("couldn't start poll: {e}").into());
                         cx.notify();
-                    });
-                }
+                    }
+                    None => composer.sent(cx),
+                });
             })
             .detach();
             cx.notify();
@@ -896,10 +912,21 @@ impl Composer {
                     }
                     cx.notify();
                 });
+            } else {
+                let _ = this.update(cx, |composer, cx| composer.sent(cx));
             }
         })
         .detach();
         cx.notify();
+    }
+}
+
+/// Where a draft is kept: with its thread, or its room (also when writing
+/// from beside an old message in it).
+fn draft_key(room_id: &OwnedRoomId, thread_root: Option<&str>) -> String {
+    match thread_root.filter(|t| timeline::around_what(t).is_none()) {
+        Some(root) => format!("{room_id}/{root}"),
+        None => room_id.to_string(),
     }
 }
 

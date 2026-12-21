@@ -199,7 +199,12 @@ impl Explore {
                             this.spaces.clear();
                         }
                         this.next_batch = None;
-                        this.error = Some(e);
+                        let server = &this.query.1;
+                        this.error = Some(if server.is_empty() {
+                            format!("couldn't load the directory — {e}")
+                        } else {
+                            format!("couldn't read {server}'s directory — {e}")
+                        });
                     }
                 }
                 cx.notify();
@@ -554,8 +559,7 @@ impl Render for Explore {
             };
             div().py(space(28.)).px(space(8.)).text_center().text_size(text(13.)).text_color(palette.text_tertiary).child(words)
         });
-        let error = self.error.clone().map(|e| {
-            let words = if server.is_empty() { format!("couldn't load the directory — {e}") } else { format!("couldn't read {server}'s directory — {e}") };
+        let error = self.error.clone().map(|words| {
             div()
                 .mb(zpx(12.))
                 .px(space(13.))

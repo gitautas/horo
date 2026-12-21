@@ -43,6 +43,14 @@ pub enum Phase {
     SignedIn(SessionInfo),
 }
 
+/// What a message search was opened with.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessageSearchRequest {
+    /// Only in this room.
+    pub room: Option<String>,
+    pub query: String,
+}
+
 pub struct Store {
     pub phase: Phase,
     /// The last sign-in failure, for the login screen.
@@ -69,6 +77,9 @@ pub struct Store {
     /// room's timeline; and the root's text, for the bar above it.
     pub thread: Option<String>,
     pub thread_preview: Option<String>,
+    /// The message search, while it's open; and the last one, to pick up.
+    pub message_search: Option<MessageSearchRequest>,
+    pub last_message_search: Option<MessageSearchRequest>,
     /// This device's cross-signing trust as the core reports it:
     /// `verified`, `unverified` or `unknown`.
     pub device_trust: Option<String>,
@@ -417,6 +428,8 @@ impl Store {
             room: None,
             thread: None,
             thread_preview: None,
+            message_search: None,
+            last_message_search: None,
             device_trust: None,
             device_trust_dismissed: false,
             verification: None,
@@ -1212,7 +1225,10 @@ impl Store {
     }
 
     pub fn open_room(&mut self, room: String, cx: &mut Context<Self>) {
-        if self.room.as_deref() != Some(room.as_str()) {
+        // Picking the room while looking at an old message in it goes back
+        // to the newest.
+        let around = self.thread.as_deref().is_some_and(|t| horo_core::matrix::timeline::around_what(t).is_some());
+        if self.room.as_deref() != Some(room.as_str()) || around {
             self.thread = None;
             self.thread_preview = None;
         }
@@ -1238,6 +1254,23 @@ impl Store {
         }
     }
 
+    /// Search messages: in one room, or (`None`) all of them.
+    pub fn search_messages(&mut self, room: Option<String>, query: String, cx: &mut Context<Self>) {
+        self.message_search = Some(MessageSearchRequest { room, query });
+        cx.notify();
+    }
+
+    /// Open a room at one message, however old, with what was said around it.
+    pub fn open_message(&mut self, room: String, event_id: &str, cx: &mut Context<Self>) {
+        let is_direct = self.rooms.iter().any(|r| r.id == room && r.is_direct);
+        let space = if is_direct { None } else { self.space_for_room(&room) };
+        if is_direct || space.is_some() {
+            self.open_space(space, cx);
+        }
+        self.open_room(room, cx);
+        self.open_thread(Some(horo_core::matrix::timeline::around(event_id)), cx);
+    }
+
     /// Show a thread of the open room in place of its timeline, or (`None`)
     /// go back to the room.
     pub fn open_thread(&mut self, root: Option<String>, cx: &mut Context<Self>) {
@@ -1248,6 +1281,9 @@ impl Store {
         self.thread_preview = None;
         cx.notify();
         let (Some(root), Some(room)) = (root, self.room.clone()) else { return };
+        if horo_core::matrix::timeline::around_what(&root).is_some() {
+            return;
+        }
         let Ok(room_id) = matrix_sdk::ruma::OwnedRoomId::try_from(room.as_str()) else { return };
         let backend = Backend::global(cx);
         let task = backend.run({

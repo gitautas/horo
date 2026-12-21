@@ -238,7 +238,7 @@ fn preview_from_content(json: &serde_json::Value) -> Option<String> {
 /// Clients that emit the legacy fallback put the quoted message at the top of
 /// `body` as `>`-prefixed lines followed by a blank line; without stripping it,
 /// a one-line preview shows the quoted Matrix user ID instead of the reply.
-fn strip_reply_fallback(body: &str) -> &str {
+pub(super) fn strip_reply_fallback(body: &str) -> &str {
     let mut rest = body;
     let mut stripped = false;
     while let Some(after_gt) = rest.strip_prefix('>') {

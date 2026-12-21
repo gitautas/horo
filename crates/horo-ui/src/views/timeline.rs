@@ -71,6 +71,10 @@ pub struct Timeline {
     early: Vec<Vec<Diff<TimelineItemDto>>>,
     paginating: bool,
     at_start: bool,
+    /// Showing what's around an old message: newer ones are being fetched,
+    /// or there are none newer.
+    paginating_forward: bool,
+    at_end: bool,
     /// Pages fetched to fill the screen since the room opened.
     fill_pages: u32,
     /// Pages fetched looking for where a restart left this timeline.
@@ -90,6 +94,9 @@ pub struct Timeline {
     menu: Option<(String, gpui::Point<gpui::Pixels>)>,
     /// Messages whose spoilers the reader has clicked to reveal.
     revealed_spoilers: HashSet<String>,
+    /// Remote GIFs the reader has clicked to load, by URL: not by message,
+    /// as an edit can point the same message at another server.
+    loaded_gifs: HashSet<String>,
     /// True when the viewport is scrolled up away from the newest messages.
     scrolled_up: bool,
     /// In-room message search (⌘F / Ctrl+F).
@@ -217,6 +224,7 @@ impl Timeline {
             let visible_end = event.visible_range.end;
             let is_scrolled = event.is_scrolled;
             let paginate = event.visible_range.start < PAGINATE_WITHIN;
+            let near_end = event.visible_range.end + PAGINATE_WITHIN >= event.count;
             let _ = this.update(cx, |timeline, cx| {
                 // Count real visible messages below the viewport (ignoring hidden
                 // call/state bookkeeping items at the tail).
@@ -250,6 +258,9 @@ impl Timeline {
                 if paginate {
                     timeline.paginate(cx);
                 }
+                if near_end {
+                    timeline.paginate_forward(cx);
+                }
             });
         });
         // Presence dots change with the store.
@@ -273,6 +284,8 @@ impl Timeline {
             early: Vec::new(),
             paginating: false,
             at_start: false,
+            paginating_forward: false,
+            at_end: false,
             fill_pages: 0,
             resume_pages: 0,
             error: None,
@@ -283,6 +296,7 @@ impl Timeline {
             playing: None,
             menu: None,
             revealed_spoilers: HashSet::new(),
+            loaded_gifs: HashSet::new(),
             zoom_epoch: 0,
             scrolled_up: false,
             search: None,
@@ -337,10 +351,54 @@ impl Timeline {
         }
         self.store.update(cx, |s, _| s.scroll_anchor = None);
         self.resume_scroll(cx);
+        if let Some(target) = self.around().map(str::to_owned) {
+            // A little of what came before it in view too.
+            if let Some(ix) = self.items.iter().position(|i| i.event.as_ref().and_then(|e| e.event_id.as_deref()) == Some(target.as_str())) {
+                self.list.scroll_to(ListOffset { item_ix: ix.saturating_sub(3), offset_in_item: gpui::px(0.) });
+            }
+            self.paginate_forward(cx);
+        }
         if self.search.is_some() {
             self.recompute_search_matches(false, cx);
         }
         cx.notify();
+    }
+
+    /// The old message this is a view around, rather than the room's newest
+    /// or a thread.
+    fn around(&self) -> Option<&str> {
+        timeline::around_what(self.thread_root.as_deref()?)
+    }
+
+    fn in_thread(&self) -> bool {
+        self.thread_root.is_some() && self.around().is_none()
+    }
+
+    /// Fetch newer messages, in a view around an old one: the others follow
+    /// the room's end by themselves.
+    fn paginate_forward(&mut self, cx: &mut Context<Self>) {
+        if self.around().is_none() || self.paginating_forward || self.at_end || !self.loaded {
+            return;
+        }
+        self.paginating_forward = true;
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let (state, room_id, thread) = (backend.state.clone(), self.room_id.clone(), self.thread_root.clone());
+            async move { timeline::paginate_forward(&*state.core().await?, &room_id, thread.as_deref()).await }
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |timeline, cx| {
+                timeline.paginating_forward = false;
+                match outcome {
+                    Ok(Ok(at_end)) => timeline.at_end = at_end,
+                    Ok(Err(e)) => tracing::warn!("paginating {} forward: {e}", timeline.room_id),
+                    Err(e) => tracing::warn!("paginating {} forward: {e}", timeline.room_id),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The first message at or below the top of the view, and how far
@@ -389,7 +447,8 @@ impl Timeline {
     /// The room is on screen, so what's in it has been seen: move the read
     /// marker (which clears its unread badge), at most once a second.
     fn mark_read(&mut self, cx: &mut Context<Self>) {
-        if self.marking_read {
+        // An old message on screen says nothing about the newest.
+        if self.marking_read || self.around().is_some() {
             return;
         }
         self.marking_read = true;
@@ -596,6 +655,10 @@ impl Timeline {
     }
 
     fn jump_to_present(&mut self, cx: &mut Context<Self>) {
+        if self.around().is_some() {
+            self.store.update(cx, |s, cx| s.open_thread(None, cx));
+            return;
+        }
         self.list.scroll_to(ListOffset { item_ix: self.items.len(), offset_in_item: zpx(0.) });
         self.scrolled_up = false;
         cx.notify();
@@ -1197,6 +1260,29 @@ impl Timeline {
                         })
                         .child(
                             div()
+                                .id("search-everything")
+                                .flex_none()
+                                .px(space(7.))
+                                .py(zpx(2.))
+                                .rounded(corner(6.))
+                                .bg(palette.raised)
+                                .border_1()
+                                .border_color(palette.border_subtle)
+                                .cursor_pointer()
+                                .text_size(text(10.5))
+                                .text_color(palette.accent)
+                                .hover(|d| d.border_color(palette.accent))
+                                .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("search the room's whole history").build(window, cx))
+                                .child("all history")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    let query = this.search.as_ref().map(|s| s.read(cx).value().to_string()).unwrap_or_default();
+                                    let room = this.room_id.to_string();
+                                    this.close_search(cx);
+                                    this.store.update(cx, |s, cx| s.search_messages(Some(room), query, cx));
+                                })),
+                        )
+                        .child(
+                            div()
                                 .id("search-prev")
                                 .px(space(6.))
                                 .py(zpx(2.))
@@ -1502,7 +1588,7 @@ impl Timeline {
             })));
         }
         // Inside a thread every reply is already in it.
-        if self.thread_root.is_none() && reactable && !confirming {
+        if !self.in_thread() && reactable && !confirming {
             let root = event.thread_root.clone().unwrap_or_else(|| id.clone());
             bar = bar.child(icon_button("thread", "icons/messages-square.svg", "reply in thread", palette.text_secondary).on_click(cx.listener(move |this, _, _, cx| {
                 this.store.update(cx, |s, cx| s.open_thread(Some(root.clone()), cx))
@@ -1823,7 +1909,7 @@ impl Render for Timeline {
         if !self.loaded {
             return div().size_full().flex().items_center().justify_center().text_color(palette.text_tertiary).child("loading…").into_any_element();
         }
-        let jump_bar = self.scrolled_up.then(|| {
+        let jump_bar = (self.scrolled_up || self.around().is_some()).then(|| {
             h_flex()
                 .id("jump-to-present")
                 .absolute()
@@ -1930,7 +2016,7 @@ impl Timeline {
                 cx.emit(TimelineAction::Reply { event_id: event_id.clone(), who: who.clone(), preview: preview.clone() });
             })));
         }
-        if self.thread_root.is_none() && reactable {
+        if !self.in_thread() && reactable {
             let root = event.thread_root.clone().unwrap_or_else(|| id.clone());
             list = list.child(menu::item("mm-thread", "reply in thread", true, None, palette).on_click(cx.listener(move |this, _, _, cx| {
                 close(this, cx);
@@ -2290,7 +2376,8 @@ impl Timeline {
                             .find(|i| i.kind != TimelineRowKind::ReadMarker && i.event.as_deref().is_none_or(|e| worth_showing(&e.content)))
                             .and_then(|prev| prev.event.as_deref())
                             .is_some_and(|prev| continues_group(prev, event));
-                    let search_hit = self.search_matches.get(self.search_cursor) == Some(&ix);
+                    let search_hit = self.search_matches.get(self.search_cursor) == Some(&ix)
+                        || (self.search.is_none() && event.event_id.is_some() && self.around() == event.event_id.as_deref());
                     self.message(event, continues, search_hit, palette, cx)
                 }
                 None => div().into_any_element(),
@@ -2752,7 +2839,15 @@ impl Timeline {
         match &event.content {
             ContentDto::Text { body, .. } if horo_core::gif::standalone_gif_url(body).is_some() => {
                 let url = horo_core::gif::standalone_gif_url(body).unwrap();
-                content::remote_gif(&id, url, palette, cx)
+                let auto = self.store.read(cx).prefs.link_previews && horo_core::gif::is_klipy_url(url);
+                if auto || self.loaded_gifs.contains(url) {
+                    return content::remote_gif(&id, url, palette, cx);
+                }
+                let url = url.to_owned();
+                content::unloaded_gif(&id, &url, palette).on_click(cx.listener(move |this, _, _, cx| {
+                    this.loaded_gifs.insert(url.clone());
+                    cx.notify();
+                })).into_any_element()
             }
             ContentDto::Text { formatted: Some(html), .. } | ContentDto::Notice { formatted: Some(html), .. } if !event.is_emoji_only => {
                 let colour = if matches!(event.content, ContentDto::Notice { .. }) { palette.text_secondary } else { palette.text };
@@ -3452,7 +3547,10 @@ impl Timeline {
     /// their accent, the time and any device warning, the reply, the body,
     /// reactions and the thread.
     fn link_preview(&mut self, event: &EventItemDto, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !self.store.read(cx).prefs.link_previews {
+        let store = self.store.read(cx);
+        // A room that isn't in the list counts as encrypted, to be safe.
+        let encrypted = store.rooms.iter().find(|r| r.id.as_str() == self.room_id.as_str()).is_none_or(|r| r.is_encrypted);
+        if !store.prefs.previews_links(encrypted) {
             return None;
         }
         let body = match &event.content {
@@ -3697,7 +3795,7 @@ impl Timeline {
         });
 
         let thread_target = event.event_id.clone();
-        let thread = event.thread_summary.as_ref().filter(|_| self.thread_root.is_none()).map(|t| {
+        let thread = event.thread_summary.as_ref().filter(|_| !self.in_thread()).map(|t| {
             let latest = t.latest_body.clone().map(|b| b.replace('\n', " "));
             h_flex()
                 .id(SharedString::from(format!("thread-chip/{}", thread_target.clone().unwrap_or_default())))
@@ -3928,21 +4026,21 @@ fn reaction(r: &ReactionDto, known: &HashMap<String, horo_core::matrix::packs::P
 /// Structured room-search filter (`from:`, `has:image|link|file|video|audio|poll|sticker`,
 /// `is:pinned`, `mentions:`, `before:YYYY-MM-DD`, `after:YYYY-MM-DD`, `during:YYYY-MM-DD`,
 /// quoted `"exact phrases"`, plus free-text terms).
-struct SearchFilter {
-    from: Option<String>,
-    mentions: Option<String>,
-    has_image: bool,
-    has_link: bool,
-    has_file: bool,
-    has_video: bool,
-    has_audio: bool,
-    has_poll: bool,
-    has_sticker: bool,
-    is_pinned: bool,
-    before_date: Option<chrono::NaiveDate>,
-    after_date: Option<chrono::NaiveDate>,
-    during_date: Option<chrono::NaiveDate>,
-    terms: Vec<String>,
+pub(super) struct SearchFilter {
+    pub(super) from: Option<String>,
+    pub(super) mentions: Option<String>,
+    pub(super) has_image: bool,
+    pub(super) has_link: bool,
+    pub(super) has_file: bool,
+    pub(super) has_video: bool,
+    pub(super) has_audio: bool,
+    pub(super) has_poll: bool,
+    pub(super) has_sticker: bool,
+    pub(super) is_pinned: bool,
+    pub(super) before_date: Option<chrono::NaiveDate>,
+    pub(super) after_date: Option<chrono::NaiveDate>,
+    pub(super) during_date: Option<chrono::NaiveDate>,
+    pub(super) terms: Vec<String>,
 }
 
 /// Maximum older history pages auto-fetched while searching when no matches
@@ -3993,7 +4091,7 @@ fn parse_search_date(s: &str) -> Option<chrono::NaiveDate> {
 }
 
 impl SearchFilter {
-    fn parse(raw: &str) -> Self {
+    pub(super) fn parse(raw: &str) -> Self {
         let mut f = Self {
             from: None,
             mentions: None,

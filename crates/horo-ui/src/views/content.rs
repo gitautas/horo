@@ -486,6 +486,27 @@ pub fn remote_gif(id: &str, url: &str, palette: &Palette, cx: &mut App) -> AnyEl
     frame.on_click(move |_, _, cx| cx.open_url(&open_url)).into_any_element()
 }
 
+/// Stands in for a remote GIF until the reader asks for it: fetching one shows
+/// their address to its host, so this names the host and fetches nothing.
+pub fn unloaded_gif(id: &str, url: &str, palette: &Palette) -> gpui::Stateful<gpui::Div> {
+    let host = url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_owned)).unwrap_or_default();
+    v_flex()
+        .id(ElementId::Name(SharedString::from(format!("{id}/unloaded-gif"))))
+        .w(zpx(280.))
+        .max_w_full()
+        .gap_1()
+        .px_3()
+        .py_2()
+        .rounded(zpx(10.))
+        .bg(palette.card)
+        .border_1()
+        .border_color(palette.border_subtle)
+        .cursor_pointer()
+        .hover(|d| d.border_color(palette.border_strong))
+        .child(div().text_sm().text_color(palette.accent).child("click to load GIF"))
+        .child(div().w_full().truncate().text_xs().text_color(palette.text_tertiary).child(format!("from {host}")))
+}
+
 /// What a card's click does.
 #[derive(Clone)]
 pub enum Open {

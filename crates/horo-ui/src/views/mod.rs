@@ -19,6 +19,7 @@ pub mod pack_settings;
 #[cfg(not(desktop))]
 pub mod pages;
 pub mod profile;
+pub mod message_search;
 pub mod quick_switcher;
 pub mod room_info;
 pub mod room_settings;

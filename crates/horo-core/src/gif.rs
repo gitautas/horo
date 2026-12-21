@@ -74,6 +74,14 @@ pub fn standalone_gif_url(body: &str) -> Option<&str> {
     Some(trimmed)
 }
 
+/// Whether a GIF may load without the reader asking: only from KLIPY. Any
+/// other host could be the sender's own server, logging who reads the room.
+pub fn is_klipy_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else { return false };
+    let Some(host) = parsed.domain() else { return false };
+    parsed.scheme() == "https" && (host == "klipy.com" || host.ends_with(".klipy.com"))
+}
+
 async fn fetch(url: &str) -> Result<Vec<GifResult>> {
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
@@ -166,7 +174,23 @@ fn extract_dims(obj: Option<&serde_json::Value>) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_response, standalone_gif_url};
+    use super::{is_klipy_url, parse_response, standalone_gif_url};
+
+    #[test]
+    fn only_klipy_hosts_load_by_themselves() {
+        assert!(is_klipy_url("https://static.klipy.com/cat/md.gif"));
+        assert!(is_klipy_url("https://KLIPY.com/md.gif"));
+        for url in [
+            "http://static.klipy.com/md.gif",
+            "https://evilklipy.com/md.gif",
+            "https://static.klipy.com.evil.example/md.gif",
+            "https://static.klipy.com@evil.example/md.gif",
+            "https://evil.example/static.klipy.com/md.gif",
+            "https://203.0.113.7/md.gif",
+        ] {
+            assert!(!is_klipy_url(url), "{url}");
+        }
+    }
 
     #[test]
     fn detects_standalone_gif_urls() {

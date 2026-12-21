@@ -22,9 +22,9 @@ use std::{
 use horo_core::{
     AppState, Event, EventSink, Host,
     dto::{ContentDto, Diff, RegisterAuth, RegisterStep, RoomMembership, RoomSummary, SendOptions, SessionInfo, TimelineItemDto},
-    matrix::{auth, media, profile, rooms, session, spaces, timeline},
+    matrix::{auth, media, profile, rooms, search::{Query, Search}, session, spaces, timeline},
 };
-use matrix_sdk::ruma::{OwnedRoomId, RoomId};
+use matrix_sdk::ruma::{OwnedRoomId, RoomId, events::room::message::RoomMessageEventContent};
 use tokio::sync::Notify;
 
 /// How long to wait for the server to reflect a change before giving up.
@@ -356,6 +356,83 @@ async fn messages_reach_the_other_person() {
     let event = theirs.event.as_ref().unwrap();
     assert!(!event.is_own);
     assert_eq!(event.sender, alice.info.user_id);
+}
+
+/// Messages from before Bob ever opened the room: not in his store until
+/// a search goes and gets it, then found, opened where it was said, and not
+/// fetched again.
+#[tokio::test(flavor = "multi_thread")]
+async fn search_reaches_back_past_what_was_loaded() {
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "historian").await;
+    let bob = Person::register(&server, "searcher").await;
+    let room_id = alice.create_room("archive").await;
+    rooms::invite(&*alice.core().await, &room_id, &bob.info.user_id).await.expect("invite");
+    bob.wait_for_room(&room_id, "the invite", |r| r.membership == RoomMembership::Invited).await;
+    rooms::join(&*bob.core().await, room_id.as_str(), &[]).await.expect("join");
+    bob.wait_for_room(&room_id, "the join", |r| r.membership == RoomMembership::Joined).await;
+
+    // Straight to the server, so nothing but the search brings it to Bob.
+    let core = alice.core().await;
+    let room = core.room(&room_id).unwrap();
+    let send = |body: String| {
+        let room = room.clone();
+        async move { room.send(RoomMessageEventContent::text_plain(body)).await.expect("send").response.event_id }
+    };
+    let needle = send("the buried Treasure map".into()).await;
+    for i in 0..130 {
+        send(format!("filler {i}")).await;
+    }
+
+    let core = bob.core().await;
+    let query = Query { terms: vec!["treas".into()], ..Query::default() };
+    let search = Search::new(core.clone());
+    let mut steps = 0;
+    let progress = loop {
+        let progress = search.fetch_older(Some(&room_id)).await.expect("a step back");
+        steps += 1;
+        if progress.finished || steps > 20 {
+            break progress;
+        }
+    };
+    assert!(progress.finished && progress.failed == 0, "{progress:?}");
+    assert!(steps >= 2, "130 messages are more than a page");
+    let found = search.find(&query, None, 50).await.expect("search");
+    assert_eq!(found.total, 1);
+    assert_eq!(found.hits[0].event_id, needle.as_str());
+    assert_eq!(&found.hits[0].snippet[found.hits[0].matched[0].clone()], "Treas");
+    assert!(found.hits[0].sender_name.is_some());
+
+    // Another search starts from what the first one got.
+    let again = Search::new(core.clone());
+    assert_eq!(again.find(&query, Some(&room_id), 50).await.unwrap().total, 1);
+    assert!(again.fetch_older(Some(&room_id)).await.unwrap().finished, "at most one look at what's new");
+
+    // Opened where it was said, then on towards now.
+    let view = timeline::around(needle.as_str());
+    let items = timeline::open(&bob.host, &core, &room_id, Some(view.clone())).await.expect("the view around it");
+    assert!(items.iter().any(|i| text_of(i) == Some("the buried Treasure map")));
+    assert!(!items.iter().any(|i| text_of(i) == Some("filler 129")), "only what's near it");
+    for _ in 0..10 {
+        if timeline::paginate_forward(&core, &room_id, Some(&view)).await.expect("newer messages") {
+            break;
+        }
+    }
+    let items = timeline::open(&bob.host, &core, &room_id, Some(view)).await.unwrap();
+    assert!(items.iter().any(|i| text_of(i) == Some("filler 129")));
+
+    // A deleted message is gone from the search too.
+    room.redact(&needle, None, None).await.expect("redact");
+    timeline::open(&bob.host, &core, &room_id, None).await.expect("bob's timeline");
+    let mut left = 1;
+    for _ in 0..50 {
+        left = search.find(&query, None, 50).await.unwrap().total;
+        if left == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    assert_eq!(left, 0);
 }
 
 /// Every way a picture reaches the server, checked by downloading what the
