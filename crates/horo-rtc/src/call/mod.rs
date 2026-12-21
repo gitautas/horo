@@ -137,6 +137,9 @@ pub struct CallOptions {
     pub refresh_token: Option<TokenSource>,
     /// Audio/video bitrate & FPS settings for outgoing encoders.
     pub media: MediaConfig,
+    /// Receive a shared screen only once [`Call::set_view`] asks for it,
+    /// rather than as soon as it's shared.
+    pub screens_on_request: bool,
 }
 
 impl Default for CallOptions {
@@ -147,8 +150,21 @@ impl Default for CallOptions {
             muted: false,
             refresh_token: None,
             media: MediaConfig::default(),
+            screens_on_request: false,
         }
     }
+}
+
+/// How someone's camera or shared screen is looked at here, which is what
+/// the server sends of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// Not at all: nothing is received or decoded, and once nobody watches,
+    /// its sender stops encoding it.
+    Paused,
+    /// At about this many pixels: the server sends the simulcast layer that
+    /// covers it.
+    Size(u32, u32),
 }
 
 /// Someone else in the room.
@@ -198,6 +214,7 @@ enum Command {
     Mute(bool),
     Video(Source, bool),
     ScreenAudio(bool),
+    View(String, View),
     Reconnect,
     Sever { signalling: bool },
     KillPublisher,
@@ -489,7 +506,9 @@ impl Call {
             // `open_link` has just sent the microphone's offer.
             offering: true,
             owners: HashMap::new(),
-            sized: std::collections::HashSet::new(),
+            views: HashMap::new(),
+            screens_on_request: options.screens_on_request,
+            asked: HashMap::new(),
             events: events_tx.clone(),
             pub_ice: IceConnectionState::New,
             sub_ice: IceConnectionState::New,
@@ -563,6 +582,12 @@ impl Call {
     /// Share system/screen audio in the call (`TrackSource::ScreenShareAudio`), or stop.
     pub fn set_screen_audio(&self, on: bool) {
         let _ = self.commands.send(Command::ScreenAudio(on));
+    }
+
+    /// How a camera (by its identity) or a shared screen (by its
+    /// [`screen_key`]) is looked at from now on, through reconnects too.
+    pub fn set_view(&self, key: &str, view: View) {
+        let _ = self.commands.send(Command::View(key.to_owned(), view));
     }
 
     pub fn is_muted(&self) -> bool {
@@ -725,6 +750,9 @@ struct Outgoing {
     /// to a track it has had no media on, so pausing a new one would keep
     /// it unwatchable for good.
     watched: bool,
+    /// The server's last word on who watches what, if it was "nobody" and
+    /// ignored: it stands once someone has subscribed.
+    ignored: Option<proto::SubscribedQualityUpdate>,
     mid: Option<Mid>,
     sid: Option<String>,
     /// The layers watched in the VP8 backup (when the track goes out as
@@ -745,6 +773,7 @@ impl Outgoing {
             codec: Arc::new(AtomicU8::new(video::encode_codec_tag(crate::video::preferred_outgoing_codec()))),
             layers_on: Arc::new(AtomicU8::new(video::ALL_LAYERS)),
             watched: false,
+            ignored: None,
             mid: None,
             sid: None,
             backup_layers_on: Arc::new(AtomicU8::new(0)),
@@ -775,10 +804,13 @@ impl Outgoing {
     }
 }
 
-/// The size we ask other people's cameras for: full 720p so large call tiles
+/// The size we ask other people's cameras for until we're told how they're
+/// shown (see [`Call::set_view`]): full 720p so large call tiles
 /// stay sharp on Retina/HiDPI displays (LiveKit still steps down automatically
 /// on congestion).
 const VIEW_SIZE: (u32, u32) = (1280, 720);
+/// Larger than any layer: the server sends the biggest there is.
+const BIGGEST: (u32, u32) = (7680, 4320);
 
 /// Fold a speakers update into who's speaking: the server sends only those
 /// whose state changed (started, stopped, or got louder or quieter).
@@ -879,8 +911,12 @@ struct Engine {
     offering: bool,
     /// Which participant each subscriber media line belongs to (by mid).
     owners: HashMap<String, (String, String)>,
-    /// Camera tracks we've told the server what size we want.
-    sized: std::collections::HashSet<String>,
+    /// How each camera and screen is looked at, where we've been told.
+    views: HashMap<String, View>,
+    /// A screen we've not been told about is paused.
+    screens_on_request: bool,
+    /// What we've asked the server for, by track sid.
+    asked: HashMap<String, View>,
     events: mpsc::UnboundedSender<CallEvent>,
     pub_ice: IceConnectionState,
     sub_ice: IceConnectionState,
@@ -905,15 +941,50 @@ fn ice_up(state: IceConnectionState) -> bool {
 }
 
 impl Engine {
-    /// Ask for each new camera track at [`VIEW_SIZE`] (by default the
-    /// server sends the biggest layer).
-    fn size_cameras(&mut self) {
-        let new: Vec<String> = self.participants.values().filter_map(|p| p.camera_sid.clone()).filter(|sid| !self.sized.contains(sid)).collect();
-        for sid in new {
-            if self.link.signal.track_settings(&sid, VIEW_SIZE.0, VIEW_SIZE.1).is_ok() {
-                self.sized.insert(sid);
+    /// How the camera or (with `screen`) shared screen under `key` is
+    /// looked at.
+    fn view(&self, key: &str, screen: bool) -> View {
+        self.views.get(key).copied().unwrap_or(match screen {
+            true if self.screens_on_request => View::Paused,
+            true => View::Size(BIGGEST.0, BIGGEST.1),
+            false => View::Size(VIEW_SIZE.0, VIEW_SIZE.1),
+        })
+    }
+
+    /// Ask the server for every video track the way it's looked at, where
+    /// that isn't what we last asked.
+    fn ask_for_views(&mut self) {
+        let tracks: Vec<(String, View)> = self
+            .participants
+            .values()
+            .flat_map(|p| {
+                let camera = p.camera_sid.clone().map(|sid| (sid, self.view(&p.identity, false)));
+                let screen = p.screen_sid.clone().map(|sid| (sid, self.view(&screen_key(&p.identity), true)));
+                camera.into_iter().chain(screen)
+            })
+            .collect();
+        for (sid, view) in tracks {
+            if self.asked.get(&sid) == Some(&view) {
+                continue;
+            }
+            let size = match view {
+                View::Paused => None,
+                View::Size(width, height) => Some((width, height)),
+            };
+            tracing::debug!("{}: asking for {sid} {view:?}", self.identity);
+            if self.link.signal.track_settings(&sid, size).is_ok() {
+                self.asked.insert(sid, view);
             }
         }
+    }
+
+    fn set_view(&mut self, key: String, view: View) {
+        if view == View::Paused {
+            // Its last picture would be an old one by the time it's back.
+            self.video.gone(&key);
+        }
+        self.views.insert(key, view);
+        self.ask_for_views();
     }
 
     /// Who's speaking, loudest first, by identity (merging server active-speaker
@@ -974,7 +1045,7 @@ impl Engine {
         // A new session: whoever was speaking will be said again.
         self.speakers.clear();
         let _ = self.events.send(CallEvent::Speaking(Vec::new()));
-        self.size_cameras();
+        self.ask_for_views();
         let _ = self.events.send(CallEvent::Participants(sorted(&self.participants)));
     }
 
@@ -1048,6 +1119,10 @@ impl Engine {
                     }
                     Some(Command::Video(source, on)) => self.set_video(source, on).await,
                     Some(Command::ScreenAudio(on)) => self.set_screen_audio(on).await,
+                    Some(Command::View(key, view)) => {
+                        self.set_view(key, view);
+                        Ok(())
+                    }
                     Some(Command::Reconnect) => Err(Trouble::Lost("the network changed".into(), ReconnectReason::RrSwitchCandidate)),
                     Some(Command::KillPublisher) => {
                         self.link.publisher.close();
@@ -1192,7 +1267,7 @@ impl Engine {
         self.remotes.lock().unwrap().tracks.clear();
         self.video.reset();
         self.owners.clear();
-        self.sized.clear();
+        self.asked.clear();
         self.pending_backups.clear();
         for out in &mut self.outgoing {
             out.mid = None;
@@ -1222,6 +1297,10 @@ impl Engine {
                     let resumed = !recovery.rejoin;
                     tracing::info!("{}: reconnected after {:?} ({})", self.identity, recovery.started.elapsed(), if resumed { "resumed" } else { "rejoined" });
                     self.recovery = None;
+                    // What we asked while signalling was going down may never
+                    // have arrived.
+                    self.asked.clear();
+                    self.ask_for_views();
                     let _ = self.events.send(CallEvent::Reconnected { resumed });
                 } else if now >= recovery.next {
                     self.attempt("still not connected").await;
@@ -1262,20 +1341,12 @@ impl Engine {
     fn nudge_missing_video(&self) {
         for p in self.participants.values() {
             let checks = [
-                (p.camera, p.camera_sid.as_deref(), p.identity.as_str()),
-                (p.screen, p.screen_sid.as_deref(), ""),
+                (p.camera, p.camera_sid.as_deref(), p.identity.clone(), false),
+                (p.screen, p.screen_sid.as_deref(), screen_key(&p.identity), true),
             ];
-            for (active, track_sid, cam_key) in checks {
-                if !active {
-                    continue;
-                }
-                let Some(track_sid) = track_sid else { continue };
-                let missing = if cam_key.is_empty() {
-                    self.video.screens.get(&screen_key(&p.identity)).is_none()
-                } else {
-                    self.video.screens.get(cam_key).is_none()
-                };
-                if !missing {
+            for (active, track_sid, key, screen) in checks {
+                let Some(track_sid) = track_sid.filter(|_| active) else { continue };
+                if self.view(&key, screen) == View::Paused || self.video.screens.get(&key).is_some() {
                     continue;
                 }
                 for (mid, (owner_sid, owner_track)) in &self.owners {
@@ -1583,6 +1654,7 @@ impl Engine {
                 out.layers_on.store(video::ALL_LAYERS, Ordering::Relaxed);
                 out.drop_backup();
                 out.watched = false;
+                out.ignored = None;
                 if out.on.load(Ordering::Relaxed) {
                     out.keyframe.store(true, Ordering::Relaxed);
                 }
@@ -1664,7 +1736,7 @@ impl Engine {
                     for p in self.participants.values() {
                         tracing::info!("{}: {} camera {:?} (on: {}), screen {:?} (on: {})", self.identity, p.identity, p.camera_sid, p.camera, p.screen_sid, p.screen);
                     }
-                    self.size_cameras();
+                    self.ask_for_views();
                     let _ = self.events.send(CallEvent::Participants(sorted(&self.participants)));
                 }
             }
@@ -1683,47 +1755,64 @@ impl Engine {
                 });
             }
             SignalEvent::Closed(reason) => return Err(Trouble::Lost(format!("signalling closed: {reason}"), ReconnectReason::RrSignalDisconnected)),
-            SignalEvent::Other(message) => {
-                if let proto::signal_response::Message::SubscribedQualityUpdate(update) = *message
-                    && let Some(out) = self.outgoing.iter_mut().find(|o| o.sid.as_deref() == Some(update.track_sid.as_str()))
-                {
-                    let layers = match out.source {
-                        Source::Camera => CAMERA_LAYERS.len(),
-                        Source::Screen => 1,
-                    };
-                    let primary = video::decode_codec_tag(out.codec.load(Ordering::Relaxed));
-                    let mask = video::subscribed_layers(&update, layers, Some((primary, true)));
-                    let backup = if primary == crate::video::VideoCodec::Vp8 {
-                        0
-                    } else {
-                        video::subscribed_layers(&update, layers, Some((crate::video::VideoCodec::Vp8, false)))
-                    };
-                    out.watched |= mask | backup != 0;
-                    if !out.watched {
-                        // The server's first word on a new track, before it has
-                        // any media to subscribe anyone to: keep sending.
-                        return Ok(());
-                    }
-                    if out.layers_on.swap(mask, Ordering::Relaxed) != mask {
-                        tracing::info!("{}: {:?} layers watched: {mask:03b}", self.identity, out.source);
-                    }
-                    if out.backup_layers_on.swap(backup, Ordering::Relaxed) != backup {
-                        tracing::info!("{}: {:?} VP8 backup layers watched: {backup:03b}", self.identity, out.source);
-                    }
-                    if backup != 0 && out.backup_mid.is_none() && !out.backup_pending {
-                        out.backup_pending = true;
-                        let source = out.source;
-                        if self.offering {
-                            self.pending_backups.push(source);
-                        } else if let Err(e) = self.publish_backup(source).await {
-                            tracing::warn!("{}: publishing the {source:?} VP8 backup: {e}", self.identity);
+            SignalEvent::Other(message) => match *message {
+                proto::signal_response::Message::SubscribedQualityUpdate(update) => self.on_watched(update).await,
+                // The first subscriber: from here on "nobody's watching"
+                // (they have it paused, say) means just that.
+                proto::signal_response::Message::TrackSubscribed(track) => {
+                    if let Some(out) = self.outgoing.iter_mut().find(|o| o.sid.as_deref() == Some(track.track_sid.as_str())) {
+                        out.watched = true;
+                        if let Some(update) = out.ignored.take() {
+                            self.on_watched(update).await;
                         }
                     }
                 }
-            }
+                _ => {}
+            },
             _ => {}
         }
         Ok(())
+    }
+
+    /// The server's word on which layers of one of our tracks are watched:
+    /// only those are encoded.
+    async fn on_watched(&mut self, update: proto::SubscribedQualityUpdate) {
+        let Some(out) = self.outgoing.iter_mut().find(|o| o.sid.as_deref() == Some(update.track_sid.as_str())) else { return };
+        let layers = match out.source {
+            Source::Camera => CAMERA_LAYERS.len(),
+            Source::Screen => 1,
+        };
+        let primary = video::decode_codec_tag(out.codec.load(Ordering::Relaxed));
+        let mask = video::subscribed_layers(&update, layers, Some((primary, true)));
+        let backup = if primary == crate::video::VideoCodec::Vp8 {
+            0
+        } else {
+            video::subscribed_layers(&update, layers, Some((crate::video::VideoCodec::Vp8, false)))
+        };
+        out.watched |= mask | backup != 0;
+        if !out.watched {
+            // The server's first word on a new track, before it has
+            // any media to subscribe anyone to: keep sending.
+            out.ignored = Some(update);
+            return;
+        }
+        // Whatever was ignored before is out of date now.
+        out.ignored = None;
+        if out.layers_on.swap(mask, Ordering::Relaxed) != mask {
+            tracing::info!("{}: {:?} layers watched: {mask:03b}", self.identity, out.source);
+        }
+        if out.backup_layers_on.swap(backup, Ordering::Relaxed) != backup {
+            tracing::info!("{}: {:?} VP8 backup layers watched: {backup:03b}", self.identity, out.source);
+        }
+        if backup != 0 && out.backup_mid.is_none() && !out.backup_pending {
+            out.backup_pending = true;
+            let source = out.source;
+            if self.offering {
+                self.pending_backups.push(source);
+            } else if let Err(e) = self.publish_backup(source).await {
+                tracing::warn!("{}: publishing the {source:?} VP8 backup: {e}", self.identity);
+            }
+        }
     }
 
     fn on_subscriber(&mut self, event: PeerEvent) -> Result<(), Trouble> {
@@ -1775,9 +1864,12 @@ impl Engine {
                 // A person's screen is kept apart from their camera.
                 let key = self.owners.get(&mid.to_string()).and_then(|(sid, track)| {
                     let p = self.participants.get(sid)?;
-                    Some(if p.screen_sid.as_deref() == Some(track.as_str()) { screen_key(&p.identity) } else { p.identity.clone() })
+                    let screen = p.screen_sid.as_deref() == Some(track.as_str());
+                    Some((if screen { screen_key(&p.identity) } else { p.identity.clone() }, screen))
                 });
-                if let Some(key) = key
+                // One that's paused can still have a few frames on the way.
+                if let Some((key, screen)) = key
+                    && self.view(&key, screen) != View::Paused
                     && self.video.frame(mid, codec, &key, data, keyframe, contiguous)
                 {
                     let _ = self.link.subscriber.request_keyframe(mid);

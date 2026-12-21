@@ -44,6 +44,7 @@ pub mod screen;
 #[path = "screen_windows.rs"]
 pub mod screen;
 pub mod sounds;
+pub mod shown;
 pub mod store;
 pub mod theme;
 #[cfg(desktop)]

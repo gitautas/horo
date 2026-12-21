@@ -8,11 +8,11 @@
 //! are folded into the view on gpui's executor. Audio only for now: the
 //! engine has no video yet.
 
-use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
+use std::{collections::HashMap, sync::{Arc, Mutex}, time::{Duration, Instant}};
 
 use gpui::{AppContext as _, Context};
 use horo_rtc::call::{
-    Call, CallEvent, CallOptions, Joined, MediaConfig, Participant, TokenSource,
+    Call, CallEvent, CallOptions, Joined, MediaConfig, Participant, TokenSource, View,
     devices::{self, AudioDevices, RunningAudio},
 };
 use horo_rtc::audio::gate::GateReading;
@@ -399,6 +399,8 @@ pub struct Live {
     refresher: Option<tokio::task::AbortHandle>,
     /// Everyone's camera, newest picture each.
     pub screens: horo_rtc::call::Screens,
+    /// How big each of them is drawn (see [`Store::ask_for_shown_sizes`]).
+    pub shown: crate::shown::Shown,
     /// The newest picture of the screen we share, for our own tile.
     pub own_screen: horo_rtc::call::Screens,
     /// Where our camera's and screen's pictures go.
@@ -562,7 +564,7 @@ impl Store {
                     })
                 };
                 let media = media_config_from_rtc(&rtc_config);
-                let options = CallOptions { refresh_token: Some(refresh), gate_threshold, muted: start_muted, media, ..Default::default() };
+                let options = CallOptions { refresh_token: Some(refresh), gate_threshold, muted: start_muted, media, screens_on_request: true, ..Default::default() };
                 let joined = match Call::connect(&credentials.livekit_url, &credentials.jwt, options).await {
                     Ok(joined) => joined,
                     Err(e) => {
@@ -622,6 +624,7 @@ impl Store {
                             audio,
                             refresher: Some(refresher),
                             screens,
+                            shown: Default::default(),
                             own_screen: Default::default(),
                             feed: Arc::new(Mutex::new(feed)),
                             screen_feed: Arc::new(Mutex::new(screen_feed)),
@@ -645,6 +648,7 @@ impl Store {
                             }
                         }
                         store.sync_global_ptt(cx);
+                        store.ask_for_shown_sizes(cx);
                         cx.notify();
                         Some(events)
                     }
@@ -657,6 +661,7 @@ impl Store {
                                 audio,
                                 refresher: None,
                                 screens,
+                                shown: Default::default(),
                                 own_screen: Default::default(),
                                 feed: Arc::new(Mutex::new(feed)),
                                 screen_feed: Arc::new(Mutex::new(screen_feed)),
@@ -690,6 +695,35 @@ impl Store {
             };
             while let Some(event) = events.recv().await {
                 if this.update(cx, |store, cx| store.on_call_event(&room_id, event, cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Keep the call asking for each camera at the size it's shown here, for
+    /// as long as the call lasts.
+    fn ask_for_shown_sizes(&self, cx: &mut Context<Self>) {
+        const EVERY: Duration = Duration::from_millis(250);
+        let Some(room_id) = self.call_live.as_ref().map(|l| l.room_id.clone()) else { return };
+        let mut asked: HashMap<String, View> = HashMap::new();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(EVERY).await;
+                let going = this.update(cx, |store, _| {
+                    let Some(live) = store.call_live.as_ref().filter(|l| l.room_id == room_id) else { return false };
+                    let cameras = store.call.iter().flat_map(|c| &c.participants).filter(|p| p.camera);
+                    for p in cameras {
+                        let view = live.shown.view(&p.identity, Instant::now());
+                        if asked.get(&p.identity) != Some(&view) {
+                            live.call.set_view(&p.identity, view);
+                            asked.insert(p.identity.clone(), view);
+                        }
+                    }
+                    true
+                });
+                if !going.unwrap_or(false) {
                     break;
                 }
             }
@@ -1115,7 +1149,12 @@ impl Store {
     pub fn watch_screen(&mut self, identity: String, cx: &mut Context<Self>) {
         if let Some(view) = &mut self.call {
             view.watching_screens.insert(identity.clone());
-            view.focus = FocusMode::Pinned(horo_rtc::call::screen_key(&identity));
+            let key = horo_rtc::call::screen_key(&identity);
+            // Whole, whatever size it's shown at: its text has to be readable.
+            if let Some(live) = &self.call_live {
+                live.call.set_view(&key, View::Size(1920, 1080));
+            }
+            view.focus = FocusMode::Pinned(key);
             cx.notify();
         }
     }
@@ -1125,6 +1164,9 @@ impl Store {
         if let Some(view) = &mut self.call {
             view.watching_screens.remove(identity);
             let key = horo_rtc::call::screen_key(identity);
+            if let Some(live) = &self.call_live {
+                live.call.set_view(&key, View::Paused);
+            }
             if matches!(&view.focus, FocusMode::Pinned(k) if k == &key) {
                 view.focus = FocusMode::Grid;
             }

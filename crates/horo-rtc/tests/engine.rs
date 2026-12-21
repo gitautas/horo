@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use horo_rtc::call::{Call, CallEvent, CallOptions, Joined, Network};
+use horo_rtc::call::{Call, CallEvent, CallOptions, Joined, Network, View};
 use horo_rtc::{
     PeerConfig,
     audio::{FRAME, SAMPLE_RATE},
@@ -546,4 +546,132 @@ async fn a_screen_shared_mid_call_is_seen() {
     assert!(seen.2 > 10 && seen.1 > 8.0, "bob barely saw alice's screen: {seen:?}");
     alice.call.leave().await;
     bob.call.leave().await;
+}
+
+/// A shared screen Bob hasn't opened is neither received nor, with nobody
+/// else watching, encoded; it comes when he opens it, stops when he closes
+/// it, and comes again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unopened_screen_is_not_sent() {
+    let Some(url) = server() else { return };
+    let room = format!("unopened-screen-{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let mut bob = Call::connect(&url, &token("bob", &room), CallOptions { screens_on_request: true, ..options() }).await.expect("bob joins");
+    let mut alice = Call::connect(&url, &token("alice", &room), options()).await.expect("alice joins");
+    let picture = horo_rtc::video::Frame::black(1280, 720);
+    let key = horo_rtc::call::screen_key("alice");
+    // When Bob got each picture, and when Alice's screen was being encoded.
+    let (mut seen, mut last, mut encoding) = (Vec::new(), 0, Vec::new());
+    let mut step = 0;
+    let (_, alice_events, bob_events) = run_call_with_camera(
+        &mut alice,
+        &mut bob,
+        20.0,
+        2.0,
+        |alice, _| alice.set_screen(true),
+        |now, alice, bob| {
+            for (at, view) in [(8.0, View::Size(1920, 1080)), (12.0, View::Paused), (16.0, View::Size(1920, 1080))].into_iter().skip(step) {
+                if now >= at {
+                    bob.call.set_view(&key, view);
+                    step += 1;
+                }
+            }
+            if now >= 2.0 && ((now * 50.0) as u64).is_multiple_of(3) {
+                if alice.screen.wants() {
+                    encoding.push(now);
+                }
+                alice.screen.push(&picture);
+            }
+            if let Some(p) = bob.screens.get(&key)
+                && p.seq != last
+            {
+                last = p.seq;
+                seen.push(now);
+            }
+        },
+    )
+    .await;
+    report("unopened screen", &[], &alice_events, &bob_events);
+    let count = |times: &[f64], from: f64, to: f64| times.iter().filter(|&&t| t >= from && t < to).count();
+    eprintln!("seen by second: {:?}", (0..20).map(|s| count(&seen, s as f64, s as f64 + 1.0)).collect::<Vec<_>>());
+    eprintln!("encoded by second: {:?}", (0..20).map(|s| count(&encoding, s as f64, s as f64 + 1.0)).collect::<Vec<_>>());
+    assert_eq!(count(&seen, 0.0, 8.0), 0, "bob got a screen he never opened");
+    assert!(count(&seen, 10.0, 12.0) > 10, "bob didn't get the screen he opened");
+    assert_eq!(count(&seen, 13.0, 16.0), 0, "bob still gets the screen he closed");
+    assert!(count(&seen, 18.0, 20.0) > 10, "bob didn't get the screen back");
+    assert_eq!(count(&encoding, 6.0, 8.0), 0, "alice encodes a screen nobody opened");
+    alice.call.leave().await;
+    bob.call.leave().await;
+}
+
+/// Bob gets the layer that covers the size he shows Alice's camera at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_camera_comes_at_the_size_its_shown() {
+    let Some(url) = server() else { return };
+    let (mut alice, mut bob) = pair(&url, "view-size").await;
+    alice.call.set_camera(true);
+    let picture = horo_rtc::video::Frame::black(1280, 720);
+    let steps = [(6.0, (320, 180)), (12.0, (640, 360)), (18.0, (1280, 720))];
+    let mut step = 0;
+    let mut heights = Vec::new();
+    run_call_with_camera(
+        &mut alice,
+        &mut bob,
+        24.0,
+        f64::MAX,
+        |_, _| {},
+        |now, alice, bob| {
+            if let Some(&(at, (w, h))) = steps.get(step)
+                && now >= at
+            {
+                bob.call.set_view("alice", View::Size(w, h));
+                step += 1;
+            }
+            if ((now * 50.0) as u64).is_multiple_of(3) {
+                alice.camera.push(&picture);
+            }
+            heights.push((now, bob.screens.get("alice").map(|p| p.frame.height)));
+        },
+    )
+    .await;
+    let at = |t: f64| heights.iter().rev().find(|(now, _)| *now <= t).and_then(|(_, h)| *h);
+    eprintln!("alice's height by second: {:?}", (0..24).map(|s| at(f64::from(s))).collect::<Vec<_>>());
+    assert_eq!([at(5.9), at(11.9), at(17.9), at(23.9)], [Some(720), Some(180), Some(360), Some(720)]);
+    alice.call.leave().await;
+    bob.call.leave().await;
+}
+
+/// Carol joins after Bob has left Alice's screen unopened for a while, so
+/// it was never encoded: she still has to get it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_screen_nobody_opened_reaches_a_late_joiner() {
+    let Some(url) = server() else { return };
+    let room = format!("late-screen-{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let mut bob = Call::connect(&url, &token("bob", &room), CallOptions { screens_on_request: true, ..options() }).await.expect("bob joins");
+    let mut alice = Call::connect(&url, &token("alice", &room), options()).await.expect("alice joins");
+    let picture = horo_rtc::video::Frame::black(1280, 720);
+    let key = horo_rtc::call::screen_key("alice");
+    let push = |now: f64, alice: &mut Joined| {
+        if ((now * 50.0) as u64).is_multiple_of(3) {
+            alice.screen.push(&picture);
+        }
+    };
+    run_call_with_camera(&mut alice, &mut bob, 7.0, 1.0, |alice, _| alice.set_screen(true), |now, alice, _| push(now, alice)).await;
+    assert!(!alice.screen.wants(), "alice encodes a screen nobody opened");
+    let carol = Call::connect(&url, &token("carol", &room), options()).await.expect("carol joins");
+    let (mut last, mut seen) = (0, 0);
+    run_call_with_camera(&mut alice, &mut bob, 8.0, f64::MAX, |_, _| {}, |now, alice, bob| {
+        push(now, alice);
+        assert!(bob.screens.get(&key).is_none(), "bob got a screen he never opened");
+        if let Some(p) = carol.screens.get(&key)
+            && p.seq != last
+        {
+            last = p.seq;
+            seen += 1;
+        }
+    })
+    .await;
+    assert!(seen > 60, "carol saw only {seen} pictures of alice's screen");
+    for joined in [alice, bob, carol] {
+        joined.call.leave().await;
+    }
 }

@@ -690,6 +690,18 @@ fn draw(tile: &Tile, size: Size, focused: bool, mask_bg: Hsla, store: &Entity<St
             })
         });
     let small = matches!(size, Size::Fixed(_, h) if h < 120.);
+    // How big it really is on screen, for the call to ask for that much.
+    let base = match (&tile.shows, store.read(cx).call_live.as_ref().map(|l| l.shown.clone())) {
+        (Shows::Camera { identity }, Some(shown)) => {
+            let identity = identity.clone();
+            let measure = move |bounds: gpui::Bounds<gpui::Pixels>, window: &mut gpui::Window, _: &mut App| {
+                let pixels = |length: gpui::Pixels| (f32::from(length) * window.scale_factor()).round() as u32;
+                shown.drawn(&identity, pixels(bounds.size.width), pixels(bounds.size.height), std::time::Instant::now());
+            };
+            base.child(gpui::canvas(measure, |_, _, _, _| {}).absolute().inset_0())
+        }
+        _ => base,
+    };
 
     if let Some(picture) = picture {
         let tile = base

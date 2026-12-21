@@ -236,9 +236,12 @@ impl SignalClient {
 
     /// Ask for a subscribed video track at about this size: the server
     /// sends the simulcast layer that fits (up to `VideoQuality::High`).
-    pub fn track_settings(&self, track_sid: &str, width: u32, height: u32) -> Result<()> {
+    /// Without a size it's paused: nothing is sent until there is one.
+    pub fn track_settings(&self, track_sid: &str, size: Option<(u32, u32)>) -> Result<()> {
+        let (width, height) = size.unwrap_or_default();
         self.send(signal_request::Message::TrackSetting(proto::UpdateTrackSettings {
             track_sids: vec![track_sid.into()],
+            disabled: size.is_none(),
             width,
             height,
             quality: proto::VideoQuality::High as i32,
