@@ -1,7 +1,9 @@
-## What's new in v0.15.1
+## What's new in v0.15.2
 
-- **KLIPY CDN GIFs**: GIFs picked from KLIPY are now sent as direct CDN URLs and rendered inline in the timeline instead of uploading copies to your Matrix homeserver, avoiding homeserver media storage growth.
-- **Cleaner room message previews**: Stripped Matrix reply fallback prefixes from room list message previews.
+- **Search everything**: find messages across all your rooms, all the way back, with `⌘⇧F` (macOS) or `Ctrl+Shift+F`, or with "all history" in a room's own search. Older history is fetched while the search is open, and clicking a result opens the message where it was said.
+- **GIFs wait for a click**: only GIFs from KLIPY load by themselves. GIFs linked from other sites load when you click them, so those sites can't see your IP address just because you opened a chat.
+- **Link previews off in encrypted rooms**: making a preview contacts the linked site, which then sees your IP address and that someone shared the link. They're now off by default in encrypted rooms, and you can turn them back on in settings.
+- **Clearer directory errors**: when a server's room directory can't be loaded, the error keeps naming the server it came from.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
