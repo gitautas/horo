@@ -35,6 +35,59 @@
      "v5",
  ]
  
+--- a/src/ios/events.rs
++++ b/src/ios/events.rs
+@@ -1,8 +1,8 @@
+ //! Conversion from UIKit events to GPUI input events.
+ 
+ use gpui::{
+-    BackGestureEvent, BackGesturePhase, Modifiers, Pixels, Point, ScrollDelta, ScrollEvent,
+-    ScrollSource, TouchId, TouchPhase, px,
++    BackGestureEvent, BackGesturePhase, Modifiers, PinchEvent, Pixels, Point, ScrollDelta,
++    ScrollEvent, ScrollSource, TouchId, TouchPhase, px,
+ };
+ use objc2_core_foundation::CGPoint;
+ use objc2_ui_kit::{
+@@ -78,6 +78,39 @@
+     TouchId(touch as *const UITouch as usize as u64)
+ }
+ 
++/// Two fingers an element follows as a pinch, and where each of them is.
++#[derive(Clone, Copy)]
++pub struct Pinch(pub [(TouchId, Point<Pixels>); 2]);
++
++impl Pinch {
++    pub fn has(&self, id: TouchId) -> bool {
++        self.0.iter().any(|(finger, _)| *finger == id)
++    }
++
++    /// How far apart they are. Never nothing: it's divided by.
++    fn spread(&self) -> f32 {
++        ((self.0[0].1 - self.0[1].1).magnitude() as f32).max(1.)
++    }
++
++    /// A step of the gesture, where the middle between them is.
++    pub fn event(&self, phase: TouchPhase, delta: f32) -> PinchEvent {
++        let [(_, a), (_, b)] = self.0;
++        PinchEvent {
++            position: Point::new((a.x + b.x) / 2., (a.y + b.y) / 2.),
++            delta,
++            modifiers: Modifiers::default(),
++            phase,
++        }
++    }
++
++    /// One of them moved: by how much of the distance between them.
++    pub fn moved(&mut self, id: TouchId, to: Point<Pixels>) -> Option<PinchEvent> {
++        let before = self.spread();
++        self.0.iter_mut().find(|(finger, _)| *finger == id)?.1 = to;
++        Some(self.event(TouchPhase::Moved, self.spread() / before - 1.))
++    }
++}
++
+ /// Converts one step of a trackpad or mouse-wheel scroll gesture.
+ ///
+ /// The recognizer's translation is reset after each step, so every event carries
 --- a/src/ios/picker.rs
 +++ b/src/ios/picker.rs
 @@ -0,0 +1,447 @@
@@ -529,6 +582,117 @@
          });
          assert_eq!(view.autocorrectionType(), UITextAutocorrectionType::Yes);
          assert_eq!(
+--- a/src/ios/window.rs
++++ b/src/ios/window.rs
+@@ -282,6 +282,10 @@
+     appearance_changed_callback: CallbackSlot<Box<dyn FnMut()>>,
+     insets_changed_callback: CallbackSlot<Box<dyn FnMut(WindowInsets)>>,
+     keyboard_dismiss_touch: Cell<Option<KeyboardDismissTouch>>,
++    /// The fingers on the screen, but for a pinch's.
++    touches_down: RefCell<Vec<(TouchId, Point<Pixels>)>>,
++    /// The pinch an element claimed, while it runs.
++    pinch: Cell<Option<Pinch>>,
+     /// Where the back gesture an element claimed started, while it runs.
+     back_gesture_start: Cell<Option<Point<Pixels>>>,
+     keyboard_height: Cell<f32>,
+@@ -443,6 +447,8 @@
+             appearance_changed_callback: CallbackSlot::default(),
+             insets_changed_callback: CallbackSlot::default(),
+             keyboard_dismiss_touch: Cell::new(None),
++            touches_down: RefCell::default(),
++            pinch: Cell::new(None),
+             back_gesture_start: Cell::new(None),
+             keyboard_height: Cell::new(0.),
+             mouse_position: Cell::new(Point::default()),
+@@ -543,11 +549,88 @@
+             predicted_position: None,
+             force: touch_force(touch),
+         };
++        if self.handle_pinch_touch(&event) {
++            return;
++        }
+         self.handle_keyboard_dismiss_touch(&event);
+         self.input_callback
+             .with(|callback| callback(PlatformInput::Touch(event)));
+     }
++
++    /// Offers a second finger to GPUI as a pinch, and follows it when an
++    /// element claims it. Returns whether the touch goes no further.
++    fn handle_pinch_touch(&self, event: &TouchEvent) -> bool {
++        let send = |step| {
++            self.input_callback
++                .with(|callback| callback(PlatformInput::Pinch(step)))
++                .is_some_and(|result| result.default_prevented)
++        };
+ 
++        if let Some(mut pinch) = self.pinch.get() {
++            match event.phase {
++                TouchPhase::Started => {}
++                TouchPhase::Moved => {
++                    if let Some(step) = pinch.moved(event.id, event.position) {
++                        self.pinch.set(Some(pinch));
++                        send(step);
++                    }
++                }
++                // The finger still down does nothing until it's lifted, or
++                // letting go would pan and tap.
++                TouchPhase::Ended | TouchPhase::Cancelled => {
++                    if pinch.has(event.id) {
++                        self.pinch.set(None);
++                        send(pinch.event(TouchPhase::Ended, 0.));
++                    }
++                }
++            }
++            return true;
++        }
++
++        let first = {
++            let mut down = self.touches_down.borrow_mut();
++            let finger = down.iter().position(|(id, _)| *id == event.id);
++            match (event.phase, finger) {
++                (TouchPhase::Started, _) => {
++                    let first = (down.len() == 1).then(|| down[0]);
++                    down.push((event.id, event.position));
++                    first
++                }
++                (TouchPhase::Moved, Some(finger)) => {
++                    down[finger].1 = event.position;
++                    None
++                }
++                (_, Some(finger)) => {
++                    down.remove(finger);
++                    None
++                }
++                // One a pinch left behind.
++                (_, None) => return true,
++            }
++        };
++        let Some(first) = first else {
++            return false;
++        };
++        let pinch = Pinch([first, (event.id, event.position)]);
++        if !send(pinch.event(TouchPhase::Started, 0.)) {
++            return false;
++        }
++        self.touches_down.borrow_mut().clear();
++        self.pinch.set(Some(pinch));
++        // What the first finger was doing is off.
++        let (id, position) = first;
++        self.input_callback.with(|callback| {
++            callback(PlatformInput::Touch(TouchEvent {
++                id,
++                phase: TouchPhase::Cancelled,
++                position,
++                predicted_position: None,
++                force: None,
++            }))
++        });
++        true
++    }
++
+     /// Delivers one step of a trackpad or mouse-wheel scroll gesture.
+     fn handle_scroll(&self, recognizer: &UIPanGestureRecognizer) {
+         let Some(event) = scroll_event(recognizer, &self.view) else {
 --- a/src/ios.rs
 +++ b/src/ios.rs
 @@ -3,6 +3,7 @@

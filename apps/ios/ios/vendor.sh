@@ -13,7 +13,8 @@
 #                 draws its active style; a long press is a right click.
 #   gpui-pre-ios  UIKit hears about it (no dictation or suggestions on a
 #                 password, kept out of screen captures); choosing files opens
-#                 the camera, the photo library or Files.
+#                 the camera, the photo library or Files; two fingers are a
+#                 pinch where an element takes one.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
