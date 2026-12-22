@@ -395,7 +395,8 @@ impl VideoFeed {
                 self.bitrate(frame.width >> smaller, frame.height >> smaller)
             })
         });
-        let granted = self.uplink.grant(self.source, wanted, now);
+        let sent = self.rates.iter().chain(&self.backup_rates).map(|r| r.rates(now).1).sum();
+        let granted = self.uplink.grant(self.source, wanted, sent, now);
         let [mask, backup_mask] = granted.map(|layers| (0..3).filter(|&i| layers[i] > 0).fold(0u8, |mask, i| mask | 1 << i));
         let resumed = mask & !self.prev_layers != 0 || backup_mask & !self.prev_backup_layers != 0;
         self.prev_layers = mask;

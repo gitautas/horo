@@ -24,11 +24,16 @@ const QUIET: Duration = Duration::from_secs(2);
 const STAY_OFF: Duration = Duration::from_secs(4);
 /// The least a layer is squeezed to, however little there is.
 const FLOOR: u32 = 40;
+/// Sending less than this fraction (one over it) of the estimate doesn't put
+/// it to the test.
+const UNTESTED: u32 = 3;
 
 #[derive(Default)]
 struct Feed {
     wanted: Rates,
     granted: Rates,
+    /// What it really sends, in kbit/s: a still picture takes next to nothing.
+    sent: u32,
     dropped: [[Option<Instant>; 3]; 2],
     seen: Option<Instant>,
 }
@@ -60,11 +65,13 @@ impl Uplink {
         self.0.lock().unwrap().estimate
     }
 
-    /// What `source` may send now, of the `wanted` rates.
-    pub fn grant(&self, source: Source, wanted: Rates, now: Instant) -> Rates {
+    /// What `source` may send now, of the `wanted` rates; it has been sending
+    /// `sent` kbit/s in all.
+    pub fn grant(&self, source: Source, wanted: Rates, sent: u32, now: Instant) -> Rates {
         let mut state = self.0.lock().unwrap();
         let feed = &mut state.feeds[source as usize];
         feed.wanted = wanted;
+        feed.sent = sent;
         feed.seen = Some(now);
         state.share(now);
         state.feeds[source as usize].granted
@@ -97,6 +104,11 @@ impl State {
         // A tenth stays free for packet headers and resends.
         let mut left = (estimate * 9 / 10).saturating_sub(self.audio);
         let active = self.feeds.each_ref().map(|f| f.active(now));
+        // An estimate made while next to nothing is sent is a guess, and tends
+        // to sink: no reason to drop a layer that takes next to nothing too.
+        // Its encoder is still held to the least it's worth.
+        let sent: u32 = self.feeds.iter().zip(active).filter(|&(_, active)| active).map(|(f, _)| f.sent).sum();
+        let untested = sent + self.audio < estimate / UNTESTED;
         let before = self.feeds.each_ref().map(|f| f.granted);
         for feed in &mut self.feeds {
             feed.granted = Rates::default();
@@ -136,8 +148,8 @@ impl State {
                 if granted == 0 {
                     let least = least(wanted);
                     let fits = match *dropped {
-                        Some(at) => now.duration_since(at) >= STAY_OFF && share >= least * 5 / 4,
-                        None => share >= least,
+                        Some(at) => now.duration_since(at) >= STAY_OFF && (untested || share >= least * 5 / 4),
+                        None => untested || share >= least,
                     };
                     if !fits {
                         // Timed from when it was last sent.
@@ -148,9 +160,10 @@ impl State {
                     }
                 }
                 *dropped = None;
-                let more = (wanted - granted.min(wanted)).min(share);
+                let room = if untested { share.max(least(wanted).saturating_sub(granted)) } else { share };
+                let more = (wanted - granted.min(wanted)).min(room);
                 feed.granted[copy][layer] += more;
-                left -= more;
+                left = left.saturating_sub(more);
             }
         }
     }
@@ -169,10 +182,13 @@ mod tests {
     const CAMERA: Rates = [[100, 300, 1200], [0; 3]];
     const SCREEN: Rates = [[2500, 0, 0], [0; 3]];
 
+    /// Sending enough to tell what the upload takes.
+    const BUSY: u32 = 5000;
+
     fn camera_at(estimate: Option<u32>) -> [u32; 3] {
         let uplink = Uplink::new(80);
         uplink.set_estimate(estimate);
-        uplink.grant(Source::Camera, CAMERA, Instant::now())[0]
+        uplink.grant(Source::Camera, CAMERA, BUSY, Instant::now())[0]
     }
 
     #[test]
@@ -193,9 +209,9 @@ mod tests {
             uplink.set_estimate(Some(estimate));
             let now = Instant::now();
             let both = [CAMERA[0], CAMERA[0]];
-            uplink.grant(Source::Camera, both, now);
-            let screen = uplink.grant(Source::Screen, [SCREEN[0], SCREEN[0]], now);
-            let camera = uplink.grant(Source::Camera, both, now);
+            uplink.grant(Source::Camera, both, BUSY, now);
+            let screen = uplink.grant(Source::Screen, [SCREEN[0], SCREEN[0]], BUSY, now);
+            let camera = uplink.grant(Source::Camera, both, BUSY, now);
             let total: u32 = screen.iter().chain(&camera).flatten().sum();
             assert!(total + 80 <= estimate, "{total} of {estimate}");
             for (granted, wanted) in camera.iter().flatten().zip(both.iter().flatten()) {
@@ -209,14 +225,14 @@ mod tests {
         let uplink = Uplink::new(80);
         uplink.set_estimate(Some(2000));
         let now = Instant::now();
-        uplink.grant(Source::Camera, CAMERA, now);
-        let screen = uplink.grant(Source::Screen, SCREEN, now)[0][0];
-        let camera = uplink.grant(Source::Camera, CAMERA, now)[0];
+        uplink.grant(Source::Camera, CAMERA, BUSY, now);
+        let screen = uplink.grant(Source::Screen, SCREEN, BUSY, now)[0][0];
+        let camera = uplink.grant(Source::Camera, CAMERA, BUSY, now)[0];
         assert!(screen > 1500, "{screen}");
         assert!(camera[0] > 0 && camera[1] == 0 && camera[2] == 0, "{camera:?}");
         // The screen gone quiet, the camera has it all again.
         let later = now + STAY_OFF;
-        assert_eq!(uplink.grant(Source::Camera, CAMERA, later)[0], [100, 300, 1200]);
+        assert_eq!(uplink.grant(Source::Camera, CAMERA, BUSY, later)[0], [100, 300, 1200]);
     }
 
     #[test]
@@ -225,7 +241,7 @@ mod tests {
         let start = Instant::now();
         let largest = |estimate, secs| {
             uplink.set_estimate(Some(estimate));
-            uplink.grant(Source::Camera, CAMERA, start + Duration::from_secs(secs))[0][2]
+            uplink.grant(Source::Camera, CAMERA, BUSY, start + Duration::from_secs(secs))[0][2]
         };
         assert!(largest(1500, 0) > 0);
         assert_eq!(largest(900, 1), 0);
@@ -236,11 +252,27 @@ mod tests {
     }
 
     #[test]
+    fn a_still_picture_isnt_made_smaller_by_a_guess() {
+        let uplink = Uplink::new(80);
+        let start = Instant::now();
+        let at = |secs| start + Duration::from_secs(secs);
+        uplink.set_estimate(Some(780));
+        // Next to nothing sent: the largest layer stays, held to its least.
+        assert_eq!(uplink.grant(Source::Camera, CAMERA, 40, at(0))[0], [100, 300, 400]);
+        // It starts to move, and fills what there is: now the estimate counts.
+        assert_eq!(uplink.grant(Source::Camera, CAMERA, 700, at(1))[0], [100, 300, 0]);
+        assert_eq!(uplink.grant(Source::Camera, CAMERA, 400, at(20))[0], [100, 300, 0]);
+        // Still again: back, but not at once.
+        uplink.set_estimate(Some(1500));
+        assert!(uplink.grant(Source::Camera, CAMERA, 40, at(21))[0][2] > 0);
+    }
+
+    #[test]
     fn a_layer_nobody_watches_costs_nothing() {
         let uplink = Uplink::new(80);
         uplink.set_estimate(Some(800));
         let now = Instant::now();
-        assert_eq!(uplink.grant(Source::Camera, [[0, 0, 1200], [0; 3]], now)[0], [0, 0, 640]);
+        assert_eq!(uplink.grant(Source::Camera, [[0, 0, 1200], [0; 3]], BUSY, now)[0], [0, 0, 640]);
         assert_eq!(uplink.desired(now), (1200 + 80) * 5 / 4);
         assert_eq!(uplink.desired(now + QUIET), 0);
     }
