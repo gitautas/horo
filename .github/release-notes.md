@@ -1,9 +1,9 @@
-## What's new in v0.15.2
+## What's new in v0.15.3
 
-- **Search everything**: find messages across all your rooms, all the way back, with `⌘⇧F` (macOS) or `Ctrl+Shift+F`, or with "all history" in a room's own search. Older history is fetched while the search is open, and clicking a result opens the message where it was said.
-- **GIFs wait for a click**: only GIFs from KLIPY load by themselves. GIFs linked from other sites load when you click them, so those sites can't see your IP address just because you opened a chat.
-- **Link previews off in encrypted rooms**: making a preview contacts the linked site, which then sees your IP address and that someone shared the link. They're now off by default in encrypted rooms, and you can turn them back on in settings.
-- **Clearer directory errors**: when a server's room directory can't be loaded, the error keeps naming the server it came from.
+- **Calls hold up on a slow download**: when your connection can't take the full picture, you now get a smaller live one and keep hearing people, instead of a frozen picture and broken-up voice. Full size comes back by itself once there's room.
+- **And on a slow upload**: your camera is sent at a size your connection can carry, so others see you live rather than seconds late. It returns to full size within seconds when the connection recovers.
+- **Lighter video calls**: horo only receives the video you're looking at, at the size it's shown, which saves data and processing in larger calls.
+- **Less lag on busy computers**: when yours can't keep up with incoming video, horo skips ahead to the present instead of falling further behind.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
