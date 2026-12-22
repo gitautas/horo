@@ -272,7 +272,8 @@ enum Command {
     WriteAudio { mid: Mid, rtp_time: u64, data: Vec<u8>, audio_level: Option<(i8, bool)> },
     RequestKeyframe { mid: Mid },
     WriteVideo { mid: Mid, codec: VideoCodec, rid: Option<&'static str>, rtp_time: u64, data: Vec<u8> },
-    DesiredUpload(u32),
+    DesiredUpload { fill: u32, desired: u32 },
+    RestartUploadEstimate(u32),
     Restart { config: Box<PeerConfig>, offer: bool, reply: oneshot::Sender<Result<Option<String>>> },
     Sever,
     Close,
@@ -308,7 +309,9 @@ impl Peer {
             builder.enable_vp8(true).enable_h264(true)
         };
         if config.estimate_upload {
-            builder = builder.enable_bwe(Some(Bitrate::kbps(UPLOAD_START)));
+            // Unsmoothed: as a mean of the last three seconds it would have
+            // us overfill the upload for that long after a drop.
+            builder = builder.enable_bwe(Some(Bitrate::kbps(UPLOAD_START))).set_bwe_smoothing(false);
         }
         let mut rtc = builder.build(Instant::now());
         let (transports, candidates) = gather(&config, &inbound_tx, 0).await?;
@@ -408,10 +411,16 @@ impl Peer {
         self.commands.send(Command::RequestKeyframe { mid }).map_err(|_| PeerError::Closed)
     }
 
-    /// What we'd send if we could, in kbit/s: how far the upload estimate
-    /// looks for room.
-    pub fn set_desired_upload(&self, kbps: u32) -> Result<()> {
-        self.commands.send(Command::DesiredUpload(kbps)).map_err(|_| PeerError::Closed)
+    /// Forget what the upload estimate was made from, and start it at `kbps`.
+    pub fn restart_upload_estimate(&self, kbps: u32) -> Result<()> {
+        self.commands.send(Command::RestartUploadEstimate(kbps)).map_err(|_| PeerError::Closed)
+    }
+
+    /// `desired` is what we'd send if we could, in kbit/s: how far the upload
+    /// estimate looks for room. Sending less than `fill`, make up the
+    /// difference with padding, as far as the estimate allows.
+    pub fn set_desired_upload(&self, fill: u32, desired: u32) -> Result<()> {
+        self.commands.send(Command::DesiredUpload { fill, desired }).map_err(|_| PeerError::Closed)
     }
 
     /// The network changed: gather afresh from `config` (new TURN
@@ -965,8 +974,12 @@ impl Driver {
                 }
                 self.drain()?;
             }
-            Command::DesiredUpload(kbps) => {
-                self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(u64::from(kbps)));
+            Command::RestartUploadEstimate(kbps) => {
+                self.rtc.bwe().reset(Bitrate::kbps(u64::from(kbps)));
+                self.drain()?;
+            }
+            Command::DesiredUpload { fill, desired } => {
+                self.rtc.bwe().set_bitrate(Bitrate::kbps(u64::from(fill)), Bitrate::kbps(u64::from(desired)));
                 self.drain()?;
             }
             Command::Sever => {

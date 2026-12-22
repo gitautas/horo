@@ -84,6 +84,35 @@ impl Uplink {
         let video: u32 = state.feeds.iter().filter(|f| f.active(now)).flat_map(|f| f.wanted.as_flattened()).sum();
         if video == 0 { 0 } else { (video + state.audio) * 5 / 4 }
     }
+
+    /// With an estimate too low for even sound and the smallest layers: what
+    /// those take.
+    pub fn starved(&self, now: Instant) -> Option<u32> {
+        let state = self.0.lock().unwrap();
+        let smallest: u32 = state.feeds.iter().filter(|f| f.active(now)).flat_map(|f| f.wanted).filter_map(|layers| layers.into_iter().find(|&kbps| kbps > 0)).sum();
+        let needed = (state.audio + smallest) * 10 / 9 + 1;
+        (smallest > 0 && state.estimate.is_some_and(|kbps| kbps < needed)).then_some(needed)
+    }
+
+    /// The estimate it would take to bring back the next dropped layer; 0
+    /// with none to bring back.
+    pub fn next_step(&self, now: Instant) -> u32 {
+        let state = self.0.lock().unwrap();
+        let active = || state.feeds.iter().filter(|f| f.active(now));
+        let missing = active()
+            .flat_map(|f| f.wanted.as_flattened().iter().zip(f.granted.as_flattened()))
+            .filter(|&(&wanted, &granted)| wanted > 0 && granted == 0)
+            .map(|(&wanted, _)| least(wanted) * 5 / 4)
+            .min();
+        let Some(missing) = missing else { return 0 };
+        // The layers below it get their full rate first.
+        let sent: u32 = active()
+            .flat_map(|f| f.wanted.as_flattened().iter().zip(f.granted.as_flattened()))
+            .filter(|&(_, &granted)| granted > 0)
+            .map(|(&wanted, _)| wanted)
+            .sum();
+        (sent + missing + state.audio) * 10 / 9 + 1
+    }
 }
 
 impl Feed {
@@ -265,6 +294,39 @@ mod tests {
         // Still again: back, but not at once.
         uplink.set_estimate(Some(1500));
         assert!(uplink.grant(Source::Camera, CAMERA, 40, at(21))[0][2] > 0);
+    }
+
+    #[test]
+    fn the_next_step_is_what_a_dropped_layer_comes_back_at() {
+        let uplink = Uplink::new(80);
+        let start = Instant::now();
+        let camera = |estimate, secs| {
+            uplink.set_estimate(Some(estimate));
+            uplink.grant(Source::Camera, CAMERA, BUSY, start + Duration::from_secs(secs))[0]
+        };
+        assert_eq!(camera(300, 0), [100, 0, 0]);
+        let step = uplink.next_step(start);
+        assert_eq!(camera(step - 10, 10)[1], 0);
+        assert!(camera(step, 10)[1] > 0);
+        let now = start + Duration::from_secs(10);
+        let step = uplink.next_step(now);
+        assert_eq!(camera(step - 10, 20)[2], 0);
+        assert!(camera(step, 20)[2] > 0);
+        // All there, if squeezed: nothing to bring back.
+        assert_eq!(uplink.next_step(start + Duration::from_secs(20)), 0);
+    }
+
+    #[test]
+    fn an_estimate_below_the_smallest_picture_is_starved() {
+        let uplink = Uplink::new(80);
+        let now = Instant::now();
+        uplink.set_estimate(Some(50));
+        assert_eq!(uplink.starved(now), None, "nothing to send");
+        uplink.grant(Source::Camera, CAMERA, BUSY, now);
+        let needed = uplink.starved(now).unwrap();
+        uplink.set_estimate(Some(needed));
+        assert_eq!(uplink.starved(now), None);
+        assert_eq!(uplink.grant(Source::Camera, CAMERA, BUSY, now)[0], [100, 0, 0]);
     }
 
     #[test]

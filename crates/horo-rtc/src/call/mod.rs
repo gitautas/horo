@@ -54,7 +54,15 @@ pub use video::{DecoderStats, Display, EncoderLayerStats, Picture, PictureHook, 
 /// many seconds of an unmoving estimate, and a camera made to fit is neither:
 /// but it probes whenever what we'd like to send goes up, so we raise that a
 /// little and lower it again.
-const LOOK_FOR_ROOM: Duration = Duration::from_secs(5);
+const LOOK_FOR_ROOM: Duration = Duration::from_millis(2500);
+/// How long to leave the upload alone once it has dropped: the queue that
+/// built up has to drain, and probing would only add to it.
+const SETTLE: Duration = Duration::from_millis(2500);
+/// How long an estimate too low for even sound and the smallest picture lasts
+/// before we start it over. After heavy losses it goes on sinking long after
+/// they stop, and so low that probes tell it nothing. The wait doubles each
+/// time, up to eight times this, as the upload may really be that narrow.
+const START_OVER: Duration = Duration::from_millis(2500);
 
 /// The client track id of our microphone, echoed back by the server.
 const MIC_CID: &str = "microphone";
@@ -513,7 +521,11 @@ impl Call {
             outgoing,
             uplink,
             desired_upload: 0,
+            fill_upload: 0,
+            started_over: Instant::now(),
+            start_over_wait: START_OVER,
             look_for_room: Instant::now(),
+            settling: Instant::now(),
             pending_republish: Vec::new(),
             pending_republish_screen_audio: false,
             pending_backups: Vec::new(),
@@ -916,8 +928,16 @@ struct Engine {
     uplink: Uplink,
     /// What the publisher was last told we'd like to send, in kbit/s.
     desired_upload: u32,
+    /// And up to where it was to fill the upload with padding.
+    fill_upload: u32,
+    /// When the upload estimate was last started over, and how long to wait
+    /// before the next time: see [`START_OVER`].
+    started_over: Instant,
+    start_over_wait: Duration,
     /// When to raise it next, to have the estimator look for more room.
     look_for_room: Instant,
+    /// Until when the upload is settling after a drop: see [`SETTLE`].
+    settling: Instant,
     /// Video tracks queued for sequential SDP renegotiation after a rejoin
     /// (published one per publisher `Answer` to avoid overlapping offers).
     pending_republish: Vec<Source>,
@@ -1311,22 +1331,45 @@ impl Engine {
         Ok(())
     }
 
+    /// Tell the publisher what to look for in the upload, and help its
+    /// estimate back up after a drop.
+    fn steer_upload(&mut self, now: Instant) {
+        let mut desired = self.uplink.desired(now);
+        // With a layer left out we'd send well below the estimate, which then
+        // can't grow and sinks at every hiccup: pad up to what the layer needs.
+        let mut fill = self.uplink.next_step(now);
+        let mut start_over = None;
+        if let Some(estimate) = self.uplink.estimate().filter(|&kbps| kbps < desired) {
+            if now < self.settling {
+                // Only ever down: a rise would have it probe.
+                desired = estimate.min(self.desired_upload);
+                fill = 0;
+            } else if now >= self.look_for_room {
+                // Only a rise has it look: back down on the next tick.
+                self.look_for_room = now + LOOK_FOR_ROOM;
+                desired += desired / 10;
+                let since = now.duration_since(self.started_over);
+                start_over = self.uplink.starved(now).filter(|_| since >= self.start_over_wait);
+                if start_over.is_some() {
+                    self.start_over_wait = if since > START_OVER * 16 { START_OVER * 2 } else { (self.start_over_wait * 2).min(START_OVER * 8) };
+                    self.started_over = now;
+                }
+            }
+        }
+        if (fill, desired) != (self.fill_upload, self.desired_upload) {
+            (self.fill_upload, self.desired_upload) = (fill, desired);
+            let _ = self.link.publisher.set_desired_upload(fill, desired);
+        }
+        // After that, as it starts by probing for what's desired.
+        if let Some(kbps) = start_over {
+            tracing::info!("{}: upload estimate too low to use, starting over from {kbps} kbit/s", self.identity);
+            let _ = self.link.publisher.restart_upload_estimate(kbps);
+        }
+    }
+
     async fn on_tick(&mut self) -> Result<(), Trouble> {
         let now = Instant::now();
-        let mut desired = self.uplink.desired(now);
-        if self.uplink.estimate().is_some_and(|kbps| kbps < desired) {
-            // Raised for the half of each round that starts at `look_for_room`.
-            if now >= self.look_for_room + LOOK_FOR_ROOM / 2 {
-                self.look_for_room = now + LOOK_FOR_ROOM / 2;
-            }
-            if now >= self.look_for_room {
-                desired += desired / 10;
-            }
-        }
-        if desired != self.desired_upload {
-            self.desired_upload = desired;
-            let _ = self.link.publisher.set_desired_upload(desired);
-        }
+        self.steer_upload(now);
         match &self.recovery {
             Some(recovery) => {
                 if ice_up(self.pub_ice) && ice_up(self.sub_ice) && self.publishing {
@@ -1551,12 +1594,12 @@ impl Engine {
                 }
             }
             PeerEvent::Upload(kbps) => {
-                // A queue that has just built up needs time to drain: probing
-                // now would only add to it.
-                if let (Some(before), Some(now)) = (self.uplink.estimate(), kbps)
-                    && now < before * 9 / 10
-                {
-                    self.look_for_room = Instant::now() + LOOK_FOR_ROOM;
+                if let (Some(before), Some(after)) = (self.uplink.estimate(), kbps) {
+                    let now = Instant::now();
+                    if after < before * 9 / 10 {
+                        self.settling = now + SETTLE;
+                        self.look_for_room = self.settling;
+                    }
                 }
                 self.uplink.set_estimate(kbps);
             }
