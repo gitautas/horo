@@ -1,9 +1,26 @@
-## What's new in v0.15.3
+## What's new in v0.16.0
 
-- **Calls hold up on a slow download**: when your connection can't take the full picture, you now get a smaller live one and keep hearing people, instead of a frozen picture and broken-up voice. Full size comes back by itself once there's room.
-- **And on a slow upload**: your camera is sent at a size your connection can carry, so others see you live rather than seconds late. It returns to full size within seconds when the connection recovers.
-- **Lighter video calls**: horo only receives the video you're looking at, at the size it's shown, which saves data and processing in larger calls.
-- **Less lag on busy computers**: when yours can't keep up with incoming video, horo skips ahead to the present instead of falling further behind.
+### Android
+- **Calls**: join voice and video calls from your phone. horo asks for the microphone and camera when they're first needed, you can flip the camera, and a call carries on while you use other apps. If a call can't be joined, the chat says why. Sharing your screen from Android isn't there yet.
+- **Videos and voice messages** play right in the chat.
+- **Links and files** open in your phone's other apps, and pictures and files can be saved to the phone.
+- **Back** (the button or a swipe) closes what's open, then returns to the screen before.
+- **Emoji and flags** are drawn properly, including the ones you compare when verifying a device.
+- **Typing**: the keyboard no longer covers what you're writing, its enter key submits forms, and digits and symbols work on every keyboard.
+- **Fixed** a crash on launch, and a black screen when coming back to the app.
+
+### iPhone and iPad
+- **Save pictures and files**: "save" now opens the share sheet, so you can keep them in Photos or Files, or hand them to another app.
+
+### On phones
+- **Swipe a message to the left** to reply to it.
+- **Picture viewer gestures**: swipe between pictures, pull one up or down to close it, and pinch to zoom.
+
+### Everywhere
+- **Link previews in encrypted rooms**: YouTube, SoundCloud, Spotify, Vimeo, TikTok and Reddit links now show a card there too. Only those sites are asked, never the page a sender picked, and other links still wait for the setting in **Settings**. Turning link previews off turns these off as well.
+- **Device verification** no longer gets stuck when you press verify on both devices at once, and a request now shows up wherever you are in the app.
+- **Clearer room events**: changes to a room are described in words, with who made them, and technical events are hidden.
+- **Failed saves say so**: if a file can't be saved, horo now tells you why.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
