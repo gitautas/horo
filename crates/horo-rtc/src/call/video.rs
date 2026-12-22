@@ -7,8 +7,8 @@
 //! sender, asked with a PLI, sends a full picture.
 
 use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex, mpsc as std_mpsc},
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -659,7 +659,7 @@ struct Track {
     /// Whose it is.
     identity: String,
     codec: VideoCodec,
-    frames: std_mpsc::Sender<Arc<[u8]>>,
+    frames: Backlog,
     /// Waiting for a keyframe: nothing decodes until one comes.
     awaiting_key: bool,
     last_request: Option<Instant>,
@@ -700,11 +700,13 @@ impl Receiver {
         } else if !contiguous {
             track.awaiting_key = true;
         }
-        if track.awaiting_key {
-            return Self::due(track, now);
+        if !track.awaiting_key && !track.frames.push(data, keyframe, now) {
+            tracing::info!("{identity}: decoding is over {TOO_LATE:?} behind; skipping to a new keyframe");
+            track.awaiting_key = true;
         }
-        let _ = track.frames.send(data);
-        false
+        // A decoder that hasn't taken anything since it was given up on is
+        // still busy: a keyframe now would only go stale too.
+        track.awaiting_key && !track.frames.stuck() && Self::due(track, now)
     }
 
     /// Drop any existing decoder on `mid_str` (called when a subscriber SDP
@@ -745,10 +747,93 @@ impl Receiver {
     }
 }
 
+/// Decoding this far behind skips ahead when a keyframe comes along.
+const LATE: Duration = Duration::from_millis(200);
+
+/// Decoding this far behind won't catch up by itself: drop what's waiting and
+/// ask for a keyframe. A short stall is better decoded through, which is
+/// quicker than a round trip.
+const TOO_LATE: Duration = Duration::from_secs(1);
+
+/// While decoding is behind, show a picture this often, not every one.
+const SHOW_EVERY: Duration = Duration::from_millis(100);
+
+/// One track's frames on their way to its decoder thread. Dropping it ends
+/// the thread.
+struct Backlog(Arc<(Mutex<Waiting>, Condvar)>);
+
+#[derive(Default)]
+struct Waiting {
+    /// With when each came.
+    frames: VecDeque<(Arc<[u8]>, Instant)>,
+    /// Emptied for being too late, and the decoder hasn't been back since.
+    stuck: bool,
+    closed: bool,
+}
+
+impl Waiting {
+    /// Queue a frame. False if decoding is so far behind that everything
+    /// waiting was dropped, this frame too: only a keyframe can follow.
+    fn push(&mut self, data: Arc<[u8]>, keyframe: bool, now: Instant) -> bool {
+        let behind = self.frames.front().map_or(Duration::ZERO, |&(_, at)| now.duration_since(at));
+        if keyframe && behind >= LATE {
+            self.frames.clear();
+        } else if behind >= TOO_LATE {
+            self.frames.clear();
+            self.stuck = true;
+            return false;
+        }
+        self.frames.push_back((data, now));
+        true
+    }
+
+    /// The next frame, and whether more wait behind it.
+    fn pop(&mut self) -> Option<(Arc<[u8]>, bool)> {
+        self.stuck = false;
+        let (data, _) = self.frames.pop_front()?;
+        Some((data, !self.frames.is_empty()))
+    }
+}
+
+impl Backlog {
+    fn push(&self, data: Arc<[u8]>, keyframe: bool, now: Instant) -> bool {
+        let kept = self.0.0.lock().unwrap().push(data, keyframe, now);
+        self.0.1.notify_one();
+        kept
+    }
+
+    fn stuck(&self) -> bool {
+        self.0.0.lock().unwrap().stuck
+    }
+}
+
+impl Drop for Backlog {
+    fn drop(&mut self) {
+        self.0.0.lock().unwrap().closed = true;
+        self.0.1.notify_one();
+    }
+}
+
+/// The decoder thread's end of a [`Backlog`]: wait for the next frame; `None`
+/// once the track is gone.
+fn next_frame((waiting, arrived): &(Mutex<Waiting>, Condvar)) -> Option<(Arc<[u8]>, bool)> {
+    let mut waiting = waiting.lock().unwrap();
+    loop {
+        if waiting.closed {
+            return None;
+        }
+        if let Some(next) = waiting.pop() {
+            return Some(next);
+        }
+        waiting = arrived.wait(waiting).unwrap();
+    }
+}
+
 /// A thread decoding one track's frames in order, ending when the track
 /// is dropped.
-fn spawn_decoder(mid: Mid, codec: VideoCodec, identity: String, screens: Screens, broken: mpsc::UnboundedSender<Mid>) -> std_mpsc::Sender<Arc<[u8]>> {
-    let (tx, rx) = std_mpsc::channel::<Arc<[u8]>>();
+fn spawn_decoder(mid: Mid, codec: VideoCodec, identity: String, screens: Screens, broken: mpsc::UnboundedSender<Mid>) -> Backlog {
+    let backlog = Backlog(Arc::default());
+    let waiting = backlog.0.clone();
     std::thread::Builder::new()
         .name(format!("{codec} {identity}"))
         .spawn(move || {
@@ -764,7 +849,8 @@ fn spawn_decoder(mid: Mid, codec: VideoCodec, identity: String, screens: Screens
             let mut decode_errors = 0u64;
             // Hardware failures in a row with nothing decoded in between.
             let mut failing = 0u32;
-            while let Ok(data) = rx.recv() {
+            let mut shown: Option<Instant> = None;
+            while let Some((data, more)) = next_frame(&waiting) {
                 let result = decoder.decode(&data);
                 if result.is_ok() {
                     failing = 0;
@@ -793,7 +879,12 @@ fn spawn_decoder(mid: Mid, codec: VideoCodec, identity: String, screens: Screens
                                 decode_errors,
                             },
                         );
-                        screens.set(&identity, frame)
+                        // With a newer one already waiting, getting this one
+                        // ready to draw only puts us further behind.
+                        if !more || shown.is_none_or(|at| now.duration_since(at) >= SHOW_EVERY) {
+                            shown = Some(now);
+                            screens.set(&identity, frame);
+                        }
                     }
                     Ok(None) => {}
                     Err(e) => {
@@ -816,7 +907,7 @@ fn spawn_decoder(mid: Mid, codec: VideoCodec, identity: String, screens: Screens
             }
         })
         .expect("spawning a decoder thread");
-    tx
+    backlog
 }
 
 #[cfg(test)]
@@ -871,6 +962,44 @@ mod tests {
         // Bare qualities are the primary codec's; a backup gets none.
         assert_eq!(subscribed_layers(&update, 3, Some((VideoCodec::H264, true))), 0b010);
         assert_eq!(subscribed_layers(&update, 3, Some((VideoCodec::Vp8, false))), 0);
+    }
+
+    #[test]
+    fn a_decoder_thats_behind_skips_ahead() {
+        let start = Instant::now();
+        let ms = |ms| start + Duration::from_millis(ms);
+        let frame = |n: u8| -> Arc<[u8]> { vec![n].into() };
+        let mut waiting = Waiting::default();
+        // A short stall: everything is kept, in order, even past a keyframe.
+        assert!(waiting.push(frame(0), true, ms(0)));
+        assert!(waiting.push(frame(1), false, ms(33)));
+        assert!(waiting.push(frame(2), true, ms(66)));
+        assert_eq!(waiting.pop(), Some((frame(0), true)));
+        assert_eq!(waiting.pop(), Some((frame(1), true)));
+        assert_eq!(waiting.pop(), Some((frame(2), false)));
+        assert_eq!(waiting.pop(), None);
+        // Behind: a keyframe replaces what waits before it.
+        assert!(waiting.push(frame(3), false, ms(1000)));
+        assert!(waiting.push(frame(4), false, ms(1300)));
+        assert!(waiting.push(frame(5), true, ms(1400)));
+        assert_eq!(waiting.pop(), Some((frame(5), false)));
+        // Far behind with none in sight: nothing is kept, until the decoder
+        // is back for more.
+        assert!(waiting.push(frame(6), false, ms(2000)));
+        assert!(waiting.push(frame(7), false, ms(2900)));
+        assert!(!waiting.push(frame(8), false, ms(3000)));
+        assert!(waiting.stuck && waiting.frames.is_empty());
+        assert_eq!(waiting.pop(), None);
+        assert!(!waiting.stuck);
+    }
+
+    #[test]
+    fn dropping_a_track_ends_its_decoder() {
+        let backlog = Backlog(Arc::default());
+        let waiting = backlog.0.clone();
+        let thread = std::thread::spawn(move || next_frame(&waiting));
+        drop(backlog);
+        assert_eq!(thread.join().unwrap(), None);
     }
 
     #[test]
