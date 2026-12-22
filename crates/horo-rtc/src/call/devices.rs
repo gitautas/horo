@@ -49,6 +49,9 @@ pub struct RunningAudio {
     capture: Option<Capture>,
     #[cfg(not(target_os = "ios"))]
     playback: Option<Playback>,
+    /// Keeps the call going with horo off screen.
+    #[cfg(target_os = "android")]
+    _in_call: crate::android::InCall,
     /// Both directions on one audio unit (see [`Duplex`]).
     #[cfg(target_os = "ios")]
     _duplex: Duplex,
@@ -225,5 +228,15 @@ pub fn start(mut microphone: Microphone, mut speaker: Speaker, devices: AudioDev
         }
         opened => opened?,
     };
-    Ok(RunningAudio { capture: Some(capture), playback: Some(playback), microphone, speaker, devices, echo, fallen_back })
+    Ok(RunningAudio {
+        capture: Some(capture),
+        playback: Some(playback),
+        #[cfg(target_os = "android")]
+        _in_call: crate::android::InCall::start(),
+        microphone,
+        speaker,
+        devices,
+        echo,
+        fallen_back,
+    })
 }

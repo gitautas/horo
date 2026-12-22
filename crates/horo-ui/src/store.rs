@@ -31,6 +31,7 @@ use crate::{
     prefs::Prefs,
     sounds::{self, Kind},
     verify::{self, Flow},
+    views::swipe::Tug,
 };
 
 /// Where sign-in stands.
@@ -97,6 +98,12 @@ pub struct Store {
     pub settings_list: bool,
     /// The picture open full-size over everything.
     pub lightbox: Option<Lightbox>,
+    /// A picture was pulled away, and what's left of the finger's speed may
+    /// still be coming: not for the messages under it.
+    pub flung: bool,
+    /// Files being fetched to open in another app or to save, by address:
+    /// their cards say so.
+    pub fetching: HashSet<String>,
     /// A line at the foot of the window saying how something went, until
     /// it's dismissed.
     pub banner: Option<Banner>,
@@ -300,6 +307,10 @@ pub struct Lightbox {
     pub pan: (f32, f32),
     /// Active drag while panning.
     pub drag: Option<PanDrag>,
+    /// A finger pulling the picture toward the next one, or away.
+    pub tug: Option<Tug>,
+    /// Two fingers zooming it, and where the middle between them is.
+    pub pinch: Option<(f32, f32)>,
 }
 
 /// A press on a zoomed lightbox picture, which pans it once it moves.
@@ -313,7 +324,7 @@ pub struct PanDrag {
 
 impl Lightbox {
     pub fn new(items: Vec<LightboxItem>, index: usize) -> Self {
-        Self { items, index, zoom: 1.0, pan: (0.0, 0.0), drag: None }
+        Self { items, index, zoom: 1.0, pan: (0.0, 0.0), drag: None, tug: None, pinch: None }
     }
 
     pub fn single(item: LightboxItem) -> Self {
@@ -438,6 +449,8 @@ impl Store {
             #[cfg(not(desktop))]
             settings_list: false,
             lightbox: None,
+            flung: false,
+            fetching: HashSet::new(),
             banner: None,
             prefs,
             watch: Watch::default(),

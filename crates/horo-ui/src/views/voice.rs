@@ -2013,7 +2013,7 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
                 .on_click(move |_, _, cx| camera.update(cx, |s, cx| s.set_call_camera(!camera_on, cx))),
         )
     };
-    #[cfg(target_os = "ios")]
+    #[cfg(all(camera, not(desktop)))]
     let row = {
         let flip = store.clone();
         row.when(call.camera, |row| {
@@ -2118,7 +2118,7 @@ fn own_camera(store: &Entity<Store>, fit: gpui::ObjectFit, _radius: gpui::Pixels
     Some(gpui::surface(buffer).size_full().object_fit(fit).into_any_element())
 }
 
-/// Someone's camera (or screen, under its key) on Linux & Windows: a gpui
+/// Someone's camera (or screen, under its key) everywhere else: a gpui
 /// image of the newest picture, made once per picture.
 #[cfg(not(apple))]
 fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::ObjectFit, radius: gpui::Pixels, cx: &mut App) -> Option<AnyElement> {
@@ -2131,12 +2131,18 @@ fn camera_picture(screens: &horo_rtc::call::Screens, identity: &str, fit: gpui::
     Some(gpui::img(image).size_full().object_fit(fit).rounded(radius).into_any_element())
 }
 
-/// What our camera sees now, on Linux & Windows.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+/// What our camera sees now, everywhere else.
+#[cfg(all(camera, not(apple)))]
 fn own_camera(store: &Entity<Store>, fit: gpui::ObjectFit, radius: gpui::Pixels, cx: &mut App) -> Option<AnyElement> {
     use gpui::StyledImage as _;
-    let (seq, frame) = store.read(cx).call_live.as_ref()?.camera.as_ref()?.latest()?;
-    let image = crate::picture::image(crate::call::OWN_CAMERA, seq, &frame, true, cx)?;
+    let camera = store.read(cx).call_live.as_ref()?.camera.as_ref()?;
+    let (seq, frame) = camera.latest()?;
+    // A phone's back camera shows what's there, not a mirror of it.
+    #[cfg(target_os = "android")]
+    let mirror = camera.mirrored();
+    #[cfg(not(target_os = "android"))]
+    let mirror = true;
+    let image = crate::picture::image(crate::call::OWN_CAMERA, seq, &frame, mirror, cx)?;
     Some(gpui::img(image).size_full().object_fit(fit).rounded(radius).into_any_element())
 }
 

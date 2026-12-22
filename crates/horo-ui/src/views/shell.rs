@@ -143,6 +143,8 @@ impl Shell {
         shell.follow_room(window, cx);
         shell.follow_space(cx);
         shell.follow_settings(window, cx);
+        #[cfg(target_os = "android")]
+        crate::back::listen(window, cx);
         shell
     }
 
@@ -2561,14 +2563,7 @@ impl Shell {
                 .when(searching, |d| {
                     d.child(
                         h_flex().gap(zpx(12.)).child(search_box.flex_1()).child(
-                            div().id("search-cancel").py(zpx(8.)).text_size(zpx(15.)).text_color(palette.accent).cursor_pointer().child("cancel").on_click(cx.listener(|this, _, window, cx| {
-                                this.searching = false;
-                                this.filters_open = false;
-                                this.filter = Filter::All;
-                                this.search.update(cx, |s, cx| s.set_value("", window, cx));
-                                this.focus.focus(window, cx);
-                                cx.notify();
-                            })),
+                            div().id("search-cancel").py(zpx(8.)).text_size(zpx(15.)).text_color(palette.accent).cursor_pointer().child("cancel").on_click(cx.listener(|this, _, window, cx| this.stop_searching(window, cx))),
                         ),
                     )
                 })
@@ -3081,8 +3076,8 @@ impl Shell {
             _ => None,
         };
         let Some(open) = open else { return shell.items_stretch().child(rooms(self, screen, cx)) };
-        // The swipe from the left edge back to the rooms. iOS hands every
-        // step of it to where the finger started, so the screen (which stays
+        // The swipe back to the rooms (crate::back is Android's). Every step
+        // of it comes to where the finger started, so the screen (which stays
         // put) takes it, not the room (which moves with the finger).
         let screen = screen.on_back_gesture(cx.listener(|this, event: &gpui::BackGestureEvent, _, cx| {
             swipe::follow(this, event, |this| &mut this.swiping_back, |this, cx| this.store.update(cx, |s, cx| s.back_to_rooms(cx)), cx)
@@ -3100,6 +3095,111 @@ impl Shell {
             None => screen.child(open.flex_1().min_w_0()),
         };
         shell.items_stretch().child(screen)
+    }
+}
+
+#[cfg(not(desktop))]
+impl Shell {
+    /// A phone's room list, without its search and filters again.
+    fn stop_searching(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.searching = false;
+        self.filters_open = false;
+        self.filter = Filter::All;
+        self.search.update(cx, |s, cx| s.set_value("", window, cx));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+}
+
+/// Closes one thing.
+#[cfg(target_os = "android")]
+pub type Close = fn(&mut Shell, &mut Window, &mut Context<Shell>);
+
+/// Where Android's Back leads (crate::back).
+#[cfg(target_os = "android")]
+impl Shell {
+    /// A settings screen covers the app.
+    fn on_pages(&self) -> bool {
+        self.settings.is_some() || self.room_settings.is_some() || self.space_settings.is_some()
+    }
+
+    /// Closes what's open over the screens, the topmost of it (as `render`
+    /// stacks them).
+    pub fn topmost(&self, cx: &gpui::App) -> Option<Close> {
+        use crate::{store::VerifyAction, verify::Stage};
+        let store = self.store.read(cx);
+        let call = store.call.as_ref();
+        let in_room = store.room.is_some() && !self.on_pages();
+        let room = self.timeline.as_ref().filter(|_| in_room);
+        let open: [(bool, Close); 26] = [
+            (store.verification.is_some(), |this, _, cx| {
+                this.store.update(cx, |s, cx| match s.verification.as_ref().map(|flow| flow.stage()) {
+                    Some(Stage::Done | Stage::Cancelled) => s.close_verification(cx),
+                    _ => s.act_on_verification(VerifyAction::Cancel, cx),
+                })
+            }),
+            (self.profile.is_some(), |this, _, cx| this.store.update(cx, |s, cx| s.close_profile(cx))),
+            (self.status_menu.is_some(), |this, _, cx| this.drop_open(|this| this.status_menu = None, cx)),
+            (self.inbox_open, |this, _, cx| this.drop_open(|this| this.inbox_open = false, cx)),
+            (self.category_menu.is_some(), |this, _, cx| this.drop_open(|this| this.category_menu = None, cx)),
+            (self.room_menu.is_some(), |this, _, cx| this.drop_open(|this| this.room_menu = None, cx)),
+            (self.space_menu.is_some(), |this, _, cx| this.drop_open(|this| this.space_menu = None, cx)),
+            (self.browse.is_some(), |this, _, cx| this.drop_open(|this| this.browse = None, cx)),
+            (self.category_dialog.is_some(), |this, _, cx| this.drop_open(|this| this.category_dialog = None, cx)),
+            (self.leave_space.is_some(), |this, _, cx| this.drop_open(|this| this.leave_space = None, cx)),
+            (self.invite_to_space.is_some(), |this, _, cx| this.drop_open(|this| this.invite_to_space = None, cx)),
+            (self.create.is_some(), |this, _, cx| this.drop_open(|this| this.create = None, cx)),
+            (self.explore.is_some(), |this, _, cx| this.drop_open(|this| this.explore = None, cx)),
+            (store.lightbox.is_some(), |this, _, cx| this.store.update(cx, |s, cx| s.close_lightbox(cx))),
+            (self.message_search.is_some(), |this, _, cx| {
+                if let Some(search) = this.message_search.clone() {
+                    search.update(cx, |search, cx| search.close(cx));
+                }
+            }),
+            (self.quick_switcher.is_some(), |this, _, cx| this.drop_open(|this| this.quick_switcher = None, cx)),
+            (self.shortcuts_open, |this, _, cx| this.drop_open(|this| this.shortcuts_open = false, cx)),
+            (store.call_participant_menu.is_some(), |this, _, cx| this.store.update(cx, |s, cx| s.close_participant_menu(cx))),
+            (call.is_some_and(|c| c.stats_open), |this, _, cx| this.store.update(cx, |s, cx| s.close_call_stats(cx))),
+            (call.is_some_and(|c| c.soundboard_open), |this, _, cx| this.store.update(cx, |s, cx| s.close_call_soundboard(cx))),
+            (call.is_some_and(|c| c.mixer_open), |this, _, cx| this.store.update(cx, |s, cx| s.close_call_mixer(cx))),
+            (call.is_some_and(|c| c.fullscreen), |this, _, cx| this.store.update(cx, |s, cx| s.set_call_fullscreen(false, cx))),
+            (room.is_some_and(|(_, _, composer)| composer.read(cx).has_open()), |this, _, cx| {
+                if let Some((_, _, composer)) = &this.timeline {
+                    composer.update(cx, |c, cx| c.close_open(cx));
+                }
+            }),
+            (room.is_some_and(|(_, timeline, _)| timeline.read(cx).has_open()), |this, _, cx| {
+                if let Some((_, timeline, _)) = &this.timeline {
+                    timeline.update(cx, |t, cx| t.close_open(cx));
+                }
+            }),
+            // A thread, or what's around an old message, is over its room.
+            (in_room && store.thread.is_some(), |this, _, cx| this.store.update(cx, |s, cx| s.open_thread(None, cx))),
+            (!in_room && !self.on_pages() && (self.searching || self.filters_open || self.filter != Filter::All), |this, window, cx| this.stop_searching(window, cx)),
+        ];
+        open.into_iter().find(|(open, _)| *open).map(|(_, close)| close)
+    }
+
+    fn drop_open(&mut self, close: fn(&mut Self), cx: &mut Context<Self>) {
+        close(self);
+        cx.notify();
+    }
+
+    /// From the screen on top to the one before; whether there was one.
+    pub fn leave_screen(&mut self, cx: &mut Context<Self>) -> bool {
+        use super::pages::Paged;
+        if let Some(settings) = self.space_settings.clone() {
+            settings.update(cx, |s, cx| s.back(cx));
+        } else if let Some(settings) = self.room_settings.clone() {
+            settings.update(cx, |s, cx| s.back(cx));
+        } else if let Some(settings) = self.settings.clone() {
+            settings.update(cx, |s, cx| s.back(cx));
+        } else if self.store.read(cx).room.is_some() {
+            self.store.update(cx, |s, cx| s.back_to_rooms(cx));
+        } else {
+            return false;
+        }
+        true
     }
 }
 
@@ -3386,11 +3486,13 @@ fn banner(store: &Entity<Store>, palette: &Palette, cx: &mut Context<Shell>) -> 
             .bottom(zpx(22.))
             .left_0()
             .right_0()
+            .px(space(12.))
             .flex()
             .justify_center()
             .child(
                 h_flex()
                     .occlude()
+                    .min_w_0()
                     .max_w(zpx(520.))
                     .gap(space(12.))
                     .px(space(18.))

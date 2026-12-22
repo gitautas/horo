@@ -289,6 +289,19 @@ impl Composer {
         }
     }
 
+    /// The picker or the shortcode menu is open over the box.
+    #[cfg(target_os = "android")]
+    pub fn has_open(&self) -> bool {
+        self.picker.is_some() || self.completing.is_some()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn close_open(&mut self, cx: &mut Context<Self>) {
+        self.picker = None;
+        self.completing = None;
+        cx.notify();
+    }
+
     /// The picker, over the box; a pick goes in at the cursor.
     fn open_picker(&mut self, at: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
         if self.picker.take().is_some() {

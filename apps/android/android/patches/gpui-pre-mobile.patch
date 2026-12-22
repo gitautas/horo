@@ -16,6 +16,12 @@ Also:
 - Emoji come from the font the app bundles, on every Android version, and the
   system's separate flag font isn't loaded: gpui fails to draw from it, and a
   flag took the rest of its line of text with it.
+- Links and files open: open_url and open_with_system call the activity's
+  openLink and openFile, where 0.1.0 only logs.
+- Back is left to Java (lt.uwu.horo.Back) where 0.1.0 makes an Escape key of
+  it. `take_touches` gives a swipe back the finger that's on the screen: from
+  Android 15 its touches come to the app like any other's.
+- Two fingers are a pinch where an element takes one (0.1.0 sends none).
 
 diff --git a/Cargo.toml b/Cargo.toml
 index 2dc1d26..2c7d6d0 100644
@@ -65,10 +71,54 @@ index 9a227a1..14fd378 100644
          // Truncate the u64 id to u32 — on Android the pointer-derived id
          // fits in 32 bits for the lower half, and DisplayId only stores u32.
 diff --git a/src/android/jni.rs b/src/android/jni.rs
-index 77c1d20..a58e0be 100644
+index 77c1d20..c29a9d6 100644
 --- a/src/android/jni.rs
 +++ b/src/android/jni.rs
-@@ -691,6 +691,15 @@ pub fn run_event_loop(app: &AndroidApp) {
+@@ -165,6 +165,29 @@ impl<T> JniExt<T> for jni::errors::Result<T> {
+     }
+ }
+ 
++/// Call `void method(String)` on the Activity. It tells the user itself when
++/// something goes wrong; only a failure to call it is logged here.
++pub(super) fn call_activity_with_string(method: &jni::strings::JNIStr, value: &str) {
++    let called = with_env(|env| {
++        let activity = activity(env)?;
++        let value = env.new_string(value).e()?;
++        env.call_method(
++            &activity,
++            method,
++            jni::jni_sig!("(Ljava/lang/String;)V"),
++            &[JValue::Object(&value)],
++        )
++        .and_then(|value| value.v())
++        .map_err(|error| {
++            env.exception_clear();
++            error.to_string()
++        })
++    });
++    if let Err(error) = called {
++        log::error!("calling the Activity's {method}: {error}");
++    }
++}
++
+ /// Find an application class by name using the Activity's classloader.
+ ///
+ /// From native threads, `JNIEnv::FindClass` uses the system classloader
+@@ -480,6 +503,13 @@ fn process_input_events(app: &AndroidApp) {
+                                 _ => return android_activity::InputStatus::Unhandled,
+                             };
+ 
++                            // Back is Java's: it knows whether the app wants it
++                            // (GpuiInputActivity.onBackPressed), and what to do
++                            // when it doesn't.
++                            if key_event.key_code() == android_activity::input::Keycode::Back {
++                                return android_activity::InputStatus::Unhandled;
++                            }
++
+                             let key_code: u32 = key_event.key_code().into();
+                             let meta_state: u32 = key_event.meta_state().0;
+ 
+@@ -691,6 +721,15 @@ pub fn run_event_loop(app: &AndroidApp) {
              }
          }
  
@@ -84,7 +134,7 @@ index 77c1d20..a58e0be 100644
          // 4. ConfigChanged
          if CONFIG_CHANGED_PENDING.swap(false, Ordering::Relaxed) {
              log::debug!("deferred: ConfigChanged");
-@@ -1299,6 +1308,33 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeIme(
+@@ -1299,6 +1338,33 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeIme(
      });
  }
  
@@ -119,7 +169,7 @@ index 77c1d20..a58e0be 100644
  
  // ── JNI export for GpuiActivity splash screen ────────────────────────────────
 diff --git a/src/android/platform.rs b/src/android/platform.rs
-index 1015a01..ce2436d 100644
+index 1015a01..77bb948 100644
 --- a/src/android/platform.rs
 +++ b/src/android/platform.rs
 @@ -306,12 +306,6 @@ impl AndroidPlatform {
@@ -221,7 +271,31 @@ index 1015a01..ce2436d 100644
      fn background_executor(&self) -> BackgroundExecutor {
          let dispatcher: Arc<dyn gpui::PlatformDispatcher> = self.state.lock().dispatcher.clone();
          BackgroundExecutor::new(dispatcher)
-@@ -1301,6 +1291,12 @@ impl SharedPlatform {
+@@ -1058,9 +1048,7 @@ impl Platform for AndroidPlatform {
+     }
+ 
+     fn open_url(&self, url: &str) {
+-        // A full implementation would call startActivity with an ACTION_VIEW
+-        // Intent via JNI.  For now, log the request.
+-        log::info!("AndroidPlatform::open_url({url}) — Intent launch not yet implemented");
++        super::jni::call_activity_with_string(jni::jni_str!("openLink"), url);
+     }
+ 
+     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
+@@ -1101,10 +1089,8 @@ impl Platform for AndroidPlatform {
+         log::info!("AndroidPlatform::reveal_path — not supported on Android");
+     }
+ 
+-    fn open_with_system(&self, _path: &Path) {
+-        // A full implementation would call startActivity with an ACTION_VIEW
+-        // Intent via JNI.  For now, log the request.
+-        log::info!("AndroidPlatform::open_with_system — Intent launch not yet implemented");
++    fn open_with_system(&self, path: &Path) {
++        super::jni::call_activity_with_string(jni::jni_str!("openFile"), &path.to_string_lossy());
+     }
+ 
+     fn on_quit(&self, callback: Box<dyn FnMut() -> bool>) {
+@@ -1301,6 +1287,12 @@ impl SharedPlatform {
  /// so the compiler never accidentally picks the inherent method (which may
  /// have a different return type).
  impl Platform for SharedPlatform {
@@ -259,7 +333,7 @@ index 756928d..33f88d7 100644
          let Some(mut handler) = slot.borrow_mut().take() else {
              forward_legacy_text(event.kind, &event.text, event.start, |text| {
 diff --git a/src/android/window.rs b/src/android/window.rs
-index b164612..16b11d5 100644
+index b164612..fc36ace 100644
 --- a/src/android/window.rs
 +++ b/src/android/window.rs
 @@ -200,6 +200,9 @@ pub type CloseCallback = Box<dyn FnOnce() + Send + 'static>;
@@ -486,7 +560,121 @@ index b164612..16b11d5 100644
              },
          );
          // Bridge AndroidWindow touch/key callbacks → gpui::PlatformInput.
-@@ -1484,6 +1586,16 @@ impl PlatformWindow for AndroidPlatformWindow {
+@@ -1335,11 +1437,13 @@ impl PlatformWindow for AndroidPlatformWindow {
+ 
+         // Preserve raw contacts so GPUI can arbitrate long presses, claimed
+         // control drags and ordinary pans, including hover suppression and inertia.
++        // A second finger is a pinch where an element wants one.
+         {
+             let cb = Arc::clone(&input_cb);
+             let window = Arc::downgrade(&self.window);
+             let mut next_id = 0u64;
+             let mut active_touches = HashMap::new();
++            let mut pinch: Option<Pinch> = None;
+             self.window.on_touch(move |touch| {
+                 let phase = match touch.action {
+                     0 => gpui::TouchPhase::Started,
+@@ -1348,26 +1452,91 @@ impl PlatformWindow for AndroidPlatformWindow {
+                     3 => gpui::TouchPhase::Cancelled,
+                     _ => return,
+                 };
++                let Some(window) = window.upgrade() else {
++                    return;
++                };
++                let scale = window.scale_factor();
++                let position = gpui::point(gpui::px(touch.x / scale), gpui::px(touch.y / scale));
++
++                let follow = *TAKEN.lock();
++                if let Some(follow) = follow {
++                    if let Some(fingers) = pinch.take() {
++                        let end = fingers.event(gpui::TouchPhase::Cancelled, 0.);
++                        cb.lock()(gpui::PlatformInput::Pinch(end));
++                    }
++                    for (_, (id, at)) in active_touches.drain() {
++                        cb.lock()(gpui::PlatformInput::Touch(gpui::TouchEvent {
++                            id,
++                            phase: gpui::TouchPhase::Cancelled,
++                            position: at,
++                            predicted_position: None,
++                            force: None,
++                        }));
++                    }
++                    match phase {
++                        gpui::TouchPhase::Moved => follow(touch.x),
++                        gpui::TouchPhase::Started => {}
++                        gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => take_touches(None),
++                    }
++                    return;
++                }
++
++                if let Some(fingers) = pinch.as_mut() {
++                    match phase {
++                        gpui::TouchPhase::Started => {}
++                        gpui::TouchPhase::Moved => {
++                            if let Some(step) = fingers.moved(touch.id, position) {
++                                cb.lock()(gpui::PlatformInput::Pinch(step));
++                            }
++                        }
++                        gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => {
++                            if fingers.has(touch.id) {
++                                // The finger still down does nothing until it's
++                                // lifted, or letting go would pan and tap.
++                                let end = fingers.event(gpui::TouchPhase::Ended, 0.);
++                                pinch = None;
++                                cb.lock()(gpui::PlatformInput::Pinch(end));
++                            }
++                        }
++                    }
++                    return;
++                }
++                if phase == gpui::TouchPhase::Started && active_touches.len() == 1 {
++                    let (&first, &(id, at)) = active_touches.iter().next().unwrap();
++                    let fingers = Pinch::new((first, at), (touch.id, position));
++                    let start = fingers.event(gpui::TouchPhase::Started, 0.);
++                    if cb.lock()(gpui::PlatformInput::Pinch(start)).default_prevented {
++                        // What the first finger was doing is off.
++                        active_touches.clear();
++                        pinch = Some(fingers);
++                        cb.lock()(gpui::PlatformInput::Touch(gpui::TouchEvent {
++                            id,
++                            phase: gpui::TouchPhase::Cancelled,
++                            position: at,
++                            predicted_position: None,
++                            force: None,
++                        }));
++                        return;
++                    }
++                }
++
+                 let id = if phase == gpui::TouchPhase::Started {
+                     // Android pointer IDs are reused after release.
+                     let id = gpui::TouchId(next_id);
+                     next_id = next_id.checked_add(1).expect("touch ID exhausted");
+-                    active_touches.insert(touch.id, id);
++                    active_touches.insert(touch.id, (id, position));
+                     id
+                 } else {
+-                    let Some(id) = active_touches.get(&touch.id).copied() else {
++                    let Some((id, at)) = active_touches.get_mut(&touch.id) else {
+                         return;
+                     };
+-                    id
++                    *at = position;
++                    *id
+                 };
+-                let Some(window) = window.upgrade() else {
+-                    return;
+-                };
+-                let scale = window.scale_factor();
+                 cb.lock()(gpui::PlatformInput::Touch(gpui::TouchEvent {
+                     id,
+                     phase,
+-                    position: gpui::point(gpui::px(touch.x / scale), gpui::px(touch.y / scale)),
++                    position,
+                     predicted_position: None,
+                     force: None,
+                 }));
+@@ -1484,6 +1653,16 @@ impl PlatformWindow for AndroidPlatformWindow {
          });
      }
  
@@ -503,7 +691,67 @@ index b164612..16b11d5 100644
      fn on_moved(&self, _callback: Box<dyn FnMut()>) {
          // Android windows don't move — they're always fullscreen.
      }
-@@ -1698,14 +1810,14 @@ impl FallbackAtlas {
+@@ -1669,6 +1848,59 @@ impl PlatformWindow for AndroidPlatformWindow {
+     }
+ }
+ 
++// ── Swipe back ────────────────────────────────────────────────────────────────
++
++/// Who follows the finger of a swipe back.
++static TAKEN: Mutex<Option<fn(f32)>> = Mutex::new(None);
++
++/// The finger on the screen turned out to be swiping back: whatever it was
++/// doing in the window is cancelled, and `follow` hears where it goes (its x,
++/// in the screen's pixels) until it's lifted. `None` when the swipe is over.
++///
++/// From Android 15, the app gets the touches of a swipe back like any other,
++/// and is to work out from them how far along it is.
++pub fn take_touches(follow: Option<fn(f32)>) {
++    *TAKEN.lock() = follow;
++}
++
++// ── Pinch ─────────────────────────────────────────────────────────────────────
++
++/// Two fingers on the screen, by their Android pointer IDs.
++struct Pinch([(i32, gpui::Point<gpui::Pixels>); 2]);
++
++impl Pinch {
++    fn new(first: (i32, gpui::Point<gpui::Pixels>), second: (i32, gpui::Point<gpui::Pixels>)) -> Self {
++        Self([first, second])
++    }
++
++    fn has(&self, id: i32) -> bool {
++        self.0.iter().any(|(finger, _)| *finger == id)
++    }
++
++    /// How far apart they are. Never nothing: it's divided by.
++    fn spread(&self) -> f32 {
++        ((self.0[0].1 - self.0[1].1).magnitude() as f32).max(1.)
++    }
++
++    /// A step of the gesture, where the middle between them is.
++    fn event(&self, phase: gpui::TouchPhase, delta: f32) -> gpui::PinchEvent {
++        let [(_, a), (_, b)] = self.0;
++        gpui::PinchEvent {
++            position: gpui::point((a.x + b.x) / 2., (a.y + b.y) / 2.),
++            delta,
++            modifiers: gpui::Modifiers::default(),
++            phase,
++        }
++    }
++
++    /// One of them moved: by how much of the distance between them.
++    fn moved(&mut self, id: i32, to: gpui::Point<gpui::Pixels>) -> Option<gpui::PinchEvent> {
++        let before = self.spread();
++        self.0.iter_mut().find(|(finger, _)| *finger == id)?.1 = to;
++        Some(self.event(gpui::TouchPhase::Moved, self.spread() / before - 1.))
++    }
++}
++
+ // ── Fallback atlas ────────────────────────────────────────────────────────────
+ 
+ /// A minimal fallback `PlatformAtlas` used only when the renderer is not
+@@ -1698,14 +1930,14 @@ impl FallbackAtlas {
  impl PlatformAtlas for FallbackAtlas {
      fn get_or_insert_with<'a>(
          &self,
@@ -520,3 +768,38 @@ index b164612..16b11d5 100644
              return Ok(Some(tile.clone()));
          }
  
+@@ -2056,13 +2288,12 @@ mod tests {
+         send_touch(&window, 1, 200.);
+         send_touch(&window, 0, 200.);
+         let events = events.lock();
++        // (And the pinch the second finger offered, which nobody took.)
+         let ids = events
+             .iter()
+-            .map(|event| {
+-                let gpui::PlatformInput::Touch(event) = event else {
+-                    panic!("expected touch")
+-                };
+-                event.id
++            .filter_map(|event| match event {
++                gpui::PlatformInput::Touch(event) => Some(event.id),
++                _ => None,
+             })
+             .collect::<Vec<_>>();
+         assert_ne!(ids[0], ids[1]);
+@@ -2070,4 +2301,16 @@ mod tests {
+         assert_ne!(ids[0], ids[3]);
+         assert_ne!(ids[1], ids[3]);
+     }
++
++    #[test]
++    fn a_pinch_zooms_by_how_far_the_fingers_spread() {
++        let at = |x: f32, y: f32| gpui::point(gpui::px(x), gpui::px(y));
++        let mut pinch = Pinch::new((1, at(100., 100.)), (2, at(200., 100.)));
++        let step = pinch.moved(2, at(250., 100.)).unwrap();
++        assert_eq!(step.delta, 0.5);
++        assert_eq!(step.position, at(175., 100.));
++        assert!(pinch.moved(3, at(0., 0.)).is_none());
++        // On top of each other, still a number.
++        assert!(pinch.moved(2, at(100., 100.)).unwrap().delta.is_finite());
++    }
+ }

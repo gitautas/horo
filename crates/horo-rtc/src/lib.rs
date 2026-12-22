@@ -13,6 +13,7 @@
 //!   send and encoding what we send.
 //! - [`devices`]: microphones and loudspeakers through cpal, converted to the
 //!   audio path's 48 kHz mono 20 ms frames.
+//! - `android`: horo's Java on Android phones, called from Rust.
 //! - [`call`]: the call engine, which puts the rest together into one
 //!   participant in a LiveKit room, reconnecting as networks come and go.
 //!
@@ -24,6 +25,8 @@
 
 pub mod matrixrtc;
 
+#[cfg(all(feature = "media", target_os = "android"))]
+pub mod android;
 #[cfg(feature = "media")]
 pub mod audio;
 #[cfg(feature = "media")]

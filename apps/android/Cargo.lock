@@ -2934,8 +2934,6 @@ dependencies = [
 [[package]]
 name = "gpui-base"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f4e5aff50636223b268a687ad5788ec54fa77c8e57ca9e53d158f19e0425d95"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -3050,8 +3048,6 @@ dependencies = [
 [[package]]
 name = "gpui-pre"
 version = "0.3.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29db89613527079737f53752eab27fb65c9a7dd94979256c65a0e590c9fd34d8"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3571,10 +3567,12 @@ dependencies = [
  "futures-util",
  "hmac",
  "horo-core",
+ "jni",
  "libloading",
  "livekit-protocol",
  "matrix-sdk",
  "md-5",
+ "ndk-context",
  "objc2",
  "objc2-audio-toolbox",
  "objc2-avf-audio",
@@ -3622,6 +3620,7 @@ dependencies = [
  "horo-rtc",
  "image",
  "imagesize 0.14.0",
+ "jni",
  "matrix-sdk",
  "nokhwa",
  "notify-rust",

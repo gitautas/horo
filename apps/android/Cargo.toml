@@ -40,9 +40,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs"] }
 
 [patch.crates-io]
-# Written by android/vendor.sh: the registry source with
-# android/patches/gpui-pre-mobile.patch applied.
+# Written by android/vendor.sh: the registry sources with
+# android/patches/gpui-pre-mobile.patch, and the iOS app's patches for the
+# other two, applied.
 gpui-pre-mobile = { path = "target/vendor/gpui-pre-mobile" }
+gpui-pre = { path = "target/vendor/gpui-pre" }
+gpui-base = { path = "target/vendor/gpui-base" }
 
 # The main workspace's profiles (they only take effect at a workspace root).
 [profile.dev]

@@ -1,4 +1,4 @@
-//! Call pictures drawn on Linux: an I420 frame becomes a gpui image (BGRA),
+//! Call pictures drawn on Linux, Windows and Android: an I420 frame becomes a gpui image (BGRA),
 //! converted once per picture, not once per redraw. gpui keeps every image
 //! it has drawn in its sprite atlas until told otherwise, and a camera
 //! brings thirty new ones a second, so each one replaced is let go of once
@@ -18,10 +18,15 @@ thread_local! {
 /// The image for `key`'s picture number `seq`, made from `frame` (flipped
 /// left to right if `mirror`) when it's a new one.
 pub fn image(key: &str, seq: u64, frame: &Frame, mirror: bool, cx: &mut App) -> Option<Arc<RenderImage>> {
+    show(key, seq, || render(frame, mirror).map(Arc::new), cx)
+}
+
+/// The image for `key`'s picture number `seq`, from `make` when it's a new one.
+pub fn show(key: &str, seq: u64, make: impl FnOnce() -> Option<Arc<RenderImage>>, cx: &mut App) -> Option<Arc<RenderImage>> {
     let (image, old) = SHOWN.with_borrow_mut(|shown| match shown.get(key) {
         Some((shown_seq, image)) if *shown_seq == seq => Some((image.clone(), None)),
         _ => {
-            let image = Arc::new(render(frame, mirror)?);
+            let image = make()?;
             let old = shown.insert(key.to_owned(), (seq, image.clone())).map(|(_, old)| old);
             Some((image, old))
         }
@@ -78,7 +83,12 @@ pub(crate) fn render(frame: &Frame, mirror: bool) -> Option<RenderImage> {
             px[2] = r.clamp(0, 255) as u8;
         }
     }
-    let buffer = image::RgbaImage::from_raw(w as u32, h as u32, out)?;
+    ready(w as u32, h as u32, out)
+}
+
+/// BGRA pixels, `width` by `height` of them, as an image.
+pub(crate) fn ready(width: u32, height: u32, pixels: Vec<u8>) -> Option<RenderImage> {
+    let buffer = image::RgbaImage::from_raw(width, height, pixels)?;
     Some(RenderImage::new(vec![image::Frame::new(buffer)]))
 }
 

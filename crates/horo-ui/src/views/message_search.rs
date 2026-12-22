@@ -76,7 +76,7 @@ impl MessageSearch {
         this
     }
 
-    fn close(&mut self, cx: &mut Context<Self>) {
+    pub fn close(&mut self, cx: &mut Context<Self>) {
         let query = self.input.read(cx).value().to_string();
         let room = self.room.as_ref().filter(|_| self.only_room).map(|r| r.to_string());
         self.store.update(cx, |s, cx| {

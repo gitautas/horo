@@ -29,6 +29,13 @@ impl EventSink for ChannelHost {
 }
 
 /// Open a URL in the system browser (SSO sends people there).
+#[cfg(target_os = "android")]
+pub fn open_url(url: &str) -> Result<(), String> {
+    horo_rtc::android::open_link(url)
+}
+
+/// Open a URL in the system browser (SSO sends people there).
+#[cfg(not(target_os = "android"))]
 pub fn open_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("open");

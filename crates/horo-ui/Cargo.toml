@@ -81,6 +81,11 @@ x11rb = { version = "0.13", default-features = false }
 # decoder `image` already builds, which can hand back YCbCr untouched.
 zune-jpeg = "0.5"
 
+# The camera and the media player on Android are horo's own Java
+# (apps/android/android/java/lt/uwu/horo), called as horo-rtc calls the rest.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"
+
 # Webcam capture (Media Foundation) and screen sharing (Windows.Graphics.Capture)
 # on Windows (pure Rust bindings).
 [target.'cfg(target_os = "windows")'.dependencies]

@@ -424,7 +424,7 @@ pub struct Live {
     /// The camera switched to for this call only (a phone's other one),
     /// instead of the one chosen in settings: the next call starts with
     /// that again, not with the back camera.
-    #[cfg(target_os = "ios")]
+    #[cfg(all(camera, not(desktop)))]
     flipped: Option<String>,
     /// Global Push-to-Talk watcher (e.g. X11 on Linux) while PTT is enabled.
     global_ptt: Option<crate::ptt::GlobalPtt>,
@@ -493,6 +493,10 @@ impl Store {
     pub fn join_call_as(&mut self, room_id: String, muted: bool, deafened: bool, cx: &mut Context<Self>) {
         if self.call.as_ref().is_some_and(|c| c.room_id == room_id && c.is_live()) {
             return;
+        }
+        // Trying again: what went wrong last time needn't cover the call.
+        if cfg!(not(desktop)) && self.call.as_ref().is_some_and(|c| !c.is_live()) {
+            self.dismiss_banner(cx);
         }
         self.leave_call(cx);
         self.stop_ringing(cx);
@@ -634,7 +638,7 @@ impl Store {
                             ringback: None,
                             #[cfg(camera)]
                             camera: None,
-                            #[cfg(target_os = "ios")]
+                            #[cfg(all(camera, not(desktop)))]
                             flipped: None,
                             #[cfg(screen_share)]
                             screen: None,
@@ -671,7 +675,7 @@ impl Store {
                                 ringback: None,
                                 #[cfg(camera)]
                                 camera: None,
-                                #[cfg(target_os = "ios")]
+                                #[cfg(all(camera, not(desktop)))]
                                 flipped: None,
                                 #[cfg(screen_share)]
                                 screen: None,
@@ -683,8 +687,8 @@ impl Store {
                     }
                     Err(error) => {
                         tracing::warn!("{error}");
-                        if let Some(view) = store.call.as_mut().filter(|c| c.room_id == room_id) {
-                            view.status = CallStatus::Failed(error);
+                        if store.call.as_ref().is_some_and(|c| c.room_id == room_id) {
+                            store.call_failed(error, cx);
                         }
                         cx.notify();
                         None
@@ -812,13 +816,25 @@ impl Store {
             }
             CallEvent::Ended(reason) => {
                 tracing::info!("call ended: {reason}");
-                view.status = CallStatus::Failed(reason);
+                self.call_failed(reason, cx);
                 if let Some(live) = self.call_live.take() {
                     self.hang_up(live, cx);
                 }
             }
         }
         cx.notify();
+    }
+
+    /// The call couldn't start, or ended by itself: the panel under the rooms
+    /// says why. A phone doesn't show that next to a chat, so it's told there
+    /// too.
+    fn call_failed(&mut self, why: String, cx: &mut Context<Self>) {
+        if cfg!(not(desktop)) {
+            self.show_banner(crate::store::Tone::Error, why.clone(), cx);
+        }
+        if let Some(view) = &mut self.call {
+            view.status = CallStatus::Failed(why);
+        }
     }
 
     /// Leave the call, if there is one.
@@ -1587,7 +1603,7 @@ impl Store {
         if self.prefs.video_input == before {
             return;
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(all(camera, not(desktop)))]
         if let Some(live) = &mut self.call_live {
             live.flipped = None;
         }
@@ -1604,9 +1620,9 @@ impl Store {
 
     /// The camera the call uses: the one switched to in it, else the one
     /// chosen in settings (`None`: the system's).
-    #[cfg(apple)]
+    #[cfg(camera)]
     fn call_camera(&self) -> Option<String> {
-        #[cfg(target_os = "ios")]
+        #[cfg(not(desktop))]
         if let Some(flipped) = self.call_live.as_ref().and_then(|live| live.flipped.clone()) {
             return Some(flipped);
         }
@@ -1614,7 +1630,7 @@ impl Store {
     }
 
     /// Switch the call to the phone's other camera.
-    #[cfg(target_os = "ios")]
+    #[cfg(all(camera, not(desktop)))]
     pub fn flip_call_camera(&mut self, cx: &mut Context<Self>) {
         let cameras = crate::camera::cameras();
         let now = self.call_camera();
@@ -1813,9 +1829,10 @@ impl Store {
         cx.notify();
     }
 
-    /// Turn our camera on or off in the call, on Linux and Windows: opened off
-    /// the UI thread; each picture goes to the encoder from the capture's own thread.
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    /// Turn our camera on or off in the call, on Linux, Windows and Android:
+    /// opened off the UI thread; each picture goes to the encoder from the
+    /// capture's own thread.
+    #[cfg(all(camera, not(apple)))]
     pub fn set_call_camera(&mut self, on: bool, cx: &mut Context<Self>) {
         tracing::info!("camera {} (call live: {})", if on { "on" } else { "off" }, self.call_live.is_some());
         let Some(live) = &mut self.call_live else { return };
@@ -1830,9 +1847,9 @@ impl Store {
             cx.notify();
             return;
         }
-        let device = self.prefs.video_input.clone();
-        let wanted_device = device.clone();
         let feed = live.feed.clone();
+        let device = self.call_camera();
+        let wanted_device = device.clone();
         let task = cx.background_spawn(async move {
             let first = std::sync::atomic::AtomicBool::new(true);
             let on_frame: crate::camera::OnFrame = Box::new(move |frame| {
@@ -1848,7 +1865,7 @@ impl Store {
         cx.spawn(async move |this, cx| {
             let opened = task.await;
             let _ = this.update(cx, |store, cx| {
-                let wanted = store.call.as_ref().is_some_and(|c| c.camera) && store.prefs.video_input == wanted_device;
+                let wanted = store.call.as_ref().is_some_and(|c| c.camera) && store.call_camera() == wanted_device;
                 match opened {
                     Ok(camera) if wanted => {
                         if let Some(live) = &mut store.call_live {

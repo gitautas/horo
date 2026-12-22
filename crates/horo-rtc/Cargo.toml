@@ -41,6 +41,8 @@ media = [
   "dep:objc2-audio-toolbox",
   "dep:objc2-core-audio-types",
   "dep:objc2-avf-audio",
+  "dep:jni",
+  "dep:ndk-context",
 ]
 # The horo-call binary: a terminal client for MatrixRTC calls.
 cli = ["media", "tokio/signal", "dep:tracing-subscriber", "dep:rpassword"]
@@ -168,3 +170,9 @@ objc2-foundation = { version = "0.3.2", optional = true, features = ["NSError", 
 objc2-audio-toolbox = { version = "0.3.2", optional = true, features = ["AUComponent", "AudioComponent", "AudioOutputUnit", "AudioUnitProperties", "objc2-core-audio-types"] }
 objc2-core-audio-types = { version = "0.3.2", optional = true, features = ["CoreAudioBaseTypes"] }
 objc2-avf-audio = { version = "0.3.2", optional = true, features = ["AVAudioSession", "AVAudioSessionTypes"] }
+
+# horo's Java on Android (src/android.rs): permissions, the camera, playing
+# media. The versions cpal and android-activity use.
+[target.'cfg(target_os = "android")'.dependencies]
+jni = { version = "0.22", optional = true }
+ndk-context = { version = "0.1", optional = true }

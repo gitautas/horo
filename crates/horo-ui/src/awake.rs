@@ -66,24 +66,28 @@ mod ios {
     }
 }
 
-#[cfg(any(windows, target_os = "ios"))]
+#[cfg(any(windows, target_os = "ios", target_os = "android"))]
 impl KeepAwake {
     pub fn start() -> KeepAwake {
         #[cfg(windows)]
         windows::set(true);
         #[cfg(target_os = "ios")]
         ios::set(true);
+        #[cfg(target_os = "android")]
+        horo_rtc::android::keep_screen_on(true);
         KeepAwake {}
     }
 }
 
-#[cfg(any(windows, target_os = "ios"))]
+#[cfg(any(windows, target_os = "ios", target_os = "android"))]
 impl Drop for KeepAwake {
     fn drop(&mut self) {
         #[cfg(windows)]
         windows::set(false);
         #[cfg(target_os = "ios")]
         ios::set(false);
+        #[cfg(target_os = "android")]
+        horo_rtc::android::keep_screen_on(false);
     }
 }
 
@@ -124,7 +128,7 @@ impl KeepAwake {
     }
 }
 
-#[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "linux")))]
+#[cfg(not(any(target_os = "macos", windows, target_os = "ios", target_os = "android", target_os = "linux")))]
 impl KeepAwake {
     pub fn start() -> KeepAwake {
         KeepAwake {}

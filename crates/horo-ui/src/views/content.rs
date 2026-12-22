@@ -3,14 +3,16 @@
 //! timeline doesn't jump; video, audio and files as cards that open or save
 //! them).
 
-use std::{path::PathBuf, rc::Rc};
+use std::{path::PathBuf, rc::Rc, time::Duration};
 
 use gpui::AppContext as _;
 
 use gpui::{
-    AnyElement, App, ElementId, Entity, FontStyle, FontWeight, Hsla, InteractiveElement, InteractiveText, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, StrikethroughStyle, StyledImage, Styled, StyledText, TextRun, UnderlineStyle, div, font, img, prelude::FluentBuilder,
+    Animation, AnimationExt, AnyElement, App, ElementId, Entity, FontStyle, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, StrikethroughStyle, StyledImage, Styled, StyledText, TextRun, UnderlineStyle, Window, div, font, img, prelude::FluentBuilder, relative,
 };
+#[cfg(desktop)]
+use gpui::InteractiveText;
 use gpui_component::{h_flex, v_flex};
 use horo_core::{dto::MediaInfoDto, matrix::media as core_media};
 
@@ -303,7 +305,7 @@ fn words(id: &str, inline: &Inline, colour: Hsla, rich_ctx: &RichContext, palett
     }
     let store = rich_ctx.store.clone();
     let on_reveal = rich_ctx.on_reveal_spoiler.clone();
-    let linked = InteractiveText::new(ElementId::Name(SharedString::from(id.to_owned())), styled).on_click(ranges, move |ix, window, cx| {
+    let open = move |ix: usize, window: &mut Window, cx: &mut App| {
         match targets.get(ix) {
             Some(ClickTarget::Url(href)) => {
                 if horo_core::matrix::rooms::parse_join_target(href).is_some() {
@@ -321,7 +323,22 @@ fn words(id: &str, inline: &Inline, colour: Hsla, rich_ctx: &RichContext, palett
             Some(ClickTarget::Spoiler) => on_reveal(cx),
             None => {}
         }
-    });
+    };
+    let id = ElementId::Name(SharedString::from(id.to_owned()));
+    #[cfg(desktop)]
+    let linked = InteractiveText::new(id, styled).on_click(ranges, open);
+    // InteractiveText hears a release only once it's been drawn since the
+    // press, and gpui sends a tap's two together: it would miss every other tap.
+    #[cfg(not(desktop))]
+    let linked = {
+        let layout = layout.clone();
+        div().id(id).child(styled).on_click(move |event, window, cx| {
+            let Ok(at) = layout.index_for_position(event.position()) else { return };
+            if let Some(ix) = ranges.iter().position(|range| range.contains(&at)) {
+                open(ix, window, cx);
+            }
+        })
+    };
     div().child(select(linked.into_any_element())).into_any_element()
 }
 
@@ -388,6 +405,14 @@ fn runs(inline: &Inline, colour: Hsla, spoilers_revealed: bool, palette: &Palett
     out
 }
 
+/// `frame` at `w`×`h`, or smaller at the same shape where there's less room
+/// than that: a phone's screen, a narrow thread. The row around it is what
+/// makes the message as tall as the frame came out; in a column on its own,
+/// the message keeps the height the frame would have had.
+pub fn fitted(w: f32, h: f32, frame: impl Styled + IntoElement) -> gpui::Div {
+    div().flex().w_full().child(frame.w(zpx(w)).max_w_full().aspect_ratio(w / h))
+}
+
 /// A picture attachment (or sticker): the thumbnail at its own shape, the
 /// full picture in the lightbox when clicked. Transparent cut-outs render
 /// frameless, the way stickers do.
@@ -431,8 +456,6 @@ pub fn picture(
     let frameless = sticker || cutout;
     let frame = div()
         .id(ElementId::Name(SharedString::from(format!("{id}/picture"))))
-        .w(zpx(w))
-        .h(zpx(h))
         .when(!frameless, |d| d.rounded(zpx(10.)).overflow_hidden())
         // The placeholder only while it loads: once in, the picture fills
         // the frame exactly, as Discord draws it.
@@ -451,7 +474,7 @@ pub fn picture(
         ),
         None => frame.flex().items_center().justify_center().child(div().text_xs().text_color(palette.text_tertiary).child("loading…")),
     };
-    frame.on_click(move |_, _, cx| on_open(cx)).into_any_element()
+    fitted(w, h, frame.on_click(move |_, _, cx| on_open(cx))).into_any_element()
 }
 
 /// A remote `https://` GIF (e.g. from KLIPY's CDN), fetched directly from the
@@ -466,8 +489,6 @@ pub fn remote_gif(id: &str, url: &str, palette: &Palette, cx: &mut App) -> AnyEl
     let open_url = url.to_owned();
     let frame = div()
         .id(ElementId::Name(SharedString::from(format!("{id}/remote-gif"))))
-        .w(zpx(w))
-        .h(zpx(h))
         .rounded(zpx(10.))
         .overflow_hidden()
         .when(image.is_none(), |d| d.bg(palette.inset))
@@ -483,7 +504,7 @@ pub fn remote_gif(id: &str, url: &str, palette: &Palette, cx: &mut App) -> AnyEl
         ),
         None => frame.flex().items_center().justify_center().child(div().text_xs().text_color(palette.text_tertiary).child("loading…")),
     };
-    frame.on_click(move |_, _, cx| cx.open_url(&open_url)).into_any_element()
+    fitted(w, h, frame.on_click(move |_, _, cx| cx.open_url(&open_url))).into_any_element()
 }
 
 /// Stands in for a remote GIF until the reader asks for it: fetching one shows
@@ -510,8 +531,9 @@ pub fn unloaded_gif(id: &str, url: &str, palette: &Palette) -> gpui::Stateful<gp
 /// What a card's click does.
 #[derive(Clone)]
 pub enum Open {
-    /// Play it in the system's player (video, audio).
-    Play,
+    /// Open it in another app, with "save" beside it; the store says so when
+    /// it can't be fetched, and how saving went.
+    Elsewhere(Entity<Store>),
     /// Ask where, then save it.
     Save,
 }
@@ -527,11 +549,35 @@ pub fn card(id: &str, glyph: &str, body: &str, media: &MediaInfoDto, open: Open,
             Media::image(mxc, Some(((w * 2.) as u32, (h * 2.) as u32)), cx).map(|image| (image, w, h))
         });
     let details = [media.duration_ms.map(duration), media.size.map(bytes)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+    let on_its_way = match &open {
+        Open::Elsewhere(store) => media.mxc.as_ref().is_some_and(|mxc| store.read(cx).fetching.contains(mxc)),
+        Open::Save => false,
+    };
     let action = match open {
-        Open::Play => "play",
+        _ if on_its_way => "downloading…",
+        Open::Elsewhere(_) => "open",
         Open::Save => "save",
     };
     let (mxc, name, mime) = (media.mxc.clone(), body.to_owned(), media.mimetype.clone());
+    let also_save = match &open {
+        Open::Elsewhere(store) => mxc.clone().map(|mxc| {
+            let (name, store) = (name.clone(), store.clone());
+            div()
+                .id(ElementId::Name(SharedString::from(format!("{id}/save"))))
+                .flex_none()
+                // Room for a finger, without making the card any taller.
+                .p(zpx(12.))
+                .m(zpx(-12.))
+                .text_xs()
+                .text_color(palette.accent)
+                .child("save")
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    save_media(mxc.clone(), name.clone(), Some(store.clone()), cx);
+                })
+        }),
+        Open::Save => None,
+    };
     v_flex()
         .id(ElementId::Name(SharedString::from(format!("{id}/card"))))
         .max_w(zpx(360.))
@@ -544,11 +590,12 @@ pub fn card(id: &str, glyph: &str, body: &str, media: &MediaInfoDto, open: Open,
         .hover(|d| d.border_color(palette.border_strong))
         .children(poster.map(|(image, w, h)| {
             // The card's top corners, inside its border.
-            div().relative().w(zpx(w)).h(zpx(h)).child(img(image).size_full().aspect_ratio(w / h).rounded_t(zpx(11.)).object_fit(gpui::ObjectFit::Cover)).child(
+            let frame = div().relative().child(img(image).size_full().aspect_ratio(w / h).rounded_t(zpx(11.)).object_fit(gpui::ObjectFit::Cover)).child(
                 div().absolute().inset_0().flex().items_center().justify_center().child(
                     div().size(zpx(44.)).rounded_full().bg(Hsla { a: 0.7, ..palette.app }).flex().items_center().justify_center().child("▶"),
                 ),
-            )
+            );
+            fitted(w, h, frame)
         }))
         .child(
             h_flex()
@@ -563,21 +610,45 @@ pub fn card(id: &str, glyph: &str, body: &str, media: &MediaInfoDto, open: Open,
                         .child(div().truncate().text_sm().text_color(palette.text).child(body.to_owned()))
                         .when(!details.is_empty(), |c| c.child(div().text_xs().text_color(palette.text_tertiary).child(details))),
                 )
-                .child(div().flex_none().text_xs().text_color(palette.accent).child(action)),
+                .children(also_save.filter(|_| !on_its_way))
+                .child(div().flex_none().text_xs().text_color(if on_its_way { palette.text_tertiary } else { palette.accent }).child(action)),
         )
+        .when(on_its_way, |card| card.relative().child(underway(id, palette)))
         .on_click(move |_, _, cx| {
             let Some(mxc) = mxc.clone() else { return };
             match &open {
-                Open::Play => play(mxc, name.clone(), mime.clone(), cx),
+                Open::Elsewhere(store) => open_externally(mxc, name.clone(), mime.clone(), store.clone(), cx),
                 Open::Save => save(mxc, name.clone(), cx),
             }
         })
         .into_any_element()
 }
 
-/// Fetch it (decrypted, for an encrypted room) into a temporary file.
+/// A line along a card's foot while its file is on the way. The SDK doesn't
+/// say how much of it has arrived, only that it all has.
+fn underway(id: &str, palette: &Palette) -> AnyElement {
+    const LIT: f32 = 0.3;
+    // Over the card, within its rounded corners: it moves nothing.
+    div()
+        .absolute()
+        .bottom_0()
+        .left(zpx(12.))
+        .right(zpx(12.))
+        .h(zpx(2.))
+        .overflow_hidden()
+        .child(div().absolute().top_0().h_full().w(relative(LIT)).bg(palette.accent).with_animation(
+            ElementId::Name(SharedString::from(format!("{id}/underway"))),
+            Animation::new(Duration::from_millis(1200)).repeat(),
+            |line, t| line.left(relative(t * (1. + LIT) - LIT)),
+        ))
+        .into_any_element()
+}
+
+/// Fetch it (decrypted, for an encrypted room) into a temporary file, in a
+/// directory of its own: another app may still be reading an earlier one with
+/// the same name.
 pub fn download_temp(mxc: String, name: &str, mime: Option<&str>, cx: &mut App) -> gpui::Task<Result<PathBuf, String>> {
-    let dir = std::env::temp_dir().join("horo-media");
+    let dir = std::env::temp_dir().join("horo-media").join(safe_name(&mxc, None));
     let path = dir.join(safe_name(name, mime));
     let backend = Backend::global(cx);
     let task = backend.run({
@@ -597,21 +668,91 @@ pub fn download_temp(mxc: String, name: &str, mime: Option<&str>, cx: &mut App) 
     })
 }
 
-/// Fetch it into a temporary file and hand it to the system's player.
-pub fn play_externally(mxc: String, name: String, mime: Option<String>, cx: &mut App) {
-    play(mxc, name, mime, cx)
+/// Have a file's card say it's on its way, or that it no longer is. False
+/// when it said so already: tapped again meanwhile, it isn't fetched twice.
+fn fetching(store: &Entity<Store>, mxc: &str, on: bool, cx: &mut App) -> bool {
+    store.update(cx, |s, cx| {
+        cx.notify();
+        if on { s.fetching.insert(mxc.to_owned()) } else { s.fetching.remove(mxc) }
+    })
 }
 
-fn play(mxc: String, name: String, mime: Option<String>, cx: &mut App) {
-    let download = download_temp(mxc, &name, mime.as_deref(), cx);
-    cx.spawn(async move |cx| match download.await {
-        Ok(path) => cx.update(|cx| cx.open_with_system(&path)),
-        Err(e) => tracing::warn!("couldn't open {name}: {e}"),
+/// Fetch it into a temporary file and hand it to the app the system opens it
+/// with.
+pub fn open_externally(mxc: String, name: String, mime: Option<String>, store: Entity<Store>, cx: &mut App) {
+    if !fetching(&store, &mxc, true, cx) {
+        return;
+    }
+    let download = download_temp(mxc.clone(), &name, mime.as_deref(), cx);
+    cx.spawn(async move |cx| {
+        let fetched = download.await;
+        cx.update(|cx| {
+            fetching(&store, &mxc, false, cx);
+            match fetched {
+                Ok(path) => cx.open_with_system(&path),
+                Err(e) => {
+                    tracing::warn!("couldn't open {name}: {e}");
+                    store.update(cx, |s, cx| s.show_banner(crate::store::Tone::Error, format!("couldn't open {name}: {e}"), cx));
+                }
+            }
+        })
+    })
+    .detach();
+}
+
+/// Fetch it, then ask where to put it. Android's dialog makes a document
+/// rather than a path to download to, and names it by what's inside: a
+/// sticker's or a room's picture comes without an extension.
+#[cfg(target_os = "android")]
+pub(crate) fn save_media(mxc: String, name: String, store: Option<Entity<Store>>, cx: &mut App) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join("horo-saving");
+    let (file, offered) = (dir.join(id.to_string()), safe_name(&name, None));
+    if store.as_ref().is_some_and(|store| !fetching(store, &mxc, true, cx)) {
+        return;
+    }
+    // Dropped once it's here, or won't be.
+    let (on_its_way, arrived) = tokio::sync::oneshot::channel::<()>();
+    let backend = Backend::global(cx);
+    let task = backend.run({
+        let (state, mxc) = (backend.state.clone(), mxc.clone());
+        async move {
+            let media = {
+                let _on_its_way = on_its_way;
+                core_media::fetch(&state.core().await.map_err(|e| e.to_string())?.client, &mxc, None, None).await.map_err(|e| e.to_string())?
+            };
+            tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+            let saved = match tokio::fs::write(&file, media.bytes).await {
+                Ok(()) => horo_rtc::android::save_file(&file, &offered, &media.mime).await,
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tokio::fs::remove_file(&file).await;
+            saved
+        }
+    });
+    cx.spawn(async move |cx| {
+        let _ = arrived.await;
+        if let Some(store) = &store {
+            cx.update(|cx| fetching(store, &mxc, false, cx));
+        }
+        let (tone, message) = match task.await.map_err(|e| e.to_string()).flatten() {
+            Ok(true) => (crate::store::Tone::Info, format!("saved {name}")),
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!("couldn't save {name}: {e}");
+                (crate::store::Tone::Error, format!("couldn't save {name}: {e}"))
+            }
+        };
+        if let Some(store) = store {
+            cx.update(|cx| store.update(cx, |s, cx| s.show_banner(tone, message, cx)));
+        }
     })
     .detach();
 }
 
 /// Ask where to put it, then download it there and show it.
+#[cfg(not(target_os = "android"))]
 pub(crate) fn save_media(mxc: String, name: String, store: Option<Entity<Store>>, cx: &mut App) {
     let downloads = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads")).unwrap_or_else(std::env::temp_dir);
     let chosen = cx.prompt_for_new_path(&downloads, Some(&safe_name(&name, None)));

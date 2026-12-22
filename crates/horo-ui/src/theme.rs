@@ -752,6 +752,17 @@ pub fn install(cx: &mut App) {
     if let Err(e) = cx.text_system().add_fonts(FONTS.iter().map(|f| Cow::Borrowed(*f)).collect()) {
         tracing::warn!("couldn't load horo's fonts: {e}");
     }
+    // gpui knows few of Android's own fonts, and not the one with ✕ and the
+    // arrows.
+    #[cfg(target_os = "android")]
+    match std::fs::read("/system/fonts/NotoSansSymbols-Regular-Subsetted.ttf") {
+        Ok(symbols) => {
+            if let Err(e) = cx.text_system().add_fonts(vec![Cow::Owned(symbols)]) {
+                tracing::warn!("couldn't load the symbol font: {e}");
+            }
+        }
+        Err(e) => tracing::warn!("couldn't read the symbol font: {e}"),
+    }
     apply(&Appearance::default(), None, cx);
 }
 

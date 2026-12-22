@@ -11,6 +11,8 @@
 # HORO_ANDROID_KEY_PASSWORD), which releases set to horo's release key, or
 # else with the debug key (~/.android/debug.keystore, made if missing).
 # Android installs an .apk over an installed one only when the keys match.
+# HORO_ANDROID_PACKAGE builds it as another app (lt.uwu.uwum.dev, say) that
+# installs beside horo, with its own data.
 #
 # Needs: the Android SDK (ANDROID_HOME) with build-tools, a platform and an
 # NDK (ANDROID_NDK_HOME, or the newest under $ANDROID_HOME/ndk), a JDK,
@@ -25,6 +27,7 @@ profile="${1:-release}"
 min_sdk=26
 abi=arm64-v8a
 rust_target=aarch64-linux-android
+package="${HORO_ANDROID_PACKAGE:-lt.uwu.uwum}"
 
 sdk="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 [ -d "$sdk" ] || { echo "set ANDROID_HOME to the Android SDK" >&2; exit 1; }
@@ -52,11 +55,15 @@ out="$crate/target/apk"
 rm -rf "$out"
 mkdir -p "$out/res/mipmap-xxxhdpi" "$out/classes" "$out/dex" "$out/stage/lib/$abi" "$out/stage/assets/fonts"
 
+# Not aapt2's --rename-manifest-package: it leaves the provider's authority as
+# it was, and Android won't install two apps with the same one.
+sed "s/lt\.uwu\.uwum/$package/g" "$here/AndroidManifest.xml" > "$out/AndroidManifest.xml"
+
 # Resources: just the launcher icon, the desktop app's.
 cp "$root/apps/desktop/packaging/icons/icon.png" "$out/res/mipmap-xxxhdpi/ic_launcher.png"
 "$tools/aapt2" compile --dir "$out/res" -o "$out/res.zip"
 "$tools/aapt2" link -o "$out/base.apk" -I "$android_jar" \
-  --manifest "$here/AndroidManifest.xml" \
+  --manifest "$out/AndroidManifest.xml" \
   --min-sdk-version "$min_sdk" --target-sdk-version "$target_sdk" \
   --version-code "$version_code" --version-name "$version" \
   "$out/res.zip"

@@ -8,7 +8,11 @@ use gpui::{App, AppContext, WindowOptions};
 use gpui::{Bounds, TitlebarOptions, WindowBounds, px, size};
 
 pub mod alerts;
+#[cfg(target_os = "android")]
+pub mod android;
 pub mod awake;
+#[cfg(target_os = "android")]
+pub mod back;
 pub mod backend;
 #[cfg(apple)]
 pub mod camera;
@@ -17,6 +21,9 @@ pub mod camera;
 pub mod camera;
 #[cfg(target_os = "windows")]
 #[path = "camera_windows.rs"]
+pub mod camera;
+#[cfg(target_os = "android")]
+#[path = "camera_android.rs"]
 pub mod camera;
 pub mod call;
 pub mod emoji;
@@ -33,6 +40,8 @@ pub mod rich;
 pub mod rooms;
 #[cfg(not(apple))]
 pub mod picture;
+#[cfg(any(test, target_os = "android"))]
+mod planes;
 #[cfg(target_os = "linux")]
 pub mod pw_video;
 #[cfg(target_os = "macos")]
@@ -54,6 +63,9 @@ pub mod updater;
 pub mod updater;
 pub mod verify;
 #[cfg(apple)]
+pub mod video;
+#[cfg(target_os = "android")]
+#[path = "video_android.rs"]
 pub mod video;
 pub mod views;
 

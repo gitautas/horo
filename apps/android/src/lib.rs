@@ -18,6 +18,12 @@ fn android_main(app: android_activity::AndroidApp) {
     let data_dir = app.internal_data_path().expect("the app's files directory");
     // SAFETY: nothing else is running yet; gpui and tokio start below.
     unsafe { std::env::set_var("HORO_DATA", &data_dir) };
+    // Before Android 13 nothing says where an app may put temporary files
+    // (videos on their way to the player): its cache directory.
+    if std::env::var_os("TMPDIR").is_none() {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("TMPDIR", data_dir.with_file_name("cache")) };
+    }
     log_panics_to(data_dir.join("panic.log"));
     init_logging(&data_dir.join("horo.log"));
     // Before any TLS: matrix-sdk links ring too, and with two providers
@@ -29,6 +35,7 @@ fn android_main(app: android_activity::AndroidApp) {
         tracing::error!("gpui-mobile's platform didn't start");
         return;
     };
+    horo_ui::back::swipes_with(gpui_mobile::android::window::take_touches);
     let backend = horo_ui::Backend::new(data_dir).expect("a tokio runtime");
 
     // Blocks in the Android event loop. The closure runs once the first native

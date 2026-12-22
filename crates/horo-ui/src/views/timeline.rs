@@ -10,7 +10,7 @@ use std::{collections::{HashMap, HashSet}, rc::Rc};
 
 use chrono::{DateTime, Local, TimeZone};
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, Hsla, EventEmitter, InteractiveElement, KeyDownEvent, ListOffset, StatefulInteractiveElement, FontWeight, IntoElement, ListAlignment, ListState, ParentElement, Render, SharedString, Styled,
+    AnyElement, App, AppContext, Context, Entity, Hsla, EventEmitter, InteractiveElement, KeyDownEvent, ListOffset, StatefulInteractiveElement, FontWeight, IntoElement, ListAlignment, ListState, ParentElement, Render, ScrollDelta, ScrollEvent, ScrollSource, SharedString, Styled, TouchPhase,
     WeakEntity, Window, div, img, linear_color_stop, linear_gradient, list, AnimationExt, prelude::FluentBuilder, StyledImage,
 };
 use gpui_component::{
@@ -38,6 +38,7 @@ use crate::{
         content::{self, Open},
         emoji_picker::{EmojiPicker, PickerEvent},
         space_settings::banner_gradient,
+        swipe::Tug,
         voice::icon,
     },
 };
@@ -52,6 +53,10 @@ const FILL_UNTIL: usize = 30;
 const MAX_FILL_PAGES: u32 = 8;
 /// Pages fetched, at most, looking for where a restart left a timeline.
 const MAX_RESUME_PAGES: u32 = 10;
+/// How far a finger pulls a message to the left for letting go to reply to it,
+/// and how far it moves at most.
+const REPLY_PULL: f32 = 56.;
+const REPLY_PULL_MAX: f32 = 84.;
 
 pub struct Timeline {
     room_id: OwnedRoomId,
@@ -117,6 +122,8 @@ pub struct Timeline {
     invite_previews: HashMap<String, InvitePreviewState>,
     /// Invite links currently being joined (shows "Joining…" on the card button).
     joining_invites: HashSet<String>,
+    /// A message a finger is pulling aside to reply to it, or let go of.
+    replying: Option<(String, Tug)>,
     /// Message currently being edited inline in the timeline.
     editing: Option<InlineEdit>,
     /// Message text being forwarded to another room/DM, plus its room filter input.
@@ -159,8 +166,8 @@ struct InlineMedia {
 
 enum PlayState {
     Loading,
-    /// AVFoundation's player: video, and audio other than Ogg/Opus.
-    #[cfg(apple)]
+    /// The system's player: video, and audio other than Ogg/Opus.
+    #[cfg(plays_media)]
     Playing(crate::video::VideoPlayer),
     /// horo-rtc's, for Ogg/Opus voice messages, on every platform.
     Voice(horo_rtc::voice::VoicePlayer),
@@ -171,7 +178,7 @@ impl PlayState {
     /// Where it's at and how long it is, once something's playing.
     fn position(&self) -> Option<(f64, f64)> {
         match self {
-            #[cfg(apple)]
+            #[cfg(plays_media)]
             PlayState::Playing(player) => Some(player.position()),
             PlayState::Voice(player) => Some(player.position()),
             _ => None,
@@ -180,7 +187,7 @@ impl PlayState {
 
     fn is_playing(&self) -> bool {
         match self {
-            #[cfg(apple)]
+            #[cfg(plays_media)]
             PlayState::Playing(player) => player.is_playing(),
             PlayState::Voice(player) => player.is_playing(),
             _ => false,
@@ -189,7 +196,7 @@ impl PlayState {
 
     fn toggle(&self) {
         match self {
-            #[cfg(apple)]
+            #[cfg(plays_media)]
             PlayState::Playing(player) => player.toggle(),
             PlayState::Voice(player) => player.toggle(),
             _ => {}
@@ -198,7 +205,7 @@ impl PlayState {
 
     fn seek(&self, fraction: f64) {
         match self {
-            #[cfg(apple)]
+            #[cfg(plays_media)]
             PlayState::Playing(player) => player.seek(fraction),
             PlayState::Voice(player) => player.seek(fraction),
             _ => {}
@@ -265,6 +272,10 @@ impl Timeline {
         });
         // Presence dots change with the store.
         cx.observe(store, |_, _, cx| cx.notify()).detach();
+        // Android's player decodes in its own time: a paused video that was
+        // moved along shows its new picture when it's there.
+        #[cfg(target_os = "android")]
+        crate::frames::observe(cx, |this: &Timeline, _| this.playing.is_some());
         cx.subscribe(store, |this, _, update: &TimelineUpdate, cx| {
             if update.room_id == this.key {
                 this.on_update(update.diffs.clone(), cx);
@@ -310,6 +321,7 @@ impl Timeline {
             link_previews: HashMap::new(),
             invite_previews: HashMap::new(),
             joining_invites: HashSet::new(),
+            replying: None,
             editing: None,
             forwarding: None,
             selected_events: Vec::new(),
@@ -1390,7 +1402,7 @@ impl Timeline {
     }
 }
 
-#[cfg(apple)]
+#[cfg(plays_media)]
 fn open_player(path: &std::path::Path, video: bool) -> PlayState {
     match crate::video::VideoPlayer::open(path, video) {
         Some(player) => PlayState::Playing(player),
@@ -1398,7 +1410,7 @@ fn open_player(path: &std::path::Path, video: bool) -> PlayState {
     }
 }
 
-#[cfg(not(apple))]
+#[cfg(not(plays_media))]
 fn open_player(_: &std::path::Path, _: bool) -> PlayState {
     PlayState::Failed("can't play it here on this system".into())
 }
@@ -1902,7 +1914,9 @@ impl Render for Timeline {
         if self.playing.as_ref().is_some_and(|p| p.state.is_playing()) {
             window.request_animation_frame();
         }
-        let _ = &window;
+        if let Some((_, tug)) = &self.replying {
+            tug.animate(window);
+        }
         if let Some(error) = &self.error {
             return div().size_full().flex().items_center().justify_center().text_color(palette.danger).child(error.clone()).into_any_element();
         }
@@ -1987,6 +2001,71 @@ impl Timeline {
             cx.notify();
         }
         open
+    }
+
+    /// A finger moving sideways on message `id`: to the left, it pulls the
+    /// message along, and letting go far enough replies to it. (To the right
+    /// is the way back to the rooms.)
+    fn pull_to_reply(&mut self, id: &str, scroll: &ScrollEvent, cx: &mut Context<Self>) {
+        let (ScrollSource::Touch, ScrollDelta::Pixels(moved)) = (scroll.source, scroll.delta) else { return };
+        let x = f32::from(moved.x);
+        if scroll.touch_phase == TouchPhase::Started {
+            if x >= 0. || f32::from(moved.y) != 0. {
+                return;
+            }
+            self.replying = Some((id.to_owned(), Tug::held()));
+        }
+        // (What's still coming once it's let go is the scroll's momentum.)
+        let Some((_, tug)) = self.replying.as_mut().filter(|(of, tug)| of == id && tug.pulled().is_some()) else { return };
+        tug.pull(x, 0.);
+        if matches!(scroll.touch_phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            let (pulled, _) = tug.at();
+            *tug = Tug::gliding((pulled.clamp(-REPLY_PULL_MAX, 0.), 0.));
+            if scroll.touch_phase == TouchPhase::Ended
+                && pulled <= -REPLY_PULL
+                && let Some(event) = self.items.iter().filter_map(|i| i.event.as_deref()).find(|e| e.event_id.as_deref() == Some(id))
+            {
+                cx.emit(TimelineAction::Reply {
+                    event_id: id.to_owned(),
+                    who: event.sender_name.clone().unwrap_or_else(|| event.sender.clone()),
+                    preview: reply_preview(&event.content),
+                });
+            }
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// Something is open over the messages, or being done to them.
+    #[cfg(target_os = "android")]
+    pub fn has_open(&self) -> bool {
+        self.menu.is_some()
+            || self.picker.is_some()
+            || self.forwarding.is_some()
+            || self.pins_open
+            || self.editing.is_some()
+            || !self.selected_events.is_empty()
+            || self.search.is_some()
+    }
+
+    /// Close the topmost of it.
+    #[cfg(target_os = "android")]
+    pub fn close_open(&mut self, cx: &mut Context<Self>) {
+        if self.menu.is_some() || self.picker.is_some() {
+            self.menu = None;
+            self.picker = None;
+        } else if self.forwarding.is_some() {
+            self.forwarding = None;
+        } else if self.pins_open {
+            self.pins_open = false;
+        } else if self.editing.is_some() {
+            self.editing = None;
+        } else if !self.selected_events.is_empty() {
+            self.selected_events.clear();
+        } else {
+            self.close_search(cx);
+        }
+        cx.notify();
     }
 
     /// A message's right-click menu: the hover bar's actions, and copying.
@@ -2366,6 +2445,7 @@ impl Timeline {
             TimelineRowKind::Event => match &item.event {
                 // Call bookkeeping: the call UI already says who's in it.
                 Some(event) if !worth_showing(&event.content) => div().into_any_element(),
+                Some(event) if sets_room_up(event, self.items[..ix].iter().rev().filter_map(|i| i.event.as_deref())) => div().into_any_element(),
                 Some(event) => {
                     // Replies always show the full header + avatar so the
                     // Discord-style curved reply spine connects cleanly to the avatar.
@@ -2405,17 +2485,61 @@ fn continues_group(prev: &EventItemDto, event: &EventItemDto) -> bool {
         && !is_system(&event.content)
 }
 
-/// State events that are pure call bookkeeping: MatrixRTC republishes
-/// membership on every join, leave and refresh.
-const CALL_STATE_EVENTS: [&str; 3] = ["org.matrix.msc3401.call.member", "m.rtc.member", "m.call.member"];
-
-/// Not call bookkeeping, nor a "started a call" notice left behind.
+/// Not bookkeeping (a call's, say) nor a "started a call" notice left behind.
 fn worth_showing(content: &ContentDto) -> bool {
     match content {
         ContentDto::CallInvite | ContentDto::RtcNotification { .. } => false,
-        ContentDto::State { event_type, .. } => !CALL_STATE_EVENTS.contains(&event_type.as_str()),
+        ContentDto::State { summary, .. } => summary.is_some(),
+        ContentDto::Membership { change, .. } => membership_line(change, "", "").is_some(),
         _ => true,
     }
+}
+
+/// What happened to someone's membership, in words: `change` is the SDK's
+/// name for it, `by` who did it, and `who` whose it is.
+fn membership_line(change: &str, by: &str, who: &str) -> Option<String> {
+    Some(match change {
+        "joined" | "invitationaccepted" => format!("{who} joined"),
+        "left" => format!("{who} left"),
+        "invited" => format!("{by} invited {who}"),
+        "invitationrejected" => format!("{who} turned down the invite"),
+        "invitationrevoked" => format!("{by} took back the invite for {who}"),
+        "kicked" => format!("{by} removed {who}"),
+        "banned" | "kickedandbanned" => format!("{by} banned {who}"),
+        "unbanned" => format!("{by} unbanned {who}"),
+        "knocked" => format!("{who} asked to join"),
+        "knockaccepted" => format!("{by} let {who} in"),
+        "knockretracted" => format!("{who} no longer asks to join"),
+        "knockdenied" => format!("{by} turned down {who}"),
+        // Nothing that changed, or nothing that makes sense.
+        _ => return None,
+    })
+}
+
+/// Within this of making a room, its settings are part of making it.
+const ROOM_SETUP_MS: u64 = 60_000;
+
+/// Whether `event` is only the room being made: its maker joining it, or
+/// giving it its first settings. `before` is what came before, newest first.
+fn sets_room_up<'a>(event: &EventItemDto, before: impl Iterator<Item = &'a EventItemDto>) -> bool {
+    let part_of_it = |e: &EventItemDto| match &e.content {
+        // Worth knowing, however early.
+        ContentDto::State { event_type, .. } => event_type != "m.room.encryption",
+        ContentDto::Membership { change, user_id, .. } => change == "joined" && *user_id == e.sender,
+        _ => false,
+    };
+    if !part_of_it(event) {
+        return false;
+    }
+    for earlier in before {
+        if earlier.sender != event.sender || !is_system(&earlier.content) || event.timestamp.saturating_sub(earlier.timestamp) > ROOM_SETUP_MS {
+            return false;
+        }
+        if matches!(&earlier.content, ContentDto::State { event_type, .. } if event_type == "m.room.create") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Membership, profile and state changes: a quiet line, not a message.
@@ -2489,9 +2613,10 @@ fn body_text(content: &ContentDto) -> (String, bool) {
         ContentDto::Redacted => ("message deleted".into(), true),
         ContentDto::UnableToDecrypt { .. } => ("can't decrypt this message yet".into(), true),
         ContentDto::Membership { change, display_name, user_id } => {
-            (format!("{} {change}", display_name.as_deref().unwrap_or(user_id)), true)
+            (membership_line(change, "someone", display_name.as_deref().unwrap_or(localpart(user_id))).unwrap_or_default(), true)
         }
-        ContentDto::ProfileChange { summary } | ContentDto::State { summary, .. } => (summary.clone(), true),
+        ContentDto::ProfileChange { summary } => (summary.clone(), true),
+        ContentDto::State { summary, .. } => (summary.clone().unwrap_or_default(), true),
         ContentDto::CallInvite => ("started a call".into(), true),
         #[allow(unreachable_patterns)]
         _ => ("unsupported message".into(), true),
@@ -2513,14 +2638,14 @@ impl Timeline {
     }
 
     /// Play a video or a sound in its message. Ogg/Opus voice messages play
-    /// here everywhere; anything else here on macOS and iOS, and elsewhere in the
-    /// system's player.
+    /// here everywhere; anything else here on macOS and the phones, and
+    /// elsewhere in the system's player.
     fn start_media(&mut self, event: &EventItemDto, body: &str, media: &MediaInfoDto, video: bool, cx: &mut Context<Self>) {
         let (Some(event_id), Some(mxc)) = (event.event_id.clone(), media.mxc.clone()) else { return };
         let (name, mime) = (body.to_owned(), media.mimetype.clone());
         let ogg = mime.as_deref().is_some_and(|m| m.starts_with("audio/ogg") || m.starts_with("audio/opus"));
-        if !cfg!(apple) && !ogg {
-            content::play_externally(mxc, name, mime, cx);
+        if !cfg!(plays_media) && !ogg {
+            content::open_externally(mxc, name, mime, self.store.clone(), cx);
             return;
         }
         let speaker = self.store.read(cx).prefs.audio_output.clone();
@@ -2581,7 +2706,7 @@ impl Timeline {
             PlayState::Loading => (None, 0., "fetching it…".into()),
             PlayState::Failed(why) => return div().text_size(text(12.)).text_color(palette.danger).child(why.clone()).into_any_element(),
             // A phone's own player can't read every format (WebM, MKV).
-            #[cfg(target_os = "ios")]
+            #[cfg(all(plays_media, not(desktop)))]
             PlayState::Playing(player) if player.failed() => {
                 return div().text_size(text(12.)).text_color(palette.danger).child("this phone can't play this kind of file").into_any_element();
             }
@@ -2635,7 +2760,7 @@ impl Timeline {
             .child(track)
             .child(div().flex_none().font_family(palette.mono_font.clone()).text_size(text(10.5)).text_color(palette.text_tertiary).child(time))
             .when(video, |row| {
-                // A phone has no other player to hand the file to.
+                // A phone's row has no room for it.
                 row.children(path.filter(|_| cfg!(desktop)).map(|path| {
                     div()
                         .id("media-external")
@@ -2688,25 +2813,31 @@ impl Timeline {
                 .unwrap_or((w, h)),
             _ => (w, h),
         };
-        let frame = div().relative().w(zpx(w)).h(zpx(h)).bg(gpui::black()).flex().items_center().justify_center().overflow_hidden();
+        let frame = div().relative().bg(gpui::black()).flex().items_center().justify_center().overflow_hidden();
         if self.is_playing(event) {
             #[cfg(apple)]
             let picture = match &mut self.playing {
-                Some(InlineMedia { state: PlayState::Playing(player), .. }) => player.frame().map(|f| gpui::surface(f).w(zpx(w)).h(zpx(h)).into_any_element()),
+                Some(InlineMedia { state: PlayState::Playing(player), .. }) => player.frame().map(|f| gpui::surface(f).absolute().inset_0().size_full().into_any_element()),
                 _ => None,
             };
-            #[cfg(not(apple))]
+            #[cfg(target_os = "android")]
+            let picture = match &self.playing {
+                Some(InlineMedia { state: PlayState::Playing(player), .. }) => player.image(cx).map(|i| img(i).absolute().inset_0().size_full().into_any_element()),
+                _ => None,
+            };
+            #[cfg(not(plays_media))]
             let picture: Option<AnyElement> = None;
             let controls = self.controls(media.duration_ms, None, true, palette, cx);
             // Wide enough for the controls; a narrow video sits centred.
             let wide = w.max(MAX.0.min(300.));
             return v_flex()
                 .w(zpx(wide))
+                .max_w_full()
                 .rounded(corner(10.))
                 .overflow_hidden()
                 .bg(palette.card)
                 // Its black rounds itself: gpui clips to a rectangle.
-                .child(frame.w(zpx(wide)).rounded_t(corner(10.)).children(picture))
+                .child(content::fitted(wide, h, frame.rounded_t(corner(10.)).children(picture)))
                 .child(div().px(space(8.)).py(space(5.)).child(controls))
                 .into_any_element();
         }
@@ -2717,7 +2848,7 @@ impl Timeline {
         });
         let has_poster = poster.is_some();
         let (event, body, media) = (event.clone(), body.to_owned(), media.clone());
-        frame
+        let frame = frame
             .id(SharedString::from(format!("video/{}", event_key(&event))))
             .rounded(corner(10.))
             .when(!has_poster, |d| d.bg(palette.card).border_1().border_color(palette.border_subtle))
@@ -2763,8 +2894,8 @@ impl Timeline {
                     .text_color(gpui::white())
                     .child(length)
             }))
-            .on_click(cx.listener(move |this, _, _, cx| this.start_media(&event, &body, &media, true, cx)))
-            .into_any_element()
+            .on_click(cx.listener(move |this, _, _, cx| this.start_media(&event, &body, &media, true, cx)));
+        content::fitted(w, h, frame).into_any_element()
     }
 
     /// A sound or a voice message, as AudioBody: its icon, then play and
@@ -2934,7 +3065,11 @@ impl Timeline {
             ContentDto::Audio { body, media } => {
                 self.audio(event, body, media, palette, cx)
             }
-            ContentDto::File { body, media } => content::card(&id, "📎", body, media, Open::Save, palette, cx),
+            ContentDto::File { body, media } => {
+                // Android has an app to open most files with; its card can save too.
+                let open = if cfg!(target_os = "android") { Open::Elsewhere(self.store.clone()) } else { Open::Save };
+                content::card(&id, "📎", body, media, open, palette, cx)
+            }
             ContentDto::Poll { question, answers, total_votes, ended } => {
                 let own = self.store.read(cx).own_user_id().map(str::to_owned);
                 let poll_id = event.event_id.clone();
@@ -3572,19 +3707,16 @@ impl Timeline {
                 let embed_image = preview.image.as_deref().and_then(|img_url| Media::remote_image(img_url, cx));
                 if preview.is_direct_image {
                     let image = embed_image?;
-                    return Some(
-                        div()
-                            .id(SharedString::from(format!("lp-img/{}", event_key(event))))
-                            .mt(zpx(6.))
-                            .max_w(zpx(380.))
-                            .max_h(zpx(280.))
-                            .rounded(corner(10.))
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| cx.open_url(&open_url))
-                            .child(img(image).max_w(zpx(380.)).max_h(zpx(280.)).object_fit(gpui::ObjectFit::Contain))
-                            .into_any_element(),
-                    );
+                    let size = imagesize::blob_size(image.bytes()).ok();
+                    let (w, h) = crate::media::fit(size.map(|s| s.width as u64), size.map(|s| s.height as u64), (380., 280.), 48.);
+                    let frame = div()
+                        .id(SharedString::from(format!("lp-img/{}", event_key(event))))
+                        .rounded(corner(10.))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .on_click(move |_, _, cx| cx.open_url(&open_url))
+                        .child(img(image).size_full().rounded(corner(10.)).object_fit(gpui::ObjectFit::Contain));
+                    return Some(content::fitted(w, h, frame).mt(zpx(6.)).into_any_element());
                 }
                 let bar_color: Hsla = preview.color.map(|c| gpui::rgb(c).into()).unwrap_or(palette.accent);
                 Some(
@@ -3662,6 +3794,9 @@ impl Timeline {
             let (raw_line, _) = body_text(&event.content);
             let line = match &event.content {
                 ContentDto::State { .. } | ContentDto::CallInvite => format!("{name} {raw_line}"),
+                ContentDto::Membership { change, display_name, user_id } => {
+                    membership_line(change, &name, display_name.as_deref().unwrap_or(localpart(user_id))).unwrap_or(raw_line)
+                }
                 _ => raw_line,
             };
             return h_flex()
@@ -3948,15 +4083,37 @@ impl Timeline {
         };
 
         let actions = if is_editing || selecting { None } else { self.actions(event, &name, palette, cx) };
+        let can_pull = event.can_reply && !is_editing && !selecting;
+        let pulled = self.replying.as_ref().filter(|(id, _)| event.event_id.as_ref() == Some(id)).map(|(_, tug)| tug.at().0.clamp(-REPLY_PULL_MAX, 0.)).filter(|x| *x < 0.);
 
         h_flex()
             .w_full()
             .px(space(22.))
             .when(!continues, |d| d.pt(if compact { space(4.) } else { space(14.) }))
+            // Here, not on the message: it moves out from under the finger.
+            .when_some(event.event_id.clone().filter(|_| can_pull), |row, id| {
+                row.on_scroll(cx.listener(move |this, scroll: &ScrollEvent, _, cx| this.pull_to_reply(&id, scroll, cx)))
+            })
+            .when_some(pulled, |row, x| {
+                let ready = x <= -REPLY_PULL;
+                row.relative().child(
+                    div().absolute().top_0().bottom_0().right(space(22.)).flex().items_center().opacity((-x / REPLY_PULL).min(1.)).child(
+                        div()
+                            .size(zpx(32.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(if ready { palette.accent } else { palette.raised })
+                            .child(icon("icons/reply.svg").size(zpx(16.)).text_color(if ready { palette.text_on_accent } else { palette.text_secondary })),
+                    ),
+                )
+            })
             .child(
                 v_flex()
                     .group("message")
                     .relative()
+                    .when_some(pulled, |row, x| row.left(gpui::px(x)))
                     .w_full()
                     .px(space(8.))
                     .py(if compact { zpx(1.5) } else { zpx(3.) })
@@ -4243,7 +4400,67 @@ fn is_video_content(content: &ContentDto) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{SearchFilter, Seen, clock, empty_divider, wave_heights};
+    use super::{SearchFilter, Seen, clock, empty_divider, membership_line, sets_room_up, wave_heights};
+    use horo_core::dto::{ContentDto, EventItemDto};
+
+    fn event(sender: &str, timestamp: u64, content: ContentDto) -> EventItemDto {
+        EventItemDto {
+            event_id: None,
+            transaction_id: None,
+            sender: sender.into(),
+            sender_name: None,
+            sender_avatar: None,
+            timestamp,
+            is_own: false,
+            is_editable: false,
+            can_reply: false,
+            is_highlighted: false,
+            is_edited: false,
+            is_emoji_only: false,
+            send_state: None,
+            shield: None,
+            content,
+            reactions: Vec::new(),
+            reply: None,
+            thread_root: None,
+            thread_summary: None,
+            read_receipts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn membership_reads_like_a_sentence() {
+        let line = |change| membership_line(change, "ann", "bob");
+        assert_eq!(line("invited").as_deref(), Some("ann invited bob"));
+        assert_eq!(line("invitationaccepted").as_deref(), Some("bob joined"));
+        assert_eq!(line("kickedandbanned").as_deref(), Some("ann banned bob"));
+        assert_eq!(line("none"), None);
+        assert_eq!(line("notimplemented"), None);
+    }
+
+    #[test]
+    fn making_a_room_is_one_line() {
+        let state = |kind: &str| ContentDto::State { event_type: kind.into(), state_key: String::new(), summary: Some("did it".into()) };
+        let member = |change: &str, who: &str| ContentDto::Membership { change: change.into(), user_id: who.into(), display_name: None };
+        let ann = "@ann:x";
+        let room = [
+            event(ann, 1_000, state("m.room.create")),
+            event(ann, 1_010, member("joined", ann)),
+            event(ann, 1_020, state("m.room.power_levels")),
+            event(ann, 1_030, state("m.room.encryption")),
+            event(ann, 1_040, state("m.room.name")),
+            event(ann, 1_050, member("invited", "@bob:x")),
+            event("@bob:x", 2_000, member("invitationaccepted", "@bob:x")),
+            event(ann, 3_000, state("m.room.name")),
+        ];
+        let setup: Vec<bool> = (0..room.len()).map(|ix| sets_room_up(&room[ix], room[..ix].iter().rev())).collect();
+        // Making it, encrypting it and inviting people show, and so does
+        // what's changed once someone else is there.
+        assert_eq!(setup, [false, true, true, false, true, false, false, false]);
+        // A room renamed later on, still alone in it.
+        let later = event(ann, 1_000_000, state("m.room.name"));
+        assert!(!sets_room_up(&later, room[..5].iter().rev()));
+    }
 
     #[test]
     fn search_filter_handles_spaces_after_colons_and_dates() {

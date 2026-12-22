@@ -279,6 +279,13 @@ fn capture_thread(
             return;
         }
     };
+    // Android opens it either way, and then hears nothing or fails with a
+    // number.
+    #[cfg(target_os = "android")]
+    if !crate::android::Permission::Microphone.claim() {
+        let _ = ready.send(Err(DeviceError::NotAllowed));
+        return;
+    }
     let lost = Arc::new(AtomicBool::new(false));
     let open = |device_id: Option<&str>| {
         lost.store(false, Ordering::Relaxed);

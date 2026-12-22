@@ -6,8 +6,11 @@
 //!
 //! `cfg(camera)`: where horo can use a camera (the `camera` module).
 //! `cfg(screen_share)`: where it can share the screen (the `screen` module):
-//! everywhere with a camera but the iPhone, where only a separate broadcast
-//! extension sees past the app itself.
+//! everywhere with a camera but the phones (on an iPhone only a separate
+//! broadcast extension sees past the app itself; Android's isn't written).
+//!
+//! `cfg(plays_media)`: where videos and sounds play inside the window (the
+//! `video` module).
 //!
 //! `cfg(apple)`: macOS and iOS, where AVFoundation plays and captures video
 //! and gpui's `surface` element draws its pixel buffers as they are.
@@ -17,6 +20,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(desktop)");
     println!("cargo::rustc-check-cfg=cfg(camera)");
     println!("cargo::rustc-check-cfg=cfg(screen_share)");
+    println!("cargo::rustc-check-cfg=cfg(plays_media)");
     println!("cargo::rustc-check-cfg=cfg(apple)");
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if !matches!(os.as_str(), "ios" | "android") {
@@ -25,8 +29,11 @@ fn main() {
     if matches!(os.as_str(), "macos" | "linux" | "windows") {
         println!("cargo::rustc-cfg=screen_share");
     }
-    if matches!(os.as_str(), "macos" | "linux" | "windows" | "ios") {
+    if matches!(os.as_str(), "macos" | "linux" | "windows" | "ios" | "android") {
         println!("cargo::rustc-cfg=camera");
+    }
+    if matches!(os.as_str(), "macos" | "ios" | "android") {
+        println!("cargo::rustc-cfg=plays_media");
     }
     if matches!(os.as_str(), "macos" | "ios") {
         println!("cargo::rustc-cfg=apple");

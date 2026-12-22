@@ -2,11 +2,14 @@
 // the one gpui-pre-mobile 0.1.0 was published from). Apache-2.0 / GPL-3.0+ / AGPL-3.0+.
 // The Rust side (gpui-pre-mobile's android::jni) calls into it by these names.
 // horo's additions: watchInsets, which reports the system bars and the keyboard,
-// enter as a key press (nativeIme kind 5) rather than a line break, and
-// characters the keyboard sends as key presses.
+// enter as a key press (nativeIme kind 5) rather than a line break,
+// characters the keyboard sends as key presses, telling lt.uwu.horo.Phone
+// when it opens, comes back and is answered, lt.uwu.horo.Saver when its dialog
+// is, lt.uwu.horo.Back when it's pressed, and openLink and openFile.
 package dev.gpui.mobile;
 
 import android.app.NativeActivity;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Insets;
 import android.os.Build;
@@ -29,6 +32,11 @@ import android.widget.EditText;
 
 import java.util.List;
 
+import lt.uwu.horo.Back;
+import lt.uwu.horo.Opener;
+import lt.uwu.horo.Phone;
+import lt.uwu.horo.Saver;
+
 /** NativeActivity with a UI-thread InputConnection for multistage IMEs. */
 public class GpuiInputActivity extends NativeActivity {
     private InputProxy input;
@@ -43,7 +51,40 @@ public class GpuiInputActivity extends NativeActivity {
             throw new IllegalStateException(error);
         }
         super.onCreate(state);
+        Phone.opened(this);
+        Back.opened(this);
         watchInsets();
+    }
+
+    /** Before Android 13; from there on Back listens for itself. */
+    @SuppressWarnings("deprecation")
+    @Override public void onBackPressed() {
+        Back.pressed();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        Phone.resumed();
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(request, permissions, results);
+        Phone.answered(request, results);
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        Saver.answered(this, request, result, data);
+    }
+
+    /** gpui's open_url, called on its own thread. */
+    public void openLink(String url) {
+        Opener.say(this, Opener.link(this, url));
+    }
+
+    /** gpui's open_with_system, called on its own thread. */
+    public void openFile(String path) {
+        Opener.say(this, Opener.file(this, path));
     }
 
     /**

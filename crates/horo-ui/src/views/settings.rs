@@ -1145,6 +1145,7 @@ impl Settings {
     fn camera_card(&mut self, prefs: &Prefs, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
         let cameras = self.cameras.clone().unwrap_or_default();
         let picture: AnyElement = match crate::camera::allowed() {
+            Some(false) if cfg!(target_os = "android") => message(palette, "horo isn't allowed to use the camera — allow it for horo in the phone's settings."),
             Some(false) => message(palette, "horo isn't allowed to use the camera — allow it in system settings › privacy & security › camera."),
             None => message(palette, "asking for the camera…"),
             Some(true) => match self.camera.as_mut().map(|c| &mut c.state) {
@@ -1620,7 +1621,7 @@ fn preview_picture(camera: &mut crate::camera::Camera, _cx: &mut gpui::App) -> O
 }
 
 /// What the camera sees, as a mirror shows it, filling the preview.
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(all(camera, not(apple)))]
 fn preview_picture(camera: &mut crate::camera::Camera, cx: &mut gpui::App) -> Option<AnyElement> {
     use gpui::StyledImage as _;
     let image = camera.mirrored_image("settings-camera", cx)?;

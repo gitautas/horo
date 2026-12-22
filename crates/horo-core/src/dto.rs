@@ -451,7 +451,9 @@ pub enum ContentDto {
     #[serde(rename_all = "camelCase")]
     ProfileChange { summary: String },
     #[serde(rename_all = "camelCase")]
-    State { event_type: String, state_key: String, summary: String },
+    /// `summary` is what its sender did ("changed the room name"); none when
+    /// that's nothing to tell people about.
+    State { event_type: String, state_key: String, summary: Option<String> },
     CallInvite,
     #[serde(rename_all = "camelCase")]
     RtcNotification { intent: Option<String> },
@@ -890,21 +892,7 @@ fn convert_content(content: &TimelineItemContent) -> (ContentDto, ContentExtras<
         }
         TimelineItemContent::OtherState(state) => {
             let event_type = state.content().event_type().to_string();
-            let summary = match event_type.as_str() {
-                "m.room.pinned_events" => "updated pinned messages".to_owned(),
-                "m.room.name" => "changed the room name".to_owned(),
-                "m.room.topic" => "changed the room topic".to_owned(),
-                "m.room.avatar" => "changed the room icon".to_owned(),
-                "m.room.encryption" => "enabled end-to-end encryption".to_owned(),
-                "m.room.join_rules" => "changed who can join".to_owned(),
-                "m.room.history_visibility" => "changed history visibility".to_owned(),
-                "m.room.power_levels" => "updated room permissions".to_owned(),
-                "im.horo.roles" => "updated roles".to_owned(),
-                "im.horo.categories" => "updated the categories".to_owned(),
-                "im.horo.space_profile" => "updated the space profile".to_owned(),
-                "im.horo.rtc_config" => "updated the voice & video settings".to_owned(),
-                _ => event_type.clone(),
-            };
+            let summary = describe_state(&event_type).map(str::to_owned);
             ContentDto::State {
                 event_type,
                 state_key: state.state_key().to_owned(),
@@ -926,8 +914,36 @@ fn convert_content(content: &TimelineItemContent) -> (ContentDto, ContentExtras<
     (dto, extras)
 }
 
+/// What someone did, by the state event it sent. Not everything is for
+/// people: MatrixRTC, say, republishes who's in a call all the time, and a
+/// pack's old name goes out along with its new one.
+fn describe_state(event_type: &str) -> Option<&'static str> {
+    Some(match event_type {
+        "m.room.create" => "created the room",
+        "m.room.tombstone" => "moved the room to a new one",
+        "m.room.pinned_events" => "updated pinned messages",
+        "m.room.name" => "changed the room name",
+        "m.room.topic" => "changed the room topic",
+        "m.room.avatar" => "changed the room icon",
+        "m.room.canonical_alias" => "changed the room address",
+        "m.room.encryption" => "enabled end-to-end encryption",
+        "m.room.join_rules" => "changed who can join",
+        "m.room.history_visibility" => "changed who can read the history",
+        "m.room.power_levels" => "updated room permissions",
+        "m.room.server_acl" => "changed which servers can take part",
+        "m.room.third_party_invite" => "invited someone",
+        "m.space.child" => "changed the rooms in the space",
+        crate::matrix::packs::ROOM_PACK => "updated the emotes & stickers",
+        "im.horo.roles" => "updated roles",
+        "im.horo.categories" => "updated the categories",
+        "im.horo.space_profile" => "updated the space profile",
+        "im.horo.rtc_config" => "updated the voice & video settings",
+        _ => return None,
+    })
+}
+
 fn describe_profile_change(change: &matrix_sdk_ui::timeline::MemberProfileChange) -> String {
-    let who = change.user_id().as_str();
+    let who = change.user_id().localpart();
     let mut parts = Vec::new();
     if let Some(name) = change.displayname_change() {
         match (&name.old, &name.new) {
