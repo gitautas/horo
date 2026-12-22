@@ -41,11 +41,20 @@ use crate::{
     },
 };
 use tokio::sync::mpsc;
+use uplink::Uplink;
 
 pub mod devices;
+mod uplink;
 pub mod video;
 
 pub use video::{DecoderStats, Display, EncoderLayerStats, Picture, PictureHook, Screens, Source, VideoFeed, VideoFeedStats, VideoProfile, screen_key, set_picture_hook};
+
+/// While we'd send more than the upload estimate allows, how often to have
+/// the estimator probe for it. Left alone it waits to be nearly idle, or for
+/// many seconds of an unmoving estimate, and a camera made to fit is neither:
+/// but it probes whenever what we'd like to send goes up, so we raise that a
+/// little and lower it again.
+const LOOK_FOR_ROOM: Duration = Duration::from_secs(5);
 
 /// The client track id of our microphone, echoed back by the server.
 const MIC_CID: &str = "microphone";
@@ -426,7 +435,7 @@ async fn open_link(url: &str, token: &str, network: &Network, muted: bool) -> Re
     let (signal, join, signal_events) = crate::livekit::connect(url, token, true).await?;
     let identity = join.participant.as_ref().map(|p| p.identity.clone()).unwrap_or_default();
     let turn = turn_servers(&join.ice_servers);
-    let (publisher, pub_events) = Peer::start(network(&format!("{identity}/pub"), &turn)).await?;
+    let (publisher, pub_events) = Peer::start(PeerConfig { estimate_upload: true, ..network(&format!("{identity}/pub"), &turn) }).await?;
     let (subscriber, sub_events) = Peer::start(network(&format!("{identity}/sub"), &turn)).await?;
     signal.add_track(AddTrack {
         cid: MIC_CID.into(),
@@ -473,8 +482,10 @@ impl Call {
             max_bitrate_kbps: options.media.screen_bitrate_kbps.saturating_mul(2).max(2500),
             max_fps: options.media.screen_max_fps,
         };
-        let camera = VideoFeed::new(Source::Camera, cam_profile, video_tx.clone(), outgoing[0].on.clone(), outgoing[0].keyframe.clone(), outgoing[0].codec.clone(), outgoing[0].layers_on.clone(), outgoing[0].backup_layers_on.clone());
-        let screen = VideoFeed::new(Source::Screen, screen_profile, video_tx, outgoing[1].on.clone(), outgoing[1].keyframe.clone(), outgoing[1].codec.clone(), outgoing[1].layers_on.clone(), outgoing[1].backup_layers_on.clone());
+        // Room for our sound, and the packets around it (50 a second each).
+        let uplink = Uplink::new((options.media.audio_bitrate_bps + options.media.screen_audio_bitrate_bps) / 1000 + 40);
+        let camera = VideoFeed::new(Source::Camera, cam_profile, video_tx.clone(), outgoing[0].on.clone(), outgoing[0].keyframe.clone(), outgoing[0].codec.clone(), outgoing[0].layers_on.clone(), outgoing[0].backup_layers_on.clone(), uplink.clone());
+        let screen = VideoFeed::new(Source::Screen, screen_profile, video_tx, outgoing[1].on.clone(), outgoing[1].keyframe.clone(), outgoing[1].codec.clone(), outgoing[1].layers_on.clone(), outgoing[1].backup_layers_on.clone(), uplink.clone());
 
         let mut engine = Engine {
             url: livekit_url.to_owned(),
@@ -500,6 +511,9 @@ impl Call {
             remotes: remotes.clone(),
             video: video::Receiver::new(screens.clone(), broken_tx),
             outgoing,
+            uplink,
+            desired_upload: 0,
+            look_for_room: Instant::now(),
             pending_republish: Vec::new(),
             pending_republish_screen_audio: false,
             pending_backups: Vec::new(),
@@ -898,6 +912,12 @@ struct Engine {
     /// Our camera: whether it's on, its send line once added, and the
     /// server's id for it once published.
     outgoing: [Outgoing; 2],
+    /// Our upload, shared out between `outgoing`.
+    uplink: Uplink,
+    /// What the publisher was last told we'd like to send, in kbit/s.
+    desired_upload: u32,
+    /// When to raise it next, to have the estimator look for more room.
+    look_for_room: Instant,
     /// Video tracks queued for sequential SDP renegotiation after a rejoin
     /// (published one per publisher `Answer` to avoid overlapping offers).
     pending_republish: Vec<Source>,
@@ -1268,6 +1288,8 @@ impl Engine {
         self.video.reset();
         self.owners.clear();
         self.asked.clear();
+        self.uplink.set_estimate(None);
+        self.desired_upload = 0;
         self.pending_backups.clear();
         for out in &mut self.outgoing {
             out.mid = None;
@@ -1291,6 +1313,20 @@ impl Engine {
 
     async fn on_tick(&mut self) -> Result<(), Trouble> {
         let now = Instant::now();
+        let mut desired = self.uplink.desired(now);
+        if self.uplink.estimate().is_some_and(|kbps| kbps < desired) {
+            // Raised for the half of each round that starts at `look_for_room`.
+            if now >= self.look_for_room + LOOK_FOR_ROOM / 2 {
+                self.look_for_room = now + LOOK_FOR_ROOM / 2;
+            }
+            if now >= self.look_for_room {
+                desired += desired / 10;
+            }
+        }
+        if desired != self.desired_upload {
+            self.desired_upload = desired;
+            let _ = self.link.publisher.set_desired_upload(desired);
+        }
         match &self.recovery {
             Some(recovery) => {
                 if ice_up(self.pub_ice) && ice_up(self.sub_ice) && self.publishing {
@@ -1513,6 +1549,16 @@ impl Engine {
                 if let Some(out) = self.outgoing.iter().find(|o| o.mid == Some(mid) || o.backup_mid == Some(mid)) {
                     out.keyframe.store(true, Ordering::Relaxed);
                 }
+            }
+            PeerEvent::Upload(kbps) => {
+                // A queue that has just built up needs time to drain: probing
+                // now would only add to it.
+                if let (Some(before), Some(now)) = (self.uplink.estimate(), kbps)
+                    && now < before * 9 / 10
+                {
+                    self.look_for_room = Instant::now() + LOOK_FOR_ROOM;
+                }
+                self.uplink.set_estimate(kbps);
             }
             PeerEvent::VideoCodec { mid, codec } => {
                 if let Some(out) = self.outgoing.iter().find(|o| o.mid == Some(mid)) {

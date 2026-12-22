@@ -30,12 +30,16 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 
 use str0m::{
     Candidate, Event, Input, Output, Rtc,
+    bwe::{Bitrate, BweKind},
     change::{SdpAnswer, SdpOffer, SdpPendingOffer},
     format::Codec,
     media::{Direction, MediaKind, MediaTime, Mid},
@@ -109,6 +113,49 @@ pub struct PeerConfig {
     /// `Some(false)`: no H.264 on this connection whatever the hardware does
     /// (VP8 only, like a client without an H.264 decoder). For tests.
     pub h264: Option<bool>,
+    /// Estimate how much we can send, reported as [`PeerEvent::Upload`], and
+    /// pace video to it. For the connection that publishes.
+    pub estimate_upload: bool,
+    /// A slow upload, simulated: no more than this many kbit/s leave, the
+    /// rest queue for up to [`BOTTLENECK_QUEUE`] and are then lost. Can change
+    /// while it runs. For tests.
+    pub bottleneck: Option<Arc<AtomicU32>>,
+}
+
+/// Where the upload estimate starts, in kbit/s: enough for a camera, and
+/// probing finds the rest within a second or two.
+const UPLOAD_START: u64 = 2000;
+
+/// How long a simulated slow upload holds packets: an ordinary router's.
+const BOTTLENECK_QUEUE: Duration = Duration::from_millis(300);
+
+/// A datagram str0m wants sent: (proto, from, to, bytes).
+type Outbound = (Protocol, SocketAddr, SocketAddr, Vec<u8>);
+
+/// The [`PeerConfig::bottleneck`] at work: packets on their way through it,
+/// with when each is out.
+struct Bottleneck {
+    kbps: Arc<AtomicU32>,
+    free: Instant,
+    queue: std::collections::VecDeque<(Instant, Outbound)>,
+}
+
+impl Bottleneck {
+    /// Take in what's to be sent; give back what has made it through.
+    fn pass(&mut self, packets: Vec<Outbound>, now: Instant) -> Vec<Outbound> {
+        for packet in packets {
+            let start = self.free.max(now);
+            if start - now > BOTTLENECK_QUEUE {
+                continue;
+            }
+            // A kbit/s is a bit a millisecond. 28 bytes of IP and UDP headers.
+            let bits = (packet.3.len() + 28) as f64 * 8.0;
+            self.free = start + Duration::from_secs_f64(bits / f64::from(self.kbps.load(Ordering::Relaxed).max(1)) / 1000.0);
+            self.queue.push_back((self.free, packet));
+        }
+        let through = self.queue.partition_point(|(at, _)| *at <= now);
+        self.queue.drain(..through).map(|(_, packet)| packet).collect()
+    }
 }
 
 /// A simulated bad network: like Linux's `netem`, but in-process and the
@@ -163,8 +210,18 @@ impl PeerConfig {
             turn_address_override: None,
             impairment: None,
             h264: None,
+            estimate_upload: false,
+            bottleneck: None,
         }
     }
+}
+
+/// An SDP without the spaces LiveKit leaves at the end of its feedback lines
+/// (`a=rtcp-fb:96 transport-cc `): str0m matches the names whole, and took
+/// the server for one that reports neither what arrives (so no upload
+/// estimate) nor what's missing.
+fn trimmed(sdp: &str) -> String {
+    sdp.lines().flat_map(|line| [line.trim_end(), "\r\n"]).collect()
 }
 
 /// The address the OS would send from to reach the internet. Connecting a
@@ -200,6 +257,9 @@ pub enum PeerEvent {
     /// verdict, which can take most of a minute; the remote's keepalives and
     /// RTCP never leave a connected path this quiet.
     Path { alive: bool },
+    /// How much we can send, in kbit/s, as estimated (with
+    /// [`PeerConfig::estimate_upload`]); `None` when it can't be told.
+    Upload(Option<u32>),
     /// The loop ended. Nothing follows.
     Closed(String),
 }
@@ -212,6 +272,7 @@ enum Command {
     WriteAudio { mid: Mid, rtp_time: u64, data: Vec<u8>, audio_level: Option<(i8, bool)> },
     RequestKeyframe { mid: Mid },
     WriteVideo { mid: Mid, codec: VideoCodec, rid: Option<&'static str>, rtp_time: u64, data: Vec<u8> },
+    DesiredUpload(u32),
     Restart { config: Box<PeerConfig>, offer: bool, reply: oneshot::Sender<Result<Option<String>>> },
     Sever,
     Close,
@@ -246,6 +307,9 @@ impl Peer {
         } else {
             builder.enable_vp8(true).enable_h264(true)
         };
+        if config.estimate_upload {
+            builder = builder.enable_bwe(Some(Bitrate::kbps(UPLOAD_START)));
+        }
         let mut rtc = builder.build(Instant::now());
         let (transports, candidates) = gather(&config, &inbound_tx, 0).await?;
         for candidate in &candidates {
@@ -272,6 +336,8 @@ impl Peer {
             rng: config.impairment.map_or(1, |i| i.seed.max(1)),
             delayed: std::collections::BinaryHeap::new(),
             delayed_seq: 0,
+            estimate_upload: config.estimate_upload,
+            bottleneck: config.bottleneck.map(|kbps| Bottleneck { kbps, free: Instant::now(), queue: Default::default() }),
         };
         // Rule 1: drain after the first mutations too.
         driver.drain()?;
@@ -340,6 +406,12 @@ impl Peer {
     /// Ask the sender of a received video track for a full picture (PLI).
     pub fn request_keyframe(&self, mid: Mid) -> Result<()> {
         self.commands.send(Command::RequestKeyframe { mid }).map_err(|_| PeerError::Closed)
+    }
+
+    /// What we'd send if we could, in kbit/s: how far the upload estimate
+    /// looks for room.
+    pub fn set_desired_upload(&self, kbps: u32) -> Result<()> {
+        self.commands.send(Command::DesiredUpload(kbps)).map_err(|_| PeerError::Closed)
     }
 
     /// The network changed: gather afresh from `config` (new TURN
@@ -666,8 +738,7 @@ struct Driver {
     /// Ours, to invalidate on a restart.
     local_candidates: Vec<Candidate>,
     inbound_tx: mpsc::UnboundedSender<Inbound>,
-    /// Datagrams str0m wants sent: (proto, from, to, bytes).
-    outbox: Vec<(Protocol, SocketAddr, SocketAddr, Vec<u8>)>,
+    outbox: Vec<Outbound>,
     events: mpsc::UnboundedSender<PeerEvent>,
     pending_offer: Option<SdpPendingOffer>,
     send_video_mids: Vec<Mid>,
@@ -681,6 +752,8 @@ struct Driver {
     rng: u64,
     delayed: std::collections::BinaryHeap<Delayed>,
     delayed_seq: u64,
+    estimate_upload: bool,
+    bottleneck: Option<Bottleneck>,
 }
 
 impl Driver {
@@ -720,7 +793,8 @@ impl Driver {
         });
         // At least once a second, for the path check in `tick`.
         let wake = relays.fold(self.timeout, Instant::min).min(Instant::now() + Duration::from_secs(1));
-        self.delayed.peek().map_or(wake, |d| wake.min(d.at))
+        let wake = self.delayed.peek().map_or(wake, |d| wake.min(d.at));
+        self.bottleneck.as_ref().and_then(|b| b.queue.front()).map_or(wake, |(at, _)| wake.min(*at))
     }
 
     /// Rule 1: poll until str0m has nothing left but a timeout.
@@ -753,6 +827,7 @@ impl Driver {
                 let rtp_time = data.time.rebase(str0m::media::Frequency::FORTY_EIGHT_KHZ).numer();
                 PeerEvent::Audio { mid: data.mid, rtp_time, data: data.data }
             }
+            Event::EgressBitrateEstimate(BweKind::Twcc { estimate, can_probe, .. }) => PeerEvent::Upload(can_probe.then(|| (estimate.as_u64() / 1000) as u32)),
             Event::KeyframeRequest(request) => PeerEvent::KeyframeRequest { mid: request.mid },
             Event::MediaData(data) if matches!(data.params.spec().codec, Codec::H264 | Codec::Vp8) => {
                 let codec = match data.params.spec().codec {
@@ -794,7 +869,7 @@ impl Driver {
             Command::AcceptAnswer { sdp, reply } => {
                 let result = (|| {
                     let pending = self.pending_offer.take().ok_or(PeerError::NoPendingOffer)?;
-                    let answer = SdpAnswer::from_sdp_string(&sdp).map_err(|e| PeerError::Sdp(e.to_string()))?;
+                    let answer = SdpAnswer::from_sdp_string(&trimmed(&sdp)).map_err(|e| PeerError::Sdp(e.to_string()))?;
                     self.rtc.sdp_api().accept_answer(pending, answer)?;
                     let send_h264 = self.send_h264;
                     for &mid in &self.send_video_mids {
@@ -890,6 +965,10 @@ impl Driver {
                 }
                 self.drain()?;
             }
+            Command::DesiredUpload(kbps) => {
+                self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::kbps(u64::from(kbps)));
+                self.drain()?;
+            }
             Command::Sever => {
                 for slot in &mut self.transports {
                     *slot = None;
@@ -980,7 +1059,11 @@ impl Driver {
     async fn flush(&mut self) -> Result<()> {
         let now = Instant::now();
         let tcp_index = self.transports.iter().position(|t| matches!(t, Some(Transport::Tcp { .. })));
-        for (proto, source, destination, data) in std::mem::take(&mut self.outbox) {
+        let mut packets = std::mem::take(&mut self.outbox);
+        if let Some(bottleneck) = &mut self.bottleneck {
+            packets = bottleneck.pass(packets, now);
+        }
+        for (proto, source, destination, data) in packets {
             let Some(transport) = self.transports.iter_mut().flatten().find(|t| match t {
                 Transport::Udp { local, .. } => proto == Protocol::Udp && *local == source,
                 Transport::Tcp { .. } => proto == Protocol::Tcp,
@@ -1051,6 +1134,10 @@ impl Driver {
         }
         self.local_candidates = candidates;
         self.transports.extend(transports.into_iter().map(Some));
+        // What the old network could take says nothing about this one.
+        if self.estimate_upload {
+            self.rtc.bwe().reset(Bitrate::kbps(UPLOAD_START));
+        }
         tracing::info!("{}: restarted on {} new candidates", self.name, self.local_candidates.len());
 
         let sdp = if offer {
@@ -1118,6 +1205,24 @@ mod tests {
         }
         assert_eq!(parse_turn_uri("stun:stun.example.org"), None);
         assert_eq!(parse_turn_uri("turn:host:notaport"), None);
+    }
+
+    #[test]
+    fn livekits_feedback_lines_lose_their_trailing_space() {
+        assert_eq!(trimmed("m=video 9\r\na=rtcp-fb:96 transport-cc \r\na=rtcp-fb:96 nack pli\r\n"), "m=video 9\r\na=rtcp-fb:96 transport-cc\r\na=rtcp-fb:96 nack pli\r\n");
+    }
+
+    #[test]
+    fn a_bottleneck_paces_queues_and_drops() {
+        let start = Instant::now();
+        let mut bottleneck = Bottleneck { kbps: Arc::new(AtomicU32::new(1000)), free: start, queue: Default::default() };
+        let address: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        // 1000 bytes on the wire each: 8 ms at 1 Mbit/s, 800 ms in all.
+        let packets = (0..100).map(|_| (Protocol::Udp, address, address, vec![0; 972])).collect();
+        assert!(bottleneck.pass(packets, start).is_empty());
+        assert_eq!(bottleneck.pass(Vec::new(), start + Duration::from_millis(81)).len(), 10);
+        let rest = bottleneck.pass(Vec::new(), start + Duration::from_secs(5)).len();
+        assert!((26..=30).contains(&rest), "{rest} of what didn't fit the queue");
     }
 
     #[test]

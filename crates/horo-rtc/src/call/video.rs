@@ -16,6 +16,8 @@ use tokio::sync::mpsc;
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use super::uplink::{Rates, Uplink};
+
 use crate::{
     Mid,
     livekit::proto,
@@ -103,6 +105,8 @@ pub struct VideoFeedStats {
     pub active: bool,
     pub negotiated_codec: VideoCodec,
     pub profile: VideoProfile,
+    /// How much we can upload in all, in kbit/s, as last estimated.
+    pub upload_kbps: Option<u32>,
     pub layers: Vec<EncoderLayerStats>,
 }
 
@@ -155,7 +159,8 @@ impl RateWindow {
 
     fn rates(&self, now: Instant) -> (f32, u32) {
         let elapsed = now.duration_since(self.window_start);
-        if elapsed >= Duration::from_secs(2) && self.window_frames == 0 {
+        // Any picture since would have started a new window: it has stopped.
+        if elapsed >= Duration::from_secs(2) {
             return (0.0, 0);
         }
         if self.last_fps > 0.0 || self.window_frames == 0 {
@@ -203,6 +208,9 @@ pub struct VideoFeed {
     backup_encoders: Vec<Option<Box<dyn VideoEncoder>>>,
     backup_rates: Vec<RateWindow>,
     prev_backup_layers: u8,
+    /// Where the bitrates come from, and those the encoders are set to.
+    uplink: Uplink,
+    set: Rates,
 }
 
 /// Every layer on: before the server has said who watches what.
@@ -271,6 +279,7 @@ impl VideoFeed {
         codec: Arc<AtomicU8>,
         layers_on: Arc<AtomicU8>,
         backup_layers_on: Arc<AtomicU8>,
+        uplink: Uplink,
     ) -> VideoFeed {
         let layers = match source {
             Source::Camera => super::CAMERA_LAYERS.len(),
@@ -295,6 +304,8 @@ impl VideoFeed {
             backup_encoders: (0..layers).map(|_| None).collect(),
             backup_rates: (0..layers).map(|_| RateWindow::new(now)).collect(),
             prev_backup_layers: 0,
+            uplink,
+            set: Rates::default(),
         }
     }
 
@@ -321,14 +332,14 @@ impl VideoFeed {
                 hardware: enc.is_hardware(),
                 width,
                 height,
-                target_bitrate_kbps: self.bitrate(width, height),
+                target_bitrate_kbps: self.set[n / self.encoders.len()][i],
                 actual_bitrate_kbps,
                 fps,
                 frames_encoded: rate.total_frames,
                 keyframes: rate.total_keyframes,
             });
         }
-        VideoFeedStats { source: self.source, active, negotiated_codec, profile: self.profile, layers }
+        VideoFeedStats { source: self.source, active, negotiated_codec, profile: self.profile, upload_kbps: self.uplink.estimate(), layers }
     }
 
     /// The bitrate for a picture size, in proportion to a reference (with
@@ -370,10 +381,22 @@ impl VideoFeed {
         let rtp = (elapsed.as_micros() * 9 / 100) as u64;
         let all = (1u8 << self.encoders.len()) - 1;
         let desired_codec = decode_codec_tag(self.codec.load(Ordering::Relaxed));
-        // Only the layers someone watches; with none, nothing at all.
+        // Only the layers someone watches and the upload has room for; with
+        // none, nothing at all.
         let mask = self.layers_on.load(Ordering::Relaxed) & all;
         // A VP8 backup only exists beside another codec.
         let backup_mask = if desired_codec == VideoCodec::Vp8 { 0 } else { self.backup_layers_on.load(Ordering::Relaxed) & all };
+        let wanted: Rates = [mask, backup_mask].map(|mask| {
+            std::array::from_fn(|i| {
+                if mask & (1 << i) == 0 {
+                    return 0;
+                }
+                let smaller = self.encoders.len() - 1 - i;
+                self.bitrate(frame.width >> smaller, frame.height >> smaller)
+            })
+        });
+        let granted = self.uplink.grant(self.source, wanted, now);
+        let [mask, backup_mask] = granted.map(|layers| (0..3).filter(|&i| layers[i] > 0).fold(0u8, |mask, i| mask | 1 << i));
         let resumed = mask & !self.prev_layers != 0 || backup_mask & !self.prev_backup_layers != 0;
         self.prev_layers = mask;
         self.prev_backup_layers = backup_mask;
@@ -409,9 +432,8 @@ impl VideoFeed {
         let periodic_key = self.last_keyframe.is_none_or(|at| now.duration_since(at) >= MAX_KEYFRAME_INTERVAL);
         let missing = |encoders: &[Option<Box<dyn VideoEncoder>>], mask: u8| pictures.iter().any(|&(i, ..)| mask & (1 << i) != 0 && encoders[i].is_none());
         let mut keyframe = self.keyframe.swap(false, Ordering::Relaxed) || resumed || missing(&self.encoders, mask) || missing(&self.backup_encoders, backup_mask) || periodic_key;
-        let bitrates: Vec<u32> = (0..self.encoders.len()).map(|i| pictures.iter().find(|p| p.0 == i).map_or(0, |p| self.bitrate(p.1.width, p.1.height))).collect();
-        keyframe |= prepare_encoders(self.source, &mut self.encoders, &pictures, mask, desired_codec, &bitrates);
-        keyframe |= prepare_encoders(self.source, &mut self.backup_encoders, &pictures, backup_mask, VideoCodec::Vp8, &bitrates);
+        keyframe |= prepare_encoders(self.source, &mut self.encoders, &pictures, mask, desired_codec, &granted[0], &mut self.set[0]);
+        keyframe |= prepare_encoders(self.source, &mut self.backup_encoders, &pictures, backup_mask, VideoCodec::Vp8, &granted[1], &mut self.set[1]);
         // Encode the layers side by side, each single-threaded: libvpx's own
         // row threads spin on small pictures, separate layers never wait on
         // each other. The largest layer runs here, the rest on scoped threads.
@@ -457,18 +479,27 @@ impl VideoFeed {
 }
 
 /// Make sure each layer in `mask` has an encoder for `codec` at its
-/// picture's size (falling back to VP8 if `codec` can't be had). Returns
-/// whether any encoder is new, so the frame has to be a keyframe.
-fn prepare_encoders(source: Source, encoders: &mut [Option<Box<dyn VideoEncoder>>], pictures: &[(usize, &Frame, Option<&'static str>)], mask: u8, codec: VideoCodec, bitrates: &[u32]) -> bool {
+/// picture's size (falling back to VP8 if `codec` can't be had) and its
+/// bitrate; `set` is what each is at. Returns whether any encoder is new, so
+/// the frame has to be a keyframe.
+fn prepare_encoders(source: Source, encoders: &mut [Option<Box<dyn VideoEncoder>>], pictures: &[(usize, &Frame, Option<&'static str>)], mask: u8, codec: VideoCodec, bitrates: &[u32; 3], set: &mut [u32; 3]) -> bool {
     let mut fresh = false;
     for &(i, layer, rid) in pictures {
         if mask & (1 << i) == 0 {
             continue;
         }
-        if encoders[i].as_ref().is_some_and(|e| e.size() == (layer.width, layer.height) && e.codec() == codec) {
+        let bitrate = bitrates[i];
+        if let Some(encoder) = encoders[i].as_mut().filter(|e| e.size() == (layer.width, layer.height) && e.codec() == codec) {
+            // The estimate moves all the time: follow it in steps of 5%.
+            if bitrate.abs_diff(set[i]) * 20 > set[i] {
+                match encoder.set_bitrate(bitrate) {
+                    Ok(()) => tracing::debug!("{source:?} ({rid:?}): {} → {bitrate} kbps", set[i]),
+                    Err(e) => tracing::warn!("{source:?} ({rid:?}): {e}"),
+                }
+                set[i] = bitrate;
+            }
             continue;
         }
-        let bitrate = bitrates[i];
         let created = create_encoder(codec, layer.width, layer.height, bitrate).or_else(|e| {
             if codec != VideoCodec::Vp8 {
                 tracing::warn!("{source:?} ({rid:?}): {e}; falling back to VP8");
@@ -488,6 +519,7 @@ fn prepare_encoders(source: Source, encoders: &mut [Option<Box<dyn VideoEncoder>
                     encoder.is_hardware()
                 );
                 encoders[i] = Some(encoder);
+                set[i] = bitrate;
                 fresh = true;
             }
             Err(e) => {

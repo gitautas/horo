@@ -32,6 +32,8 @@ pub struct VaapiH264Encoder {
     rate_control: u32,
     packed_headers: bool,
     bitrate_kbps: u32,
+    /// The rate has changed since the driver was last told.
+    new_bitrate: bool,
     /// Pictures since the last IDR (none yet: `None`).
     since_idr: Option<u32>,
     idr_pic_id: u16,
@@ -151,6 +153,7 @@ impl VaapiH264Encoder {
             rate_control,
             packed_headers,
             bitrate_kbps: bitrate_kbps.max(50),
+            new_bitrate: false,
             since_idr: None,
             idr_pic_id: 0,
             last: 0,
@@ -203,7 +206,14 @@ impl VaapiH264Encoder {
         seq.num_units_in_tick = 1;
         seq.time_scale = FPS * 2;
         buffers.push(d.buffer(self.context, VA_ENC_SEQUENCE_PARAMETER_BUFFER, &seq, CODEC)?);
+        self.rate_buffers(buffers)
+    }
 
+    /// The rate control's settings: with every keyframe, and with any
+    /// picture where the bitrate changes.
+    fn rate_buffers(&self, buffers: &mut Vec<VABufferID>) -> Result<()> {
+        let d = &self.device;
+        let bits_per_second = self.bitrate_kbps * 1000;
         if self.rate_control != VA_RC_CQP {
             let rc = VAEncMiscParameterRateControl {
                 bits_per_second,
@@ -268,6 +278,8 @@ impl VaapiH264Encoder {
         let result = (|| -> Result<()> {
             if idr {
                 self.sequence_buffers(&mut buffers)?;
+            } else if self.new_bitrate {
+                self.rate_buffers(&mut buffers)?;
             }
             let mut pic: VAEncPictureParameterBufferH264 = zeroed();
             pic.CurrPic = VAPictureH264 { TopFieldOrderCnt: poc, BottomFieldOrderCnt: poc, ..picture(self.recon[current], frame_num, 0) };
@@ -321,6 +333,7 @@ impl VaapiH264Encoder {
             self.idr_pic_id = self.idr_pic_id.wrapping_add(1);
         }
         self.since_idr = Some(n);
+        self.new_bitrate = false;
         self.last = current;
         Ok(data)
     }
@@ -383,5 +396,11 @@ impl VideoEncoder for VaapiH264Encoder {
                 Err(e)
             }
         }
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) -> Result<()> {
+        self.bitrate_kbps = kbps.max(50);
+        self.new_bitrate = true;
+        Ok(())
     }
 }

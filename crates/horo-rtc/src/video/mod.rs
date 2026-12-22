@@ -205,6 +205,8 @@ pub trait VideoEncoder: Send {
     fn backend_name(&self) -> &'static str;
     fn size(&self) -> (u32, u32);
     fn encode(&mut self, frame: &Frame, at_ms: i64, keyframe: bool) -> Result<Vec<Encoded>>;
+    /// Aim for `kbps` from the next picture on, without a keyframe.
+    fn set_bitrate(&mut self, kbps: u32) -> Result<()>;
     fn is_hardware(&self) -> bool;
 }
 
@@ -424,6 +426,52 @@ mod tests {
         let original = card(w, h, 9 * 4);
         let error: f64 = last.y().iter().zip(original.y()).map(|(a, b)| (f64::from(*a) - f64::from(*b)).abs()).sum::<f64>() / f64::from(w * h);
         assert!(error < 6., "mean luma error {error}");
+    }
+
+    /// Busy enough that an encoder spends all it's given.
+    fn noise(width: u32, height: u32, seed: u32) -> Frame {
+        let mut frame = Frame::black(width, height);
+        let mut state = seed.wrapping_mul(2_654_435_761) | 1;
+        for (i, y) in frame.data[..(width * height) as usize].iter_mut().enumerate() {
+            if i % 8 == 0 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+            }
+            *y = (state >> 24) as u8 / 2 + 64;
+        }
+        frame
+    }
+
+    /// Every encoder here follows a bitrate changed mid-stream, both ways,
+    /// without a keyframe of its own accord.
+    #[test]
+    fn encoders_follow_a_changed_bitrate() {
+        let mut codecs = vec![VideoCodec::Vp8];
+        if hardware_h264_available() {
+            codecs.push(VideoCodec::H264);
+        }
+        for codec in codecs {
+            let mut encoder = create_encoder(codec, 640, 360, 1500).unwrap();
+            let mut at = 0;
+            let mut rate = |encoder: &mut dyn VideoEncoder, kbps| {
+                encoder.set_bitrate(kbps).unwrap();
+                let mut bytes = 0;
+                for i in 0..90 {
+                    let packets = encoder.encode(&noise(640, 360, at / 3), i64::from(at) * 33, at == 0).unwrap();
+                    assert!(at == 0 || at % 90 == 0 || packets.iter().all(|p| !p.keyframe), "{codec}: a keyframe at {at}");
+                    // The first second is for getting there.
+                    if i >= 30 {
+                        bytes += packets.iter().map(|p| p.data.len()).sum::<usize>();
+                    }
+                    at += 1;
+                }
+                bytes * 8 / 1000 / 2
+            };
+            let (high, low, again) = (rate(&mut *encoder, 1500), rate(&mut *encoder, 400), rate(&mut *encoder, 1500));
+            eprintln!("{codec} via {}: 1500 → {high}, 400 → {low}, 1500 → {again} kbps", encoder.backend_name());
+            assert!(low < high / 2 && low < again / 2, "{codec}: {high}, {low}, {again} kbps");
+        }
     }
 
     #[test]

@@ -194,8 +194,11 @@ fn section_encoders(call: &ActiveCallDebug, palette: &Palette) -> gpui::Div {
                         .text_size(text(11.5))
                         .text_color(palette.text_secondary)
                         .child(format!(
-                            "negotiated {} · target {} kbps · ≤{} fps",
-                            feed.negotiated_codec, feed.profile.target_bitrate_kbps, feed.profile.max_fps
+                            "negotiated {} · target {} kbps · ≤{} fps · upload ~{}",
+                            feed.negotiated_codec,
+                            feed.profile.target_bitrate_kbps,
+                            feed.profile.max_fps,
+                            feed.upload_kbps.map_or("unknown".to_owned(), |kbps| format!("{kbps} kbps"))
                         )),
                 ),
         );

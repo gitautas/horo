@@ -675,3 +675,100 @@ async fn a_screen_nobody_opened_reaches_a_late_joiner() {
         joined.call.leave().await;
     }
 }
+
+/// A 720p picture as a camera might see it, a textured scene panning past
+/// something that flickers, with `tick` written into its top rows, 16 blocks of a
+/// bit each, to tell how late it's seen.
+fn stamped(tick: u16) -> horo_rtc::video::Frame {
+    let (w, h) = (1280u32, 720u32);
+    let mut frame = horo_rtc::video::Frame::black(w, h);
+    let shift = u32::from(tick);
+    for row in 0..h {
+        for col in 0..w {
+            frame.data[(row * w + col) as usize] = if row < 80 {
+                if tick >> (col / 80) & 1 == 1 { 235 } else { 16 }
+            } else {
+                let noise = |x: u32, y: u32| (x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77)).wrapping_mul(0xC2B2_AE3D) >> 26;
+                let flicker = if row > 480 && col > 900 { noise(col / 4 + shift * 7, row / 4) } else { 0 };
+                (64 + noise((col + shift) / 8, row / 8) + flicker) as u8
+            };
+        }
+    }
+    frame
+}
+
+fn stamp(frame: &horo_rtc::video::Frame) -> u16 {
+    let block = frame.width / 16;
+    (0..16).filter(|i| frame.data[(block / 2 * frame.width + i * block + block / 2) as usize] > 128).fold(0, |tick, i| tick | 1 << i)
+}
+
+/// Alice's upload narrows mid-call to less than her camera takes, and opens
+/// up again: what she sends has to fit, so Bob keeps a live picture and her
+/// voice, and the whole picture has to come back after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrow_upload_gets_a_smaller_picture_not_a_late_one() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let Some(url) = server() else { return };
+    #[cfg(feature = "cli")]
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
+    let room = format!("narrow-{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let kbps = Arc::new(AtomicU32::new(8000));
+    let bottleneck = kbps.clone();
+    let network: Network = Arc::new(move |name, _| PeerConfig {
+        host_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        ice_tcp: false,
+        bottleneck: name.ends_with("/pub").then(|| bottleneck.clone()),
+        ..PeerConfig::default_for(name)
+    });
+    let mut bob = Call::connect(&url, &token("bob", &room), options()).await.expect("bob joins");
+    let mut alice = Call::connect(&url, &token("alice", &room), CallOptions { network, ..Default::default() }).await.expect("alice joins");
+    alice.call.set_camera(true);
+    let (narrow, wide, end) = (8.0, 23.0, 50.0);
+    // By second: pictures seen, their greatest height and worst delay (ms),
+    // what Alice sent (kbit/s) and her estimate.
+    let mut seconds = vec![(0u32, 0u32, 0u32, 0u32, 0u32); end as usize];
+    let (mut tick, mut last) = (0u16, 0);
+    let (levels, alice_events, bob_events) = run_call_with_camera(
+        &mut alice,
+        &mut bob,
+        end,
+        f64::MAX,
+        |_, _| {},
+        |now, alice, bob| {
+            kbps.store(if (narrow..wide).contains(&now) { 700 } else { 8000 }, Ordering::Relaxed);
+            tick += 1;
+            if tick.is_multiple_of(2) {
+                alice.camera.push(&stamped(tick));
+            }
+            let second = &mut seconds[(now as usize).min(end as usize - 1)];
+            if let Some(p) = bob.screens.get("alice")
+                && p.seq != last
+            {
+                last = p.seq;
+                second.0 += 1;
+                second.1 = second.1.max(p.frame.height);
+                second.2 = second.2.max(u32::from(tick.saturating_sub(stamp(&p.frame))) * 20);
+            }
+            let stats = alice.camera.stats();
+            second.3 = stats.layers.iter().map(|l| l.actual_bitrate_kbps).sum();
+            second.4 = stats.upload_kbps.unwrap_or(0);
+        },
+    )
+    .await;
+    report("narrow upload", &levels, &alice_events, &bob_events);
+    for (s, (seen, height, late, sent, upload)) in seconds.iter().enumerate() {
+        eprintln!("  {s:>2}s: {seen:>2} pictures of {height}p, up to {late} ms late; sent {sent} of an estimated {upload} kbps");
+    }
+    let within = |from: f64, to: f64| &seconds[from as usize..to as usize];
+    // A few seconds to notice, then steady.
+    let settled = within(narrow + 5.0, wide);
+    assert!(settled.iter().all(|s| s.3 < 750), "alice sends more than fits");
+    assert!(settled.iter().filter(|s| s.0 >= 8).count() + 2 >= settled.len(), "bob's picture of alice stutters");
+    assert!(settled.iter().filter(|s| s.2 < 1000).count() + 2 >= settled.len(), "bob's picture of alice is late");
+    let voice = &levels[((narrow + 5.0) * 10.0) as usize..(wide * 10.0) as usize];
+    let heard = voice.iter().filter(|&&l| l > 0.12).count();
+    assert!(heard * 100 >= voice.len() * 90, "alice's voice broke up: {heard} of {}", voice.len());
+    assert!(within(end - 4.0, end).iter().all(|s| s.1 == 720), "the whole picture never came back");
+    alice.call.leave().await;
+    bob.call.leave().await;
+}

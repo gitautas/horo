@@ -303,6 +303,14 @@ impl VideoEncoder for MfH264Encoder {
         }
         Ok(out)
     }
+
+    fn set_bitrate(&mut self, kbps: u32) -> Result<()> {
+        // An encoder without the codec API keeps the rate it was made with.
+        if let Some(api) = &self.codec_api {
+            unsafe { set_codec_u32(api, &CODECAPI_AVEncCommonMeanBitRate, kbps.saturating_mul(1000)) };
+        }
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------

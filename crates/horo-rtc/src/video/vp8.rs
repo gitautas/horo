@@ -110,6 +110,7 @@ impl Drop for Vp8Decoder {
 /// A VP8 encoder for one outgoing track.
 pub struct Vp8Encoder {
     ctx: Box<ffi::vpx_codec_ctx_t>,
+    cfg: ffi::vpx_codec_enc_cfg_t,
     width: u32,
     height: u32,
 }
@@ -144,6 +145,11 @@ impl Vp8Encoder {
             cfg.rc_min_quantizer = 4;
             cfg.rc_max_quantizer = 56;
             cfg.rc_dropframe_thresh = 25;
+            // How far the rate may stray, in milliseconds of it: libvpx's own
+            // six seconds would overrun a slow upload for as long.
+            cfg.rc_buf_sz = 1000;
+            cfg.rc_buf_initial_sz = 500;
+            cfg.rc_buf_optimal_sz = 600;
             // `kf_max_dist` is in frames (not milliseconds): 90 frames ≈ 3s at 30fps.
             cfg.kf_max_dist = 90;
             let code = ffi::vpx_codec_enc_init_ver(&mut *ctx, iface, &cfg, 0, ffi::VPX_ENCODER_ABI_VERSION as i32);
@@ -151,8 +157,12 @@ impl Vp8Encoder {
             // Faster than the default, as real-time video wants.
             let code = ffi::vpx_codec_control_(&mut *ctx, ffi::vp8e_enc_control_id_VP8E_SET_CPUUSED as i32, -6i32);
             check("speed", &ctx, code)?;
+            // A keyframe at most nine pictures' worth (as WebRTC: half the
+            // optimal buffer), so one doesn't clog the upload.
+            let code = ffi::vpx_codec_control_(&mut *ctx, ffi::vp8e_enc_control_id_VP8E_SET_MAX_INTRA_BITRATE_PCT as i32, 900u32);
+            check("keyframe size", &ctx, code)?;
+            Ok(Vp8Encoder { ctx, cfg, width, height })
         }
-        Ok(Vp8Encoder { ctx, width, height })
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -209,6 +219,13 @@ impl VideoEncoder for Vp8Encoder {
 
     fn encode(&mut self, frame: &Frame, at_ms: i64, keyframe: bool) -> Result<Vec<Encoded>> {
         Vp8Encoder::encode(self, frame, at_ms, keyframe)
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) -> Result<()> {
+        self.cfg.rc_target_bitrate = kbps;
+        // SAFETY: the context `new` made, with the config it was made from.
+        let code = unsafe { ffi::vpx_codec_enc_config_set(&mut *self.ctx, &self.cfg) };
+        check("bitrate", &self.ctx, code)
     }
 
     fn is_hardware(&self) -> bool {

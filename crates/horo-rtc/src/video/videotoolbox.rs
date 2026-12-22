@@ -98,6 +98,7 @@ unsafe extern "C" {
     static kCFBooleanFalse: CFBooleanRef;
     static kCFTypeDictionaryKeyCallBacks: c_void;
     static kCFTypeDictionaryValueCallBacks: c_void;
+    static kCFTypeArrayCallBacks: c_void;
 
     fn CFRelease(cf: CFTypeRef);
     fn CFNumberCreate(allocator: CFAllocatorRef, the_type: isize, value_ptr: *const c_void) -> CFNumberRef;
@@ -109,6 +110,7 @@ unsafe extern "C" {
     ) -> CFMutableDictionaryRef;
     fn CFDictionarySetValue(the_dict: CFMutableDictionaryRef, key: *const c_void, value: *const c_void);
     fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+    fn CFArrayCreate(allocator: *const c_void, values: *const CFTypeRef, count: isize, callbacks: *const c_void) -> CFArrayRef;
     fn CFArrayGetCount(the_array: CFArrayRef) -> isize;
     fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: isize) -> *const c_void;
 
@@ -197,6 +199,7 @@ unsafe extern "C" {
     static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
     static kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel: CFStringRef;
     static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
+    static kVTCompressionPropertyKey_DataRateLimits: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
     static kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: CFStringRef;
     static kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: CFStringRef;
@@ -421,6 +424,25 @@ extern "C" fn encode_callback(
     }
 }
 
+/// The average to aim for, and a hard cap of half as much again over any
+/// second (the average alone lets a busy picture run far over).
+unsafe fn set_bitrate(session: VTCompressionSessionRef, kbps: u32) -> Result<()> {
+    let bits = kbps.saturating_mul(1000).min(i32::MAX as u32) as i32;
+    unsafe {
+        let average = cf_number_i32(bits);
+        let _average_guard = CfGuard(average.cast());
+        check("set bitrate", VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, average.cast()))?;
+        let bytes = cf_number_i32(bits / 8 / 2 * 3);
+        let _bytes_guard = CfGuard(bytes.cast());
+        let second = cf_number_f64(1.0);
+        let _second_guard = CfGuard(second.cast());
+        let values: [CFTypeRef; 2] = [bytes.cast(), second.cast()];
+        let limits = CFArrayCreate(ptr::null(), values.as_ptr(), 2, ptr::addr_of!(kCFTypeArrayCallBacks).cast());
+        let _limits_guard = CfGuard(limits.cast());
+        check("cap bitrate", VTSessionSetProperty(session, kVTCompressionPropertyKey_DataRateLimits, limits.cast()))
+    }
+}
+
 /// Hardware H.264 encoder backed by `VTCompressionSession`.
 pub struct VtH264Encoder {
     session: VTCompressionSessionRef,
@@ -471,9 +493,7 @@ impl VtH264Encoder {
             let _ = set_bool_prop(session, kVTCompressionPropertyKey_AllowFrameReordering, false);
             let _ = VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedBaseline_AutoLevel);
 
-            let bps = cf_number_i32((bitrate_kbps.saturating_mul(1000)).min(i32::MAX as u32) as i32);
-            let _bps_guard = CfGuard(bps.cast());
-            let _ = VTSessionSetProperty(session, kVTCompressionPropertyKey_AverageBitRate, bps.cast());
+            let _ = set_bitrate(session, bitrate_kbps);
 
             let kf_interval = cf_number_i32(90);
             let _kf_guard = CfGuard(kf_interval.cast());
@@ -567,6 +587,11 @@ impl VideoEncoder for VtH264Encoder {
 
         let packets = self.output.packets.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default();
         Ok(packets)
+    }
+
+    fn set_bitrate(&mut self, kbps: u32) -> Result<()> {
+        // SAFETY: the session is live until drop.
+        unsafe { set_bitrate(self.session, kbps) }
     }
 }
 
