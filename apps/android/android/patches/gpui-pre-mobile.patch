@@ -4,6 +4,47 @@ methods that changed between the two (platform_info, display-change
 callbacks, refresh_interval, AtlasKey by value, optional GPU specs, frame
 request timestamps).
 
+Also:
+- PlatformWindow::insets and on_insets_changed, which 0.1.0 leaves at zero:
+  GpuiInputActivity reports the system bars and the keyboard to nativeInsets.
+- The keyboard's enter key as an Enter key press (nativeIme kind 5), so forms
+  submit; 0.1.0 inserts a line break, which one-line fields drop.
+- A full redraw when Android hands over a new surface (coming back to the app):
+  0.1.0 waits for something to change, and the window stays black until then.
+- Characters typed on a hardware keyboard reach the focused field: 0.1.0 only
+  dispatches the key.
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 2dc1d26..2c7d6d0 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -117,7 +117,7 @@ version = "1"
+ version = "0.3"
+ 
+ [dependencies.gpui]
+-version = "=0.3.5"
++version = "=0.3.12"
+ default-features = false
+ package = "gpui-pre"
+ 
+@@ -144,7 +144,7 @@ features = ["native-activity"]
+ version = "0.15"
+ 
+ [target.'cfg(target_os = "android")'.dependencies.gpui_wgpu]
+-version = "=0.3.5"
++version = "=0.3.12"
+ package = "gpui-pre-wgpu"
+ 
+ [target.'cfg(target_os = "android")'.dependencies.jni]
+@@ -190,7 +190,7 @@ version = "0.14.1-zed"
+ package = "zed-font-kit"
+ 
+ [target.'cfg(target_os = "ios")'.dependencies.gpui_wgpu]
+-version = "=0.3.5"
++version = "=0.3.12"
+ features = ["font-kit"]
+ package = "gpui-pre-wgpu"
+ 
 diff --git a/src/android/display.rs b/src/android/display.rs
 index 9a227a1..14fd378 100644
 --- a/src/android/display.rs
@@ -20,6 +61,60 @@ index 9a227a1..14fd378 100644
      fn id(&self) -> DisplayId {
          // Truncate the u64 id to u32 — on Android the pointer-derived id
          // fits in 32 bits for the lower half, and DisplayId only stores u32.
+diff --git a/src/android/jni.rs b/src/android/jni.rs
+index 77c1d20..a58e0be 100644
+--- a/src/android/jni.rs
++++ b/src/android/jni.rs
+@@ -691,6 +691,15 @@ pub fn run_event_loop(app: &AndroidApp) {
+             }
+         }
+ 
++        // The system bars and the keyboard, as the activity last reported them.
++        // Kept until there is a window to tell.
++        if let Some(win) = PLATFORM.get().and_then(|p| p.primary_window()) {
++            let reported = REPORTED_INSETS.lock().unwrap().take();
++            if let Some((bars, keyboard)) = reported {
++                win.set_insets(bars, keyboard);
++            }
++        }
++
+         // 4. ConfigChanged
+         if CONFIG_CHANGED_PENDING.swap(false, Ordering::Relaxed) {
+             log::debug!("deferred: ConfigChanged");
+@@ -1299,6 +1308,33 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeIme(
+     });
+ }
+ 
++/// The latest insets from the activity, in device pixels: the system bars and
++/// cutouts, and the keyboard's height. Taken by the event loop.
++static REPORTED_INSETS: std::sync::Mutex<Option<(super::SafeAreaInsets, f32)>> = std::sync::Mutex::new(None);
++
++/// Receive the window's insets on the UI thread, without touching GPUI there.
++///
++/// # Safety
++/// Called by JNI.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeInsets(
++    _env: *mut c_void,
++    _class: *mut c_void,
++    left: i32,
++    top: i32,
++    right: i32,
++    bottom: i32,
++    keyboard: i32,
++) {
++    let bars = super::SafeAreaInsets {
++        top: top as f32,
++        bottom: bottom as f32,
++        left: left as f32,
++        right: right as f32,
++    };
++    *REPORTED_INSETS.lock().unwrap() = Some((bars, keyboard as f32));
++}
++
+ // ── tests ─────────────────────────────────────────────────────────────────────
+ 
+ // ── JNI export for GpuiActivity splash screen ────────────────────────────────
 diff --git a/src/android/platform.rs b/src/android/platform.rs
 index 1015a01..e4c9731 100644
 --- a/src/android/platform.rs
@@ -48,11 +143,183 @@ index 1015a01..e4c9731 100644
      fn background_executor(&self) -> BackgroundExecutor {
          <AndroidPlatform as Platform>::background_executor(&self.0)
      }
+diff --git a/src/android/text_input.rs b/src/android/text_input.rs
+index 756928d..33f88d7 100644
+--- a/src/android/text_input.rs
++++ b/src/android/text_input.rs
+@@ -59,6 +59,19 @@ pub(super) fn drain(
+             }));
+             continue;
+         }
++        if event.kind == 5 {
++            finish_composition(slot);
++            input(PlatformInput::KeyDown(KeyDownEvent {
++                keystroke: Keystroke {
++                    key: "enter".into(),
++                    key_char: None,
++                    modifiers: Modifiers::default(),
++                },
++                is_held: false,
++                prefer_character_input: false,
++            }));
++            continue;
++        }
+         // No RefCell borrow spans a GPUI update (which may replace the handler).
+         let Some(mut handler) = slot.borrow_mut().take() else {
+             forward_legacy_text(event.kind, &event.text, event.start, |text| {
 diff --git a/src/android/window.rs b/src/android/window.rs
-index b164612..124a024 100644
+index b164612..16b11d5 100644
 --- a/src/android/window.rs
 +++ b/src/android/window.rs
-@@ -923,7 +923,7 @@ impl AndroidWindow {
+@@ -200,6 +200,9 @@ pub type CloseCallback = Box<dyn FnOnce() + Send + 'static>;
+ /// Called when the window appearance (light/dark) changes.
+ pub type AppearanceCallback = Box<dyn FnMut(WindowAppearance) + Send + 'static>;
+ 
++/// Called when the system bars or the keyboard cover a different area.
++pub type InsetsCallback = Box<dyn FnMut(gpui::WindowInsets) + Send + 'static>;
++
+ // ── appearance ────────────────────────────────────────────────────────────────
+ 
+ /// Light / dark / high-contrast appearance of the window.
+@@ -219,7 +222,7 @@ pub enum WindowAppearance {
+ /// These represent the areas of the screen occupied by system UI elements
+ /// (status bar, navigation bar, camera notch, etc.) that the app content
+ /// should avoid drawing into — or at least pad/account for.
+-#[derive(Debug, Clone, Copy, Default)]
++#[derive(Debug, Clone, Copy, Default, PartialEq)]
+ pub struct SafeAreaInsets {
+     /// Top inset in device pixels (status bar / camera notch).
+     pub top: f32,
+@@ -268,6 +271,17 @@ struct WindowState {
+     /// and the bottom inset accounts for the navigation bar / gesture area.
+     safe_area_insets: SafeAreaInsets,
+ 
++    /// How much of the window's bottom the keyboard covers, in device pixels.
++    keyboard_inset: f32,
++
++    /// Whether the activity reports insets (`set_insets`). They're exact, so
++    /// the content rect no longer counts.
++    insets_reported: bool,
++
++    /// A new surface has nothing on it, and gpui only draws what changed: the
++    /// next frame has to draw everything, or the window stays black.
++    needs_redraw: bool,
++
+     /// Current appearance.
+     appearance: WindowAppearance,
+ 
+@@ -286,6 +300,7 @@ struct WindowState {
+     appearance_callback: Option<AppearanceCallback>,
+     active_status_callback: Option<ActiveStatusCallback>,
+     visibility_callback: Option<VisibilityCallback>,
++    insets_callback: Option<InsetsCallback>,
+ }
+ 
+ // SAFETY: `WindowState` is only ever accessed while holding the
+@@ -370,6 +385,9 @@ impl AndroidWindow {
+             height,
+             scale_factor,
+             safe_area_insets: SafeAreaInsets::default(),
++            keyboard_inset: 0.0,
++            insets_reported: false,
++            needs_redraw: false,
+             appearance: WindowAppearance::Light,
+             is_active: true,
+             transparent,
+@@ -381,6 +399,7 @@ impl AndroidWindow {
+             appearance_callback: None,
+             active_status_callback: None,
+             visibility_callback: None,
++            insets_callback: None,
+         }));
+ 
+         Ok(Arc::new(Self {
+@@ -402,6 +421,9 @@ impl AndroidWindow {
+             height,
+             scale_factor,
+             safe_area_insets: SafeAreaInsets::default(),
++            keyboard_inset: 0.0,
++            insets_reported: false,
++            needs_redraw: false,
+             appearance: WindowAppearance::Light,
+             is_active: false,
+             transparent: false,
+@@ -413,6 +435,7 @@ impl AndroidWindow {
+             appearance_callback: None,
+             active_status_callback: None,
+             visibility_callback: None,
++            insets_callback: None,
+         }));
+ 
+         Arc::new(Self {
+@@ -484,6 +507,7 @@ impl AndroidWindow {
+         state.native_window = Some(native_window);
+         state.width = width;
+         state.height = height;
++        state.needs_redraw = true;
+         state.is_active = true;
+         self.active
+             .store(true, std::sync::atomic::Ordering::Relaxed);
+@@ -888,6 +912,9 @@ impl AndroidWindow {
+         content_bottom: i32,
+     ) {
+         let mut state = self.state.lock();
++        if state.insets_reported {
++            return;
++        }
+         let insets = SafeAreaInsets {
+             top: content_top as f32,
+             bottom: (state.height - content_bottom).max(0) as f32,
+@@ -904,6 +931,48 @@ impl AndroidWindow {
+         state.safe_area_insets = insets;
+     }
+ 
++    /// Set the insets the activity reports, in device pixels: the system bars
++    /// and cutouts, and the keyboard's height from the window's bottom.
++    pub fn set_insets(&self, bars: SafeAreaInsets, keyboard: f32) {
++        // Take the callback out: it calls back into the window, which locks.
++        let cb = {
++            let mut state = self.state.lock();
++            state.insets_reported = true;
++            if state.safe_area_insets == bars && state.keyboard_inset == keyboard {
++                return;
++            }
++            state.safe_area_insets = bars;
++            state.keyboard_inset = keyboard;
++            state.insets_callback.take()
++        };
++        if let Some(mut cb) = cb {
++            cb(self.window_insets());
++            let mut state = self.state.lock();
++            if state.insets_callback.is_none() {
++                state.insets_callback = Some(cb);
++            }
++        }
++    }
++
++    /// The insets as gpui wants them, in logical pixels.
++    pub fn window_insets(&self) -> gpui::WindowInsets {
++        let state = self.state.lock();
++        let safe = state.safe_area_insets.to_logical(state.scale_factor);
++        gpui::WindowInsets {
++            safe_area: gpui::Edges {
++                top: gpui::px(safe.top),
++                right: gpui::px(safe.right),
++                bottom: gpui::px(safe.bottom),
++                left: gpui::px(safe.left),
++            },
++            ime: gpui::Edges {
++                bottom: gpui::px(state.keyboard_inset / state.scale_factor),
++                ..Default::default()
++            },
++            ..Default::default()
++        }
++    }
++
+     // ── state queries ─────────────────────────────────────────────────────────
+ 
+     /// Whether the window currently has an active wgpu surface.
+@@ -923,7 +992,7 @@ impl AndroidWindow {
      /// Returns GPU specs from the renderer, if available.
      pub fn gpu_specs(&self) -> Option<GpuSpecs> {
          let state = self.state.lock();
@@ -61,7 +328,7 @@ index b164612..124a024 100644
      }
  
      /// Whether the window is currently active / visible.
-@@ -1132,6 +1132,7 @@ impl HasDisplayHandle for AndroidPlatformWindow {
+@@ -1132,6 +1201,7 @@ impl HasDisplayHandle for AndroidPlatformWindow {
  }
  
  impl PlatformWindow for AndroidPlatformWindow {
@@ -69,15 +336,83 @@ index b164612..124a024 100644
      fn bounds(&self) -> gpui::Bounds<gpui::Pixels> {
          let state = self.window.state.lock();
          let w = state.width as f32 / state.scale_factor;
-@@ -1303,6 +1304,7 @@ impl PlatformWindow for AndroidPlatformWindow {
+@@ -1292,8 +1362,12 @@ impl PlatformWindow for AndroidPlatformWindow {
+         let send_callback: Box<dyn FnMut(RequestFrameOptions) + Send> =
+             unsafe { std::mem::transmute(callback) };
+         let send_callback = Mutex::new(send_callback);
++        let window = Arc::downgrade(&self.window);
+ 
+         self.window.on_request_frame(move || {
++            let new_surface = window
++                .upgrade()
++                .is_some_and(|window| std::mem::take(&mut window.state.lock().needs_redraw));
+             // Check if text input arrived since last frame — if so, force a
+             // render so drain_pending_text() runs and the UI updates.
+             let text_dirty =
+@@ -1302,7 +1376,8 @@ impl PlatformWindow for AndroidPlatformWindow {
+             let mut cb = send_callback.lock();
              cb(RequestFrameOptions {
                  require_presentation: false,
-                 force_render: text_dirty,
+-                force_render: text_dirty,
++                force_render: text_dirty || new_surface,
 +                ..Default::default()
              });
          });
      }
-@@ -1698,14 +1700,14 @@ impl FallbackAtlas {
+@@ -1319,7 +1394,34 @@ impl PlatformWindow for AndroidPlatformWindow {
+                     super::text_input::drain(&input_handler, &mut callback);
+                     super::text_input::finish_composition(&input_handler);
+                 }
+-                callback(event)
++                // A key that types something, from a hardware keyboard: gpui
++                // leaves inserting it to the platform when nothing took the key.
++                let typed = match &event {
++                    gpui::PlatformInput::KeyDown(key)
++                        if key.prefer_character_input
++                            && !key.keystroke.modifiers.control
++                            && !key.keystroke.modifiers.platform =>
++                    {
++                        key.keystroke
++                            .key_char
++                            .clone()
++                            .filter(|text| !text.contains(char::is_control))
++                    }
++                    _ => None,
++                };
++                let result = callback(event);
++                if let Some(text) = typed.filter(|_| result.propagate && !result.default_prevented) {
++                    // No RefCell borrow spans the update, as in text_input::drain.
++                    let handler = input_handler.borrow_mut().take();
++                    if let Some(mut handler) = handler {
++                        handler.replace_text_in_range(None, &text);
++                        let mut current = input_handler.borrow_mut();
++                        if current.is_none() {
++                            *current = Some(handler);
++                        }
++                    }
++                }
++                result
+             },
+         );
+         // Bridge AndroidWindow touch/key callbacks → gpui::PlatformInput.
+@@ -1484,6 +1586,16 @@ impl PlatformWindow for AndroidPlatformWindow {
+         });
+     }
+ 
++    fn insets(&self) -> gpui::WindowInsets {
++        self.window.window_insets()
++    }
++
++    fn on_insets_changed(&self, callback: Box<dyn FnMut(gpui::WindowInsets)>) {
++        // Only ever called on the main thread, as for on_resize.
++        let send_callback: InsetsCallback = unsafe { std::mem::transmute(callback) };
++        self.window.state.lock().insets_callback = Some(send_callback);
++    }
++
+     fn on_moved(&self, _callback: Box<dyn FnMut()>) {
+         // Android windows don't move — they're always fullscreen.
+     }
+@@ -1698,14 +1810,14 @@ impl FallbackAtlas {
  impl PlatformAtlas for FallbackAtlas {
      fn get_or_insert_with<'a>(
          &self,
@@ -93,33 +428,4 @@ index b164612..124a024 100644
 +        if let Some(tile) = state.tiles.get(&key) {
              return Ok(Some(tile.clone()));
          }
- 
---- a/Cargo.toml
-+++ b/Cargo.toml
-@@ -117,7 +117,7 @@
- version = "0.3"
- 
- [dependencies.gpui]
--version = "=0.3.5"
-+version = "=0.3.12"
- default-features = false
- package = "gpui-pre"
- 
-@@ -144,7 +144,7 @@
- version = "0.15"
- 
- [target.'cfg(target_os = "android")'.dependencies.gpui_wgpu]
--version = "=0.3.5"
-+version = "=0.3.12"
- package = "gpui-pre-wgpu"
- 
- [target.'cfg(target_os = "android")'.dependencies.jni]
-@@ -190,7 +190,7 @@
- package = "zed-font-kit"
- 
- [target.'cfg(target_os = "ios")'.dependencies.gpui_wgpu]
--version = "=0.3.5"
-+version = "=0.3.12"
- features = ["font-kit"]
- package = "gpui-pre-wgpu"
  

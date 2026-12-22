@@ -1,23 +1,33 @@
 // From gpui-mobile's example app (github.com/longbridge/gpui-mobile, commit e65684f,
 // the one gpui-pre-mobile 0.1.0 was published from). Apache-2.0 / GPL-3.0+ / AGPL-3.0+.
 // The Rust side (gpui-pre-mobile's android::jni) calls into it by these names.
+// horo's additions: watchInsets, which reports the system bars and the keyboard,
+// enter as a key press (nativeIme kind 5) rather than a line break, and
+// characters the keyboard sends as key presses.
 package dev.gpui.mobile;
 
 import android.app.NativeActivity;
 import android.content.pm.PackageManager;
+import android.graphics.Insets;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
 import android.text.TextWatcher;
 import android.view.KeyEvent;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.WindowInsetsAnimation;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputConnectionWrapper;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
+
+import java.util.List;
 
 /** NativeActivity with a UI-thread InputConnection for multistage IMEs. */
 public class GpuiInputActivity extends NativeActivity {
@@ -33,6 +43,74 @@ public class GpuiInputActivity extends NativeActivity {
             throw new IllegalStateException(error);
         }
         super.onCreate(state);
+        watchInsets();
+    }
+
+    /**
+     * Tell Rust how much of the window the system bars and the keyboard cover.
+     * The window always spans the whole screen (from Android 15 there's no
+     * choice), so nothing resizes when the keyboard opens: gpui pads instead.
+     */
+    private void watchInsets() {
+        View decor = getWindow().getDecorView();
+        if (Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            KeyboardAnimation animation = new KeyboardAnimation(decor);
+            decor.setWindowInsetsAnimationCallback(animation);
+            decor.setOnApplyWindowInsetsListener((view, insets) -> {
+                // During the animation this is already where it will end.
+                if (!animation.running) reportInsets(insets);
+                return view.onApplyWindowInsets(insets);
+            });
+        } else {
+            decor.setOnApplyWindowInsetsListener((view, insets) -> {
+                reportInsetsBefore30(insets);
+                return view.onApplyWindowInsets(insets);
+            });
+        }
+        decor.requestApplyInsets();
+    }
+
+    private static void reportInsets(WindowInsets insets) {
+        Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+        int keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom;
+        nativeInsets(bars.left, bars.top, bars.right, bars.bottom, keyboard);
+    }
+
+    /** The bottom inset covers both the navigation bar and the keyboard. */
+    @SuppressWarnings("deprecation")
+    private static void reportInsetsBefore30(WindowInsets insets) {
+        int bottom = insets.getSystemWindowInsetBottom();
+        int bar = Math.min(bottom, insets.getStableInsetBottom());
+        nativeInsets(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                insets.getSystemWindowInsetRight(), bar, bottom > bar ? bottom : 0);
+    }
+
+    /** Follows the keyboard as it slides. Its own class: it needs Android 11. */
+    private static final class KeyboardAnimation extends WindowInsetsAnimation.Callback {
+        private final View decor;
+        boolean running;
+
+        KeyboardAnimation(View decor) {
+            super(DISPATCH_MODE_CONTINUE_ON_SUBTREE);
+            this.decor = decor;
+        }
+
+        @Override public void onPrepare(WindowInsetsAnimation animation) {
+            if ((animation.getTypeMask() & WindowInsets.Type.ime()) != 0) running = true;
+        }
+
+        @Override public WindowInsets onProgress(WindowInsets insets, List<WindowInsetsAnimation> animations) {
+            if (running) reportInsets(insets);
+            return insets;
+        }
+
+        @Override public void onEnd(WindowInsetsAnimation animation) {
+            if ((animation.getTypeMask() & WindowInsets.Type.ime()) == 0) return;
+            running = false;
+            WindowInsets insets = decor.getRootWindowInsets();
+            if (insets != null) reportInsets(insets);
+        }
     }
 
     public void gpuiShowKeyboard(int keyboardType, long session) {
@@ -54,6 +132,8 @@ public class GpuiInputActivity extends NativeActivity {
             }
             input.setInputType(type);
             input.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+            input.setFocusable(true);
+            input.setFocusableInTouchMode(true);
             input.requestFocus();
             InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
             imm.restartInput(input);
@@ -67,7 +147,9 @@ public class GpuiInputActivity extends NativeActivity {
             input.reset(session);
             InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
             imm.hideSoftInputFromWindow(input.getWindowToken(), 0);
-            input.clearFocus();
+            // No field to type into: not focusable either, or Android gives it
+            // focus again and brings the keyboard back on returning to the app.
+            input.setFocusable(false);
         });
     }
 
@@ -83,6 +165,8 @@ public class GpuiInputActivity extends NativeActivity {
         private long session;
         private int depth;
         private boolean marked;
+        /** Enter was pressed: tell Rust once the text before it has gone. */
+        private boolean enter;
 
         InputProxy() {
             super(GpuiInputActivity.this);
@@ -102,6 +186,12 @@ public class GpuiInputActivity extends NativeActivity {
                 nativeIme(session, 3, "", 1, 0);
                 return true;
             }
+            if (code == KeyEvent.KEYCODE_ENTER && !event.isShiftPressed()) {
+                depth++;
+                enter = true;
+                endEdit();
+                return true;
+            }
             return super.onKeyDown(code, event);
         }
 
@@ -109,6 +199,7 @@ public class GpuiInputActivity extends NativeActivity {
             depth++;
             getText().clear();
             marked = false;
+            enter = false;
             session = nextSession;
             depth = 0;
         }
@@ -127,6 +218,10 @@ public class GpuiInputActivity extends NativeActivity {
                     text.clear();
                     depth--;
                 }
+            }
+            if (enter) {
+                enter = false;
+                nativeIme(session, 5, "", 0, 0);
             }
         }
 
@@ -174,6 +269,13 @@ public class GpuiInputActivity extends NativeActivity {
                 @Override public boolean commitText(CharSequence text, int cursor) {
                     if (connectionSession != session) return false;
                     depth++;
+                    if ("\n".contentEquals(text)) {
+                        // The enter key. What it does is up to the field: a
+                        // form submits, plain multi-line text breaks the line.
+                        enter = true;
+                        try { return super.finishComposingText(); }
+                        finally { endEdit(); }
+                    }
                     try { return super.commitText(text, cursor); }
                     finally { endEdit(); }
                 }
@@ -213,6 +315,15 @@ public class GpuiInputActivity extends NativeActivity {
                         if (event.getAction() == KeyEvent.ACTION_DOWN) commitText("\n", 1);
                         return true;
                     }
+                    // Keyboards built on Android's own (FUTO, HeliBoard) send
+                    // digits as key presses. Keep them in order with the text.
+                    int character = event.getUnicodeChar();
+                    if (character >= ' ' && !event.isCtrlPressed() && !event.isMetaPressed()) {
+                        if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                            commitText(new String(Character.toChars(character)), 1);
+                        }
+                        return true;
+                    }
                     return super.sendKeyEvent(event);
                 }
                 @Override public boolean performEditorAction(int action) {
@@ -229,4 +340,5 @@ public class GpuiInputActivity extends NativeActivity {
     }
 
     private static native void nativeIme(long session, int kind, String text, int start, int end);
+    private static native void nativeInsets(int left, int top, int right, int bottom, int keyboard);
 }

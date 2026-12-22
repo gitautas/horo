@@ -19,6 +19,9 @@ pub struct AppView {
     rtc_debug_open: bool,
     rtc_debug_focus: FocusHandle,
     rtc_debug_refresh: Option<Task<()>>,
+    /// Whether the on-screen keyboard covered part of the last frame.
+    #[cfg(target_os = "android")]
+    keyboard_up: bool,
 }
 
 impl AppView {
@@ -52,7 +55,16 @@ impl AppView {
             }
         })
         .detach();
-        AppView { store, login: None, shell: None, rtc_debug_open: false, rtc_debug_focus, rtc_debug_refresh: None }
+        AppView {
+            store,
+            login: None,
+            shell: None,
+            rtc_debug_open: false,
+            rtc_debug_focus,
+            rtc_debug_refresh: None,
+            #[cfg(target_os = "android")]
+            keyboard_up: false,
+        }
     }
 
     fn set_rtc_debug(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -104,6 +116,16 @@ impl Render for AppView {
         let palette = cx.global::<Palette>().clone();
         // gpui-component sizes its widgets in rems: they zoom with the rest.
         window.set_rem_size(crate::theme::rem());
+        // Android's Back puts the keyboard away but leaves the field focused,
+        // and gpui only brings the keyboard up for a field that gains focus:
+        // tapping it again would do nothing. So the field loses it here.
+        #[cfg(target_os = "android")]
+        {
+            let keyboard_up = window.insets().ime.bottom > gpui::px(0.);
+            if std::mem::replace(&mut self.keyboard_up, keyboard_up) && !keyboard_up {
+                window.blur(cx);
+            }
+        }
         // Any touch of the window counts as being here, for presence.
         let root = v_flex()
             .size_full()
