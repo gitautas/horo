@@ -14,7 +14,12 @@
 
 ### On phones
 - **Swipe a message to the left** to reply to it.
-- **Picture viewer gestures**: swipe between pictures, pull one up or down to close it, and pinch to zoom.
+- **Picture viewer gestures**: swipe between pictures, and pull one up or down to close it. Pinch to zoom on Android; on iPhone and iPad, tap a picture to zoom in.
+
+### Calls
+- **Calls hold up on a slow connection**: when yours can't carry the full picture, you get a smaller live one and keep hearing people, instead of a frozen picture and broken-up voice. Your own camera is sent at a size your connection can carry too. Full size comes back by itself once there's room.
+- **Lighter video calls**: horo only receives the video you're looking at, at the size it's shown, which saves data and processing in larger calls.
+- **Less lag on busy computers**: when yours can't keep up with incoming video, horo skips ahead to the present instead of falling further behind.
 
 ### Everywhere
 - **Link previews in encrypted rooms**: YouTube, SoundCloud, Spotify, Vimeo, TikTok and Reddit links now show a card there too. Only those sites are asked, never the page a sender picked, and other links still wait for the setting in **Settings**. Turning link previews off turns these off as well.
@@ -70,10 +75,10 @@ the tool refreshes it (AltStore and SideStore do this in the background).
 
 ### Android — `_android_arm64.apk` (Android 8+, 64-bit ARM phones)
 
-An early test build: it hasn't been tried on many phones yet, and calls don't
-work on it yet. Open the `.apk` on the phone and allow your browser or file
-manager to **install unknown apps** when Android asks. Or, from a computer:
-`adb install horo_*_android_arm64.apk`.
+An early test build: it hasn't been tried on many phones yet, and it can't
+share its screen in calls yet. Open the `.apk` on the phone and allow your
+browser or file manager to **install unknown apps** when Android asks. Or, from
+a computer: `adb install horo_*_android_arm64.apk`.
 
 ### Linux — `.deb` / `.AppImage` (x86_64 `amd64` and arm64 `aarch64`)
 
