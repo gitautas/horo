@@ -13,6 +13,9 @@ Also:
   0.1.0 waits for something to change, and the window stays black until then.
 - Characters typed on a hardware keyboard reach the focused field: 0.1.0 only
   dispatches the key.
+- Emoji come from the font the app bundles, on every Android version, and the
+  system's separate flag font isn't loaded: gpui fails to draw from it, and a
+  flag took the rest of its line of text with it.
 
 diff --git a/Cargo.toml b/Cargo.toml
 index 2dc1d26..2c7d6d0 100644
@@ -116,10 +119,98 @@ index 77c1d20..a58e0be 100644
  
  // ── JNI export for GpuiActivity splash screen ────────────────────────────────
 diff --git a/src/android/platform.rs b/src/android/platform.rs
-index 1015a01..e4c9731 100644
+index 1015a01..ce2436d 100644
 --- a/src/android/platform.rs
 +++ b/src/android/platform.rs
-@@ -952,6 +952,10 @@ impl AndroidPlatform {
+@@ -306,12 +306,6 @@ impl AndroidPlatform {
+                 "/system/fonts/NotoSansArabic-Regular.ttf",
+                 "/system/fonts/NotoSansHebrew-Regular.ttf",
+                 "/system/fonts/NotoSansThai-Regular.ttf",
+-                // Emoji fonts — loaded so glyphs like 🦀 ✅ ❤️ render.
+-                // NOTE: On Android 13+ (API 33+) the system NotoColorEmoji.ttf
+-                // uses COLR v1 color outlines which swash cannot render.  We
+-                // detect this below and load a bundled CBDT-based fallback
+-                // instead.  The flag font is still useful regardless.
+-                "/system/fonts/NotoColorEmojiFlags.ttf",
+                 // Serif (fallback)
+                 "/system/fonts/NotoSerif-Regular.ttf",
+                 "/system/fonts/NotoSerif-Bold.ttf",
+@@ -329,48 +323,40 @@ impl AndroidPlatform {
+                 }
+             }
+ 
+-            // ── Emoji font: prefer CBDT (bitmap) over COLR v1 ───────────
++            // ── Emoji font: the app's own, else the system's ────────────
+             //
+             // swash can render CBDT/CBLC bitmap emoji and COLR v0 colour
+-            // outlines, but NOT COLR v1 (used by Android 13+ / API 33+).
+-            // If the system font lacks CBDT tables we load a bundled
+-            // CBDT-based NotoColorEmoji from the APK assets instead.
+-            let system_emoji_path = "/system/fonts/NotoColorEmoji.ttf";
++            // outlines, but NOT COLR v1 (used by Android 13+ / API 33+), so
++            // the app bundles a CBDT NotoColorEmoji, flags included.
++            //
++            // The system's NotoColorEmojiFlags.ttf must stay out: gpui only
++            // knows a font named exactly "NotoColorEmoji" as an emoji font,
++            // so it fails to draw a flag from that one, and gives up on the
++            // rest of the line.
+             let mut emoji_loaded = false;
+-
+-            if let Ok(system_emoji_bytes) = std::fs::read(system_emoji_path) {
+-                if font_has_cbdt_tables(&system_emoji_bytes) {
+-                    log::info!(
+-                        "system emoji font has CBDT tables — using it ({} bytes)",
+-                        system_emoji_bytes.len()
+-                    );
+-                    font_data.push(std::borrow::Cow::Owned(system_emoji_bytes));
+-                    emoji_loaded = true;
+-                } else {
+-                    log::info!(
+-                        "system emoji font is COLR v1 (no CBDT) — will try bundled fallback"
+-                    );
++            if let Some(app) = crate::android::jni::android_app() {
++                match load_asset_bytes(&app, "fonts/NotoColorEmoji.ttf") {
++                    Ok(bytes) => {
++                        log::info!("loaded bundled CBDT emoji font from assets ({} bytes)", bytes.len());
++                        font_data.push(std::borrow::Cow::Owned(bytes));
++                        emoji_loaded = true;
++                    }
++                    Err(e) => {
++                        log::warn!("failed to load bundled emoji font from assets: {e:#}");
++                    }
+                 }
++            } else {
++                log::debug!("no AndroidApp available — cannot load bundled emoji font");
+             }
+ 
+             if !emoji_loaded {
+-                // Try loading the bundled CBDT NotoColorEmoji from APK assets.
+-                if let Some(app) = crate::android::jni::android_app() {
+-                    match load_asset_bytes(&app, "fonts/NotoColorEmoji.ttf") {
+-                        Ok(bytes) => {
+-                            log::info!(
+-                                "loaded bundled CBDT emoji font from assets ({} bytes)",
+-                                bytes.len()
+-                            );
+-                            font_data.push(std::borrow::Cow::Owned(bytes));
+-                            emoji_loaded = true;
+-                        }
+-                        Err(e) => {
+-                            log::warn!("failed to load bundled emoji font from assets: {e:#}");
+-                        }
++                match std::fs::read("/system/fonts/NotoColorEmoji.ttf") {
++                    Ok(bytes) if font_has_cbdt_tables(&bytes) => {
++                        log::info!("using the system's CBDT emoji font ({} bytes)", bytes.len());
++                        font_data.push(std::borrow::Cow::Owned(bytes));
++                        emoji_loaded = true;
+                     }
+-                } else {
+-                    log::debug!("no AndroidApp available — cannot load bundled emoji font");
++                    _ => {}
+                 }
+             }
+ 
+@@ -952,6 +938,10 @@ impl AndroidPlatform {
  // file pickers, etc.) are no-ops or return sensible defaults.
  
  impl Platform for AndroidPlatform {
@@ -130,7 +221,7 @@ index 1015a01..e4c9731 100644
      fn background_executor(&self) -> BackgroundExecutor {
          let dispatcher: Arc<dyn gpui::PlatformDispatcher> = self.state.lock().dispatcher.clone();
          BackgroundExecutor::new(dispatcher)
-@@ -1301,6 +1305,12 @@ impl SharedPlatform {
+@@ -1301,6 +1291,12 @@ impl SharedPlatform {
  /// so the compiler never accidentally picks the inherent method (which may
  /// have a different return type).
  impl Platform for SharedPlatform {

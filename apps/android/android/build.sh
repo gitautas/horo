@@ -42,6 +42,7 @@ version_code=$((major * 1000000 + minor * 1000 + patch))
 
 # The Rust library, against a patched gpui-pre-mobile.
 "$here/vendor.sh"
+"$here/emoji-font.sh"
 cargo_flags=()
 [ "$profile" = release ] && cargo_flags+=(--release)
 (cd "$crate" && cargo ndk -t "$abi" -P "$min_sdk" build "${cargo_flags[@]}")
@@ -49,7 +50,7 @@ lib="$crate/target/$rust_target/$profile/libhoro.so"
 
 out="$crate/target/apk"
 rm -rf "$out"
-mkdir -p "$out/res/mipmap-xxxhdpi" "$out/classes" "$out/dex" "$out/stage/lib/$abi"
+mkdir -p "$out/res/mipmap-xxxhdpi" "$out/classes" "$out/dex" "$out/stage/lib/$abi" "$out/stage/assets/fonts"
 
 # Resources: just the launcher icon, the desktop app's.
 cp "$root/apps/desktop/packaging/icons/icon.png" "$out/res/mipmap-xxxhdpi/ic_launcher.png"
@@ -64,12 +65,13 @@ cp "$root/apps/desktop/packaging/icons/icon.png" "$out/res/mipmap-xxxhdpi/ic_lau
 javac --release 11 -nowarn -classpath "$android_jar" -d "$out/classes" $(find "$here/java" -name '*.java')
 "$tools/d8" --release --min-api "$min_sdk" --lib "$android_jar" --output "$out/dex" $(find "$out/classes" -name '*.class')
 
-# The library goes in compressed (a ~25 MB download, not ~65 MB); Android
+# The library goes in compressed (a ~35 MB download with the font, not ~75 MB); Android
 # unpacks it on install.
 cp "$lib" "$out/stage/lib/$abi/"
 cp "$out/dex/classes.dex" "$out/stage/"
+cp "$crate/target/vendor/fonts/"NotoColorEmoji* "$out/stage/assets/fonts/"
 cp "$out/base.apk" "$out/unaligned.apk"
-(cd "$out/stage" && zip -q -9 "$out/unaligned.apk" "lib/$abi/libhoro.so" classes.dex)
+(cd "$out/stage" && zip -q -r -9 "$out/unaligned.apk" "lib/$abi/libhoro.so" classes.dex assets)
 "$tools/zipalign" -f -P 16 4 "$out/unaligned.apk" "$out/aligned.apk"
 
 if [ -n "${HORO_ANDROID_KEYSTORE:-}" ]; then
