@@ -49,7 +49,7 @@ fn android_main(app: android_activity::AndroidApp) {
 /// being killed. One previous run's log is kept as `horo.old.log` beside it.
 #[cfg(target_os = "android")]
 fn init_logging(path: &std::path::Path) {
-    use tracing_subscriber::{Layer, layer::SubscriberExt, util::SubscriberInitExt};
+    use tracing_subscriber::{Layer, layer::SubscriberExt};
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| "warn,horo=info,horo_ui=info,horo_core=info,horo_rtc=info".into())
@@ -58,13 +58,15 @@ fn init_logging(path: &std::path::Path) {
         let _ = std::fs::rename(path, path.with_file_name("horo.old.log"));
         std::fs::File::create(path).ok()
     });
-    // tracing's events also reach logcat through the `log` bridge.
-    tracing_subscriber::registry()
+    // tracing's events also reach logcat, through LogcatLayer. Not `.init()`:
+    // that also installs a `log` logger, and panics because android_logger
+    // already is one.
+    let subscriber = tracing_subscriber::registry()
         .with(LogcatLayer.with_filter(filter()))
         .with(file.map(|file| {
             tracing_subscriber::fmt::layer().with_ansi(false).with_writer(std::sync::Mutex::new(file)).with_filter(filter())
-        }))
-        .init();
+        }));
+    let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
 /// Forwards tracing events to the `log` crate, which android_logger sends to
