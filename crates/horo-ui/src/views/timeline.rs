@@ -2124,6 +2124,17 @@ impl Timeline {
                     this.start_forward(fwd_body.clone(), window, cx);
                 })));
         }
+        // A video plays right in the chat, with no room beside it for "save".
+        if cfg!(target_os = "ios")
+            && let ContentDto::Video { body, media } = &event.content
+            && let Some(mxc) = media.mxc.clone()
+        {
+            let name = body.clone();
+            list = list.child(menu::item("mm-save", "save video", true, None, palette).on_click(cx.listener(move |this, _, _, cx| {
+                close(this, cx);
+                content::save_media(mxc.clone(), name.clone(), Some(this.store.clone()), cx);
+            })));
+        }
         let link = format!("https://matrix.to/#/{}/{}", self.room_id, id);
         list = list.child(menu::item("mm-link", "copy link", true, None, palette).on_click(cx.listener(move |this, _, _, cx| {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(link.clone()));
@@ -2814,6 +2825,8 @@ impl Timeline {
             _ => (w, h),
         };
         let frame = div().relative().bg(gpui::black()).flex().items_center().justify_center().overflow_hidden();
+        let on_its_way = media.mxc.as_ref().is_some_and(|mxc| self.store.read(cx).fetching.contains(mxc));
+        let underway = on_its_way.then(|| content::underway(&format!("video/{}", event_key(event)), palette));
         if self.is_playing(event) {
             #[cfg(apple)]
             let picture = match &mut self.playing {
@@ -2837,7 +2850,7 @@ impl Timeline {
                 .overflow_hidden()
                 .bg(palette.card)
                 // Its black rounds itself: gpui clips to a rectangle.
-                .child(content::fitted(wide, h, frame.rounded_t(corner(10.)).children(picture)))
+                .child(content::fitted(wide, h, frame.rounded_t(corner(10.)).children(picture).children(underway)))
                 .child(div().px(space(8.)).py(space(5.)).child(controls))
                 .into_any_element();
         }
@@ -2894,6 +2907,7 @@ impl Timeline {
                     .text_color(gpui::white())
                     .child(length)
             }))
+            .children(underway)
             .on_click(cx.listener(move |this, _, _, cx| this.start_media(&event, &body, &media, true, cx)));
         content::fitted(w, h, frame).into_any_element()
     }

@@ -622,9 +622,9 @@ pub fn card(id: &str, glyph: &str, body: &str, media: &MediaInfoDto, open: Open,
         .into_any_element()
 }
 
-/// A line along a card's foot while its file is on the way. The SDK doesn't
-/// say how much of it has arrived, only that it all has.
-fn underway(id: &str, palette: &Palette) -> AnyElement {
+/// A line along a card's or a video's foot while its file is on the way. The
+/// SDK doesn't say how much of it has arrived, only that it all has.
+pub(crate) fn underway(id: &str, palette: &Palette) -> AnyElement {
     const LIT: f32 = 0.3;
     // Over the card, within its rounded corners: it moves nothing.
     div()
