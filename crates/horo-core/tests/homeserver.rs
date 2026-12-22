@@ -23,6 +23,7 @@ use horo_core::{
     AppState, Event, EventSink, Host,
     dto::{ContentDto, Diff, RegisterAuth, RegisterStep, RoomMembership, RoomSummary, SendOptions, SessionInfo, TimelineItemDto},
     matrix::{auth, media, profile, rooms, search::{Query, Search}, session, spaces, timeline},
+    verification::{self, RequestState, SasEmoji, SasStage, VerificationRequestDto},
 };
 use matrix_sdk::ruma::{OwnedRoomId, RoomId, events::room::message::RoomMessageEventContent};
 use tokio::sync::Notify;
@@ -190,9 +191,11 @@ impl Person {
 }
 
 fn unique() -> String {
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-    format!("{nanos:x}")
+    // The clock alone repeats across tests running side by side.
+    format!("{nanos:x}{:x}{:x}", std::process::id(), COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
 fn apply<T: Clone>(list: &mut Vec<T>, diff: &Diff<T>) {
@@ -508,4 +511,180 @@ fn photo_with_location() -> Vec<u8> {
     encoder.write_image(&pixels, 64, 48, image::ExtendedColorType::Rgb8).unwrap();
     assert!(jpeg.windows(LATITUDE.len()).any(|w| w == LATITUDE));
     jpeg
+}
+
+impl Person {
+    /// The same account signed in on another device.
+    async fn second_device(&self, server: &str) -> Person {
+        let recorder = Arc::new(Recorder::default());
+        let host: Host = recorder.clone();
+        let state = AppState::default();
+        let data_dir = tempfile::tempdir().unwrap();
+        let localpart = self.info.user_id.trim_start_matches('@').split(':').next().unwrap().to_owned();
+        let info = auth::login_password(host.clone(), &state, data_dir.path(), server, &localpart, PASSWORD)
+            .await
+            .expect("login");
+        Person { state, recorder, host, data_dir, info }
+    }
+
+    /// Wait until this device knows of `device_id` on its own account.
+    async fn wait_for_device(&self, device_id: &str) {
+        let core = self.core().await;
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        while !verification::own_devices(&core).await.unwrap().iter().any(|d| d.device_id == device_id) {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for device {device_id}");
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            // Ask, rather than count on a busy server announcing it in time.
+            let _ = core.client.encryption().request_user_identity(core.client.user_id().unwrap()).await;
+        }
+    }
+
+    async fn press_verify(&self) {
+        verification::request(&self.host, &self.core().await, None).await.expect("verify");
+    }
+
+    async fn wait_for_incoming(&self) -> VerificationRequestDto {
+        self.recorder
+            .wait_for("an incoming verification", |events| {
+                events.iter().find_map(|e| match e {
+                    Event::VerificationRequest(r) if !r.we_started => Some(r.clone()),
+                    _ => None,
+                })
+            })
+            .await
+    }
+
+    /// Wait for an incoming request other than `not` that's still open.
+    async fn wait_for_live_incoming(&self, not: &str) -> String {
+        self.recorder
+            .wait_for("an incoming verification that isn't cancelled", |events| {
+                let cancelled = |id: &str| {
+                    events.iter().any(|e| {
+                        matches!(e, Event::VerificationRequestUpdate(r) if r.flow_id == id && r.state == RequestState::Cancelled)
+                    })
+                };
+                events.iter().find_map(|e| match e {
+                    Event::VerificationRequest(r)
+                        if !r.we_started && r.flow_id != not && r.state == RequestState::Requested && !cancelled(&r.flow_id) =>
+                    {
+                        Some(r.flow_id.clone())
+                    }
+                    _ => None,
+                })
+            })
+            .await
+    }
+
+    async fn wait_for_emoji(&self, flow_id: &str) -> Vec<SasEmoji> {
+        self.recorder
+            .wait_for("the emoji", |events| {
+                events.iter().find_map(|e| match e {
+                    Event::VerificationRequestUpdate(r) if r.flow_id == flow_id && r.state == RequestState::Cancelled => {
+                        panic!("verification cancelled: {:?} by us: {:?}", r.cancel_code, r.cancelled_by_us)
+                    }
+                    Event::SasUpdate(s) if s.flow_id == flow_id => s.emoji.clone(),
+                    _ => None,
+                })
+            })
+            .await
+    }
+
+    async fn wait_until_verified(&self, flow_id: &str) {
+        self.recorder
+            .wait_for("the verification to finish", |events| {
+                events
+                    .iter()
+                    .any(|e| matches!(e, Event::SasUpdate(s) if s.flow_id == flow_id && s.state == SasStage::Done))
+                    .then_some(())
+            })
+            .await;
+    }
+}
+
+/// An account on two devices that know about each other, and can verify.
+async fn two_devices(server: &str) -> (Person, Person) {
+    let laptop = Person::register(server, "verify").await;
+    let encryption = laptop.core().await.client.encryption();
+    encryption.wait_for_e2ee_initialization_tasks().await;
+    encryption.bootstrap_cross_signing(None).await.expect("cross-signing keys");
+    let phone = laptop.second_device(server).await;
+    laptop.wait_for_device(&phone.info.device_id).await;
+    phone.wait_for_device(&laptop.info.device_id).await;
+    (laptop, phone)
+}
+
+/// Compare the emoji on both, say they match, and see both finish.
+async fn finish_verifying(laptop: Person, phone: Person, flow_id: &str) {
+    let (theirs, ours) = tokio::join!(laptop.wait_for_emoji(flow_id), phone.wait_for_emoji(flow_id));
+    let symbols = |list: &[SasEmoji]| list.iter().map(|e| e.symbol.clone()).collect::<Vec<_>>();
+    assert_eq!(symbols(&theirs), symbols(&ours));
+
+    let user = &laptop.info.user_id;
+    verification::confirm(&*laptop.core().await, user, flow_id).await.expect("confirm on the laptop");
+    verification::confirm(&*phone.core().await, user, flow_id).await.expect("confirm on the phone");
+    tokio::join!(laptop.wait_until_verified(flow_id), phone.wait_until_verified(flow_id));
+
+    for person in [laptop, phone] {
+        if let Some(core) = person.state.take().await {
+            core.shutdown().await;
+        }
+    }
+}
+
+/// Pressing "verify" on both devices, one after the other: the second press
+/// answers the first. It used to cancel it and start another, so the two
+/// devices took turns cancelling each other and never showed any emoji.
+#[tokio::test(flavor = "multi_thread")]
+async fn pressing_verify_on_both_devices_verifies_them() {
+    let Some(server) = homeserver() else { return };
+    let (laptop, phone) = two_devices(&server).await;
+
+    laptop.press_verify().await;
+    let flow = phone.wait_for_incoming().await;
+    phone.press_verify().await;
+
+    finish_verifying(laptop, phone, &flow.flow_id).await;
+}
+
+/// The same with another app on the other device, one that answers a request
+/// by sending its own. The SDK cancels both, so horo asks once more.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_that_asks_back_can_still_be_verified() {
+    let Some(server) = homeserver() else { return };
+    let (laptop, phone) = two_devices(&server).await;
+
+    phone.press_verify().await;
+    let first = laptop.wait_for_incoming().await;
+
+    // Straight through the SDK, as an app without horo's handling does.
+    let core = laptop.core().await;
+    let user = core.client.user_id().unwrap().to_owned();
+    let device = core.client.encryption().get_device(&user, phone.info.device_id.as_str().into()).await.unwrap().unwrap();
+    device.request_verification().await.expect("the other app's own request");
+
+    let again = laptop.wait_for_live_incoming(&first.flow_id).await;
+    verification::accept(&core, user.as_str(), &again).await.expect("accept");
+    drop(core);
+    finish_verifying(laptop, phone, &again).await;
+}
+
+/// Both pressed at the same moment, both running horo: exactly one asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn pressing_verify_at_the_same_moment_still_verifies() {
+    let Some(server) = homeserver() else { return };
+    let (laptop, phone) = two_devices(&server).await;
+
+    tokio::join!(laptop.press_verify(), phone.press_verify());
+
+    // Long enough for both to have cancelled and one to have asked again. Only
+    // a test could accept inside that moment.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+
+    // Whichever is asked in the end accepts, as the person holding it would.
+    let (flow_id, asked) = tokio::select! {
+        id = laptop.wait_for_live_incoming("") => (id, &laptop),
+        id = phone.wait_for_live_incoming("") => (id, &phone),
+    };
+    verification::accept(&*asked.core().await, &asked.info.user_id, &flow_id).await.expect("accept");
+    finish_verifying(laptop, phone, &flow_id).await;
 }

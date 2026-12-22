@@ -16,7 +16,7 @@ use matrix_sdk::{
         VerificationRequestState,
     },
     ruma::{
-        UserId,
+        DeviceId, OwnedDeviceId, OwnedUserId, UserId,
         events::key::verification::{
             VerificationMethod, request::ToDeviceKeyVerificationRequestEvent,
         },
@@ -172,7 +172,11 @@ pub async fn watch_requests(host: Host, core: Arc<MatrixCore>) {
                 else {
                     return;
                 };
-                announce(host, core, request).await;
+                tokio::spawn(async move {
+                    if incoming_dropped(&host, &core, &request).await {
+                        ask_again(host, core, event.sender, Some(event.content.from_device)).await;
+                    }
+                });
             }
         },
     );
@@ -200,6 +204,122 @@ pub async fn watch_requests(host: Host, core: Arc<MatrixCore>) {
 
     // Keep this task alive; the handlers above live as long as the client does.
     std::future::pending::<()>().await;
+}
+
+/// Whether the SDK threw this new request away at once. It does that to both
+/// when one comes in, or goes out, while another with the same user is open:
+/// this device asked, and rather than accept, the person pressed verify over
+/// there too.
+fn crossed(request: &VerificationRequest) -> bool {
+    matches!(request.state(), VerificationRequestState::Cancelled(info) if info.cancelled_by_us())
+}
+
+/// How soon after a request its cancel comes when an app dropped it itself,
+/// rather than a person changing their mind.
+const DROPPED_WITHIN: Duration = Duration::from_secs(3);
+
+/// Announce a request from another of our devices, unless it crossed with ours.
+/// True when it did, and there's nothing left of either.
+///
+/// Usually the SDK here sees them cross. But the other device's SDK drops both
+/// too, and its cancel for ours can overtake its request: then the request
+/// looks fine when it lands, and is cancelled from over there a moment later.
+async fn incoming_dropped(host: &Host, core: &Arc<MatrixCore>, request: &VerificationRequest) -> bool {
+    if crossed(request) {
+        return true;
+    }
+    let they_dropped_ours = core.verifications.lock().await.iter().any(|r| {
+        r.we_started() && r.other_user_id() == request.other_user_id() && r.cancel_info().is_some_and(|info| !info.cancelled_by_us())
+    });
+    let mut changes = request.changes();
+    if !request.is_cancelled() {
+        announce(host.clone(), core.clone(), request.clone()).await;
+    }
+    if !they_dropped_ours {
+        return false;
+    }
+    let cancelled = async {
+        while !request.is_cancelled() {
+            if changes.next().await.is_none() {
+                break;
+            }
+        }
+    };
+    let _ = tokio::time::timeout(DROPPED_WITHIN, cancelled).await;
+    request.cancel_info().is_some_and(|info| !info.cancelled_by_us())
+}
+
+/// How long the second of two devices leaves the other to ask again first.
+const ASK_AGAIN_WAIT: Duration = Duration::from_secs(2);
+
+/// Ask our other device afresh after its request and ours cancelled each
+/// other, so there's one left to accept instead of two failures. `None` asks
+/// all of them, for when we don't know which it was.
+///
+/// If the other device does this too, the new requests must not cross as well:
+/// the higher device ID waits, one that doesn't know the other's waits longer,
+/// and either leaves it be if it has been asked by then.
+async fn ask_again(host: Host, core: Arc<MatrixCore>, user_id: OwnedUserId, device_id: Option<OwnedDeviceId>) {
+    tracing::info!("verification: both devices asked at once; asking again");
+    match (&device_id, core.client.device_id()) {
+        (Some(theirs), Some(own)) if own < &**theirs => {}
+        (Some(_), _) => tokio::time::sleep(ASK_AGAIN_WAIT).await,
+        (None, _) => tokio::time::sleep(ASK_AGAIN_WAIT * 2).await,
+    }
+    let live = |r: &VerificationRequest| r.other_user_id() == user_id && !r.is_done() && !r.is_cancelled();
+    if core.verifications.lock().await.iter().any(live) {
+        return;
+    }
+    let asked = match &device_id {
+        Some(id) => ask_device(&core, &user_id, id).await,
+        None => ask_own_devices(&core, &user_id).await,
+    };
+    match asked {
+        Ok(request) => announce(host, core, request).await,
+        Err(e) => tracing::warn!("verification: couldn't ask again: {e}"),
+    }
+}
+
+async fn ask_device(core: &MatrixCore, user_id: &UserId, device_id: &DeviceId) -> Result<VerificationRequest> {
+    core.client
+        .encryption()
+        .get_device(user_id, device_id)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?
+        .ok_or_else(|| Error::Other("that device is no longer signed in".into()))?
+        .request_verification_with_methods(SAS_ONLY.to_vec())
+        .await
+        .map_err(|e| Error::Other(format!("couldn't start verification: {e}")))
+}
+
+/// Through our own *identity*, not our own device: a `Device`'s request goes
+/// to that one device, and for `get_own_device()` that is this one. The
+/// request went to ourselves, the SDK drops a request from itself, and nothing
+/// ever showed up anywhere else — while the unanswered request sat open here
+/// and got every incoming verification cancelled for the next ten minutes (see
+/// `cancel_stale`).
+async fn ask_own_devices(core: &MatrixCore, user_id: &UserId) -> Result<VerificationRequest> {
+    core.client
+        .encryption()
+        .get_user_identity(user_id)
+        .await
+        .map_err(|e| Error::Other(e.to_string()))?
+        .ok_or_else(|| {
+            Error::Other("this account has no cross-signing keys yet, so there's nothing to verify against. set up recovery first.".into())
+        })?
+        .request_verification_with_methods(SAS_ONLY.to_vec())
+        .await
+        .map_err(|e| Error::Other(format!("couldn't start verification: {e}")))
+}
+
+/// Announce a request we just sent to our own devices, unless theirs landed in
+/// the instant before it and it was cancelled at birth: then ask again.
+async fn announce_own(host: &Host, core: &Arc<MatrixCore>, user_id: OwnedUserId, device_id: Option<OwnedDeviceId>, request: VerificationRequest) {
+    if crossed(&request) {
+        tokio::spawn(ask_again(host.clone(), core.clone(), user_id, device_id));
+        return;
+    }
+    announce(host.clone(), core.clone(), request).await;
 }
 
 /// Tell the UI about a request, then follow it until it resolves.
@@ -454,7 +574,32 @@ async fn cancel_stale(host: &Host, core: &MatrixCore, user_id: &UserId) {
     }
 }
 
-/// Ask another device (or user) to verify us.
+/// Say yes to a request `user_id` has already sent us, if there is one, from
+/// `device_id` where that matters. False when there was nothing to answer.
+///
+/// Pressing "verify" on both devices is the natural thing to do, and starting
+/// a second request then is what broke it: ours cancelled theirs (see
+/// `cancel_stale`), the other device's next press cancelled ours, and neither
+/// ever got as far as the emoji.
+async fn answer_waiting(core: &MatrixCore, user_id: &UserId, device_id: Option<&DeviceId>) -> Result<bool> {
+    let waiting = core.verifications.lock().await.iter().rev().find(|r| asks_us(r, user_id, device_id)).cloned();
+    let Some(request) = waiting else { return Ok(false) };
+    tracing::info!(flow_id = request.flow_id(), "verification: answering the request already waiting");
+    accept_request(&request).await?;
+    Ok(true)
+}
+
+/// Whether this is a request from `user_id` that's still ours to answer.
+fn asks_us(request: &VerificationRequest, user_id: &UserId, device_id: Option<&DeviceId>) -> bool {
+    let VerificationRequestState::Requested { other_device_data, .. } = request.state() else { return false };
+    !request.we_started()
+        && !request.is_passive()
+        && request.other_user_id() == user_id
+        && device_id.is_none_or(|id| other_device_data.device_id() == id)
+}
+
+/// Ask another device (or user) to verify us, or answer them if they've
+/// already asked.
 pub async fn request(
     host: &Host,
     core: &Arc<MatrixCore>,
@@ -466,6 +611,9 @@ pub async fn request(
         // Verifying another person happens in the DM you share with them.
         Some(user_id) => {
             let user_id = UserId::parse(&user_id)?;
+            if answer_waiting(core, &user_id, None).await? {
+                return Ok(());
+            }
             cancel_stale(host, core, &user_id).await;
             let identity = encryption
                 .get_user_identity(&user_id)
@@ -478,27 +626,15 @@ pub async fn request(
                 .map_err(|e| Error::Other(format!("couldn't start verification: {e}")))?
         }
         // Verifying ourselves goes to all our other devices over to-device.
-        //
-        // Through our own *identity*, not our own device: a `Device`'s request
-        // goes to that one device, and for `get_own_device()` that is this
-        // one. The request went to ourselves, the SDK drops a request from
-        // itself, and nothing ever showed up anywhere else — while the
-        // unanswered request sat open here and got every incoming verification
-        // cancelled for the next ten minutes (see `cancel_stale`).
         None => {
             let user_id = core.own_user_id()?;
+            if answer_waiting(core, &user_id, None).await? {
+                return Ok(());
+            }
             cancel_stale(host, core, &user_id).await;
-            let identity = encryption
-                .get_user_identity(&user_id)
-                .await
-                .map_err(|e| Error::Other(e.to_string()))?
-                .ok_or_else(|| {
-                    Error::Other("this account has no cross-signing keys yet, so there's nothing to verify against. set up recovery first.".into())
-                })?;
-            identity
-                .request_verification_with_methods(SAS_ONLY.to_vec())
-                .await
-                .map_err(|e| Error::Other(format!("couldn't start verification: {e}")))?
+            let request = ask_own_devices(core, &user_id).await?;
+            announce_own(host, core, user_id, None, request).await;
+            return Ok(());
         }
     };
 
@@ -507,7 +643,10 @@ pub async fn request(
 }
 
 pub async fn accept(core: &MatrixCore, user_id: &str, flow_id: &str) -> Result<()> {
-    let request = find_request(core, user_id, flow_id).await?;
+    accept_request(&find_request(core, user_id, flow_id).await?).await
+}
+
+async fn accept_request(request: &VerificationRequest) -> Result<()> {
     // Advertise emoji only. `accept()` would also claim `m.qr_code.show.v1` and
     // `m.reciprocate.v1` — the SDK's defaults, because the `qrcode` feature is
     // on for the crypto crate — and the other client believes us: Element then
@@ -522,7 +661,7 @@ pub async fn accept(core: &MatrixCore, user_id: &str, flow_id: &str) -> Result<(
     // emoji. Unless they've started one themselves, nothing will ever arrive,
     // so say so rather than leave the dialog waiting.
     if request.start_sas().await?.is_none() && !matches!(request.state(), VerificationRequestState::Transitioned { .. }) {
-        tracing::warn!(flow_id, state = ?request.state(), "verification: couldn't start emoji SAS");
+        tracing::warn!(flow_id = request.flow_id(), state = ?request.state(), "verification: couldn't start emoji SAS");
         return Err(Error::Other("their app didn't offer emoji verification, the only kind horo can do. cancel, and have them start it again from an app that offers emoji.".into()));
     }
     Ok(())
@@ -612,21 +751,12 @@ pub async fn verify_device(host: &Host, core: &Arc<MatrixCore>, device_id: &str)
     let user_id = core.own_user_id()?;
     let device_id = matrix_sdk::ruma::OwnedDeviceId::from(device_id);
 
-    let device = core
-        .client
-        .encryption()
-        .get_device(&user_id, &device_id)
-        .await
-        .map_err(|e| Error::Other(e.to_string()))?
-        .ok_or_else(|| Error::Other("that device is no longer signed in".into()))?;
-
+    if answer_waiting(core, &user_id, Some(&device_id)).await? {
+        return Ok(());
+    }
     cancel_stale(host, core, &user_id).await;
-    let request = device
-        .request_verification_with_methods(SAS_ONLY.to_vec())
-        .await
-        .map_err(|e| Error::Other(format!("couldn't start verification: {e}")))?;
-
-    announce(host.clone(), core.clone(), request).await;
+    let request = ask_device(core, &user_id, &device_id).await?;
+    announce_own(host, core, user_id, Some(device_id), request).await;
     Ok(())
 }
 

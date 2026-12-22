@@ -24,11 +24,11 @@ use crate::{
 };
 
 /// The dialog over the whole window, while there's a verification to show
-/// (other than an incoming one nobody has accepted yet: that's the strip).
+/// (other than an incoming one the strip is asking about).
 pub fn dialog(store: &Entity<Store>, palette: &Palette, cx: &App) -> Option<AnyElement> {
     let state = store.read(cx);
     let flow = state.verification.as_ref()?;
-    if is_unanswered(flow) {
+    if is_unanswered(flow) && strip_visible(state) {
         return None;
     }
     let stage = flow.stage();
@@ -111,6 +111,7 @@ pub fn dialog(store: &Entity<Store>, palette: &Palette, cx: &App) -> Option<AnyE
 
     let card = v_flex()
         .w(zpx(440.))
+        .max_w(gpui::relative(0.94))
         .p_6()
         .gap_5()
         .rounded(zpx(20.))
@@ -134,7 +135,7 @@ pub fn dialog(store: &Entity<Store>, palette: &Palette, cx: &App) -> Option<AnyE
 /// or, failing that, this device not being trusted yet.
 pub fn banner(store: &Entity<Store>, palette: &Palette, cx: &App) -> Option<AnyElement> {
     let state = store.read(cx);
-    if let Some(flow) = state.verification.as_ref().filter(|f| is_unanswered(f)) {
+    if let Some(flow) = state.verification.as_ref().filter(|f| is_unanswered(f) && strip_visible(state)) {
         let who = if flow.request.is_self_verification { "another of your devices".to_owned() } else { flow.who() };
         let (accept, later) = (store.clone(), store.clone());
         return Some(strip(
@@ -190,7 +191,15 @@ pub fn banner(store: &Entity<Store>, palette: &Palette, cx: &App) -> Option<AnyE
     None
 }
 
-/// An incoming request nobody has said yes to: the strip asks, not the dialog.
+/// Whether the strip can be seen. It's part of the room pane, which settings
+/// cover, and which a phone only shows with a room open. An incoming request
+/// takes the dialog where it can't: one nobody sees is one they answer by
+/// starting another.
+fn strip_visible(state: &Store) -> bool {
+    cfg!(desktop) && state.settings.is_none()
+}
+
+/// An incoming request nobody has said yes to.
 fn is_unanswered(flow: &crate::verify::Flow) -> bool {
     !flow.request.we_started && flow.request.state == RequestState::Requested && flow.sas.is_none()
 }
