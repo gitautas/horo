@@ -56,6 +56,8 @@ pub mod screen;
 pub mod screen;
 pub mod sounds;
 pub mod shown;
+#[cfg(target_os = "ios")]
+pub mod sso;
 pub mod store;
 pub mod theme;
 #[cfg(desktop)]

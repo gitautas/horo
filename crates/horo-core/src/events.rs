@@ -61,7 +61,14 @@ pub trait EventSink: Send + Sync + 'static {
     fn emit(&self, event: Event);
 
     /// Open a URL in the system browser — SSO sign-in sends people there.
+    #[cfg(not(target_os = "ios"))]
     fn open_url(&self, url: &str) -> Result<(), String>;
+
+    /// Show an SSO sign-in's page over the app until it goes to an address
+    /// of `scheme`'s, and answer with that address. iOS stops an app that
+    /// sent people to the browser, along with what it was waiting for.
+    #[cfg(target_os = "ios")]
+    fn sign_in_at(&self, page: &str, scheme: &str) -> tokio::sync::oneshot::Receiver<Result<String, String>>;
 }
 
 /// A shared handle to the app's [`EventSink`].

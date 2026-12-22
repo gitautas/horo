@@ -23,8 +23,14 @@ impl EventSink for ChannelHost {
         let _ = self.events.send(event);
     }
 
+    #[cfg(not(target_os = "ios"))]
     fn open_url(&self, url: &str) -> Result<(), String> {
         open_url(url)
+    }
+
+    #[cfg(target_os = "ios")]
+    fn sign_in_at(&self, page: &str, scheme: &str) -> tokio::sync::oneshot::Receiver<Result<String, String>> {
+        crate::sso::sign_in_at(page, scheme)
     }
 }
 
@@ -35,7 +41,7 @@ pub fn open_url(url: &str) -> Result<(), String> {
 }
 
 /// Open a URL in the system browser (SSO sends people there).
-#[cfg(not(target_os = "android"))]
+#[cfg(desktop)]
 pub fn open_url(url: &str) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let mut command = std::process::Command::new("open");

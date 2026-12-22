@@ -38,6 +38,10 @@ use crate::{
 
 const DEVICE_NAME: &str = "horo";
 
+/// Whose addresses an SSO sign-in comes back to on iOS.
+#[cfg(target_os = "ios")]
+const SSO_SCHEME: &str = "lt.uwu.uwum";
+
 /// Build a throwaway client just to inspect a server. No store, no session.
 async fn probe_client(server: &str) -> Result<Client> {
     Client::builder()
@@ -213,7 +217,8 @@ pub async fn login_password(
 }
 
 /// SSO sign-in. The SDK spins up a loopback listener for the redirect; we just
-/// have to get the user's browser to the URL.
+/// have to get the user's browser to the URL. On iOS the app shows the page
+/// itself, and hears where it ends up.
 pub async fn login_sso(
     host: Host,
     state: &AppState,
@@ -226,23 +231,45 @@ pub async fn login_sso(
     let _gate = state.session_gate.lock().await;
 
     let probe = probe_client(server).await?;
-    let opener = host.clone();
 
-    let mut builder = probe.matrix_auth().login_sso(move |url: String| {
-        let opener = opener.clone();
-        async move {
-            opener
-                .open_url(&url)
-                .map_err(|e| matrix_sdk::Error::UnknownError(e.into()))
+    #[cfg(not(target_os = "ios"))]
+    let builder = {
+        let opener = host.clone();
+        let builder = probe.matrix_auth().login_sso(move |url: String| {
+            let opener = opener.clone();
+            async move {
+                opener
+                    .open_url(&url)
+                    .map_err(|e| matrix_sdk::Error::UnknownError(e.into()))
+            }
+        });
+        match &provider_id {
+            Some(provider_id) => builder.identity_provider_id(provider_id),
+            None => builder,
         }
-    });
-    builder = builder.initial_device_display_name(DEVICE_NAME);
-    if let Some(provider_id) = &provider_id {
-        builder = builder.identity_provider_id(provider_id);
-    }
+    };
+    #[cfg(target_os = "ios")]
+    let builder = {
+        let failed = |e: String| Error::Auth(format!("sso sign-in failed: {e}"));
+        let auth = probe.matrix_auth();
+        let page = auth
+            .get_sso_login_url(&format!("{SSO_SCHEME}://sso"), provider_id.as_deref())
+            .await
+            .map_err(|e| failed(e.to_string()))?;
+        let back = host
+            .sign_in_at(&page, SSO_SCHEME)
+            .await
+            .map_err(|_| failed("its page didn't open".to_owned()))?
+            .map_err(failed)?;
+        let back = url::Url::parse(&back).map_err(|e| failed(e.to_string()))?;
+        auth.login_with_sso_callback(back.into()).map_err(|e| failed(e.to_string()))?
+    };
 
-    let response =
-        builder.send().await.map_err(|e| Error::Auth(format!("sso sign-in failed: {e}")))?;
+    let response = builder
+        .initial_device_display_name(DEVICE_NAME)
+        .send()
+        .await
+        .map_err(|e| Error::Auth(format!("sso sign-in failed: {e}")))?;
 
     let homeserver = probe.homeserver().to_string();
     let session = MatrixSession::from(&response);
