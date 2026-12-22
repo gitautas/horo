@@ -1569,7 +1569,7 @@ impl Settings {
                                 .gap_3()
                                 .justify_between()
                                 .items_center()
-                                .child(field(palette, "link previews in encrypted rooms", Some("the linked site sees your address, and that someone shared the link.")).flex_1().min_w_0())
+                                .child(field(palette, "preview every link in encrypted rooms", Some("when off, only YouTube, SoundCloud, Spotify, Vimeo, TikTok and Reddit links get a card there. the linked site sees your address, and that someone shared the link.")).flex_1().min_w_0())
                                 .child(Switch::new("link-previews-encrypted").checked(prefs.link_previews_encrypted).on_click(cx.listener(|this, checked: &bool, _, cx| {
                                     let on = *checked;
                                     this.store.update(cx, |s, cx| s.update_prefs(|p| p.link_previews_encrypted = on, cx));

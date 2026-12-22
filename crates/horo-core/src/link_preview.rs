@@ -167,6 +167,23 @@ async fn fetch_oembed(client: &reqwest::Client, original_url: &str, parsed: &url
     })
 }
 
+/// Whether a link is to one of the sites asked for previews through their own
+/// fixed oEmbed address, so whoever posted it can't choose who is contacted.
+pub fn is_known_site(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|parsed| is_safe_url(&parsed) && oembed_endpoint(&parsed).is_some())
+}
+
+/// A preview from a known site's oEmbed address only. The page itself is never
+/// loaded: known sites have redirect links that could lead anywhere.
+pub async fn fetch_known_site(url: &str) -> Option<LinkPreview> {
+    let parsed = url::Url::parse(url).ok()?;
+    if !is_safe_url(&parsed) {
+        return None;
+    }
+    let host = parsed.host_str()?.to_owned();
+    fetch_oembed(&build_client(6)?, url, &parsed, &host).await
+}
+
 /// Fetch OpenGraph metadata (or oEmbed / direct image info) for an `https://` URL.
 pub async fn fetch(url: &str) -> Option<LinkPreview> {
     let parsed = url::Url::parse(url).ok()?;
@@ -447,6 +464,29 @@ mod tests {
 
         let other = url::Url::parse("https://example.com/page").unwrap();
         assert!(oembed_endpoint(&other).is_none());
+    }
+
+    #[test]
+    fn knows_only_the_listed_sites() {
+        for known in [
+            "https://soundcloud.com/artist/track",
+            "https://www.youtube.com/watch?v=9j4HJp-AsOo",
+            "https://youtu.be/9j4HJp-AsOo",
+            "https://open.spotify.com/track/123",
+        ] {
+            assert!(is_known_site(known), "{known} should be known");
+        }
+        for other in [
+            "https://example.com/page",
+            "http://youtube.com/watch?v=1",
+            "https://evilyoutube.com/watch?v=1",
+            "https://youtube.com.evil.example/watch?v=1",
+            "https://youtube.com@evil.example/watch?v=1",
+            "https://evil.example/youtube.com",
+            "not a link",
+        ] {
+            assert!(!is_known_site(other), "{other} should not be known");
+        }
     }
 
     #[test]

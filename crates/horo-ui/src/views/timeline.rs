@@ -3550,7 +3550,8 @@ impl Timeline {
         let store = self.store.read(cx);
         // A room that isn't in the list counts as encrypted, to be safe.
         let encrypted = store.rooms.iter().find(|r| r.id.as_str() == self.room_id.as_str()).is_none_or(|r| r.is_encrypted);
-        if !store.prefs.previews_links(encrypted) {
+        let previewed = store.prefs.previewed_links(encrypted);
+        if previewed == crate::prefs::PreviewedLinks::None {
             return None;
         }
         let body = match &event.content {
@@ -3561,6 +3562,10 @@ impl Timeline {
             return None;
         }
         let url = horo_core::link_preview::first_url(body)?;
+        let known_only = previewed == crate::prefs::PreviewedLinks::KnownSites;
+        if known_only && !horo_core::link_preview::is_known_site(&url) {
+            return None;
+        }
         match self.link_previews.get(&url).cloned() {
             Some(LinkPreviewState::Ready(preview)) => {
                 let open_url = preview.url.clone();
@@ -3624,7 +3629,13 @@ impl Timeline {
                 self.link_previews.insert(url.clone(), LinkPreviewState::Loading);
                 let fetch_url = url.clone();
                 let backend = Backend::global(cx);
-                let task = backend.run(async move { horo_core::link_preview::fetch(&fetch_url).await });
+                let task = backend.run(async move {
+                    if known_only {
+                        horo_core::link_preview::fetch_known_site(&fetch_url).await
+                    } else {
+                        horo_core::link_preview::fetch(&fetch_url).await
+                    }
+                });
                 cx.spawn(async move |this, cx| {
                     let result = task.await.ok().flatten();
                     let _ = this.update(cx, |this, cx| {

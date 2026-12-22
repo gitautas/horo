@@ -189,8 +189,9 @@ pub struct Prefs {
     pub space_order: Vec<String>,
     /// Show OpenGraph link preview cards under pasted URLs.
     pub link_previews: bool,
-    /// Show them in encrypted rooms too. Off by default: fetching a preview
-    /// tells the linked site about a message only the room should know of.
+    /// Show them for every link in encrypted rooms, not just known sites. Off
+    /// by default: fetching a preview tells the linked site about a message
+    /// only the room should know of, and a sender can link to their own site.
     pub link_previews_encrypted: bool,
     /// Private per-user notes (Discord-style), keyed by Matrix user ID.
     pub user_notes: std::collections::HashMap<String, String>,
@@ -337,6 +338,15 @@ fn file(data_dir: &Path) -> PathBuf {
     data_dir.join("settings.json")
 }
 
+/// Which links get a preview card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewedLinks {
+    None,
+    /// Only those [`horo_core::link_preview::is_known_site`] accepts.
+    KnownSites,
+    All,
+}
+
 impl Prefs {
     /// `key` was just reacted with: to the front of the recent ones.
     pub fn note_reaction(&mut self, key: &str) {
@@ -345,9 +355,15 @@ impl Prefs {
         self.recent_reactions.truncate(MAX_RECENT_REACTIONS);
     }
 
-    /// Whether links in a room may be fetched for a preview card.
-    pub fn previews_links(&self, room_encrypted: bool) -> bool {
-        self.link_previews && (!room_encrypted || self.link_previews_encrypted)
+    /// Which links in a room may be fetched for a preview card.
+    pub fn previewed_links(&self, room_encrypted: bool) -> PreviewedLinks {
+        if !self.link_previews {
+            PreviewedLinks::None
+        } else if room_encrypted && !self.link_previews_encrypted {
+            PreviewedLinks::KnownSites
+        } else {
+            PreviewedLinks::All
+        }
     }
 
     pub fn load(data_dir: &Path) -> Prefs {
@@ -395,16 +411,16 @@ mod tests {
     }
 
     #[test]
-    fn encrypted_rooms_preview_links_only_when_asked() {
+    fn encrypted_rooms_preview_only_known_sites_until_asked() {
         // Settings saved before the encrypted-room choice existed.
         let mut prefs: Prefs = serde_json::from_str(r#"{"linkPreviews":true}"#).unwrap();
-        assert!(prefs.previews_links(false));
-        assert!(!prefs.previews_links(true));
+        assert_eq!(prefs.previewed_links(false), PreviewedLinks::All);
+        assert_eq!(prefs.previewed_links(true), PreviewedLinks::KnownSites);
         prefs.link_previews_encrypted = true;
-        assert!(prefs.previews_links(true));
+        assert_eq!(prefs.previewed_links(true), PreviewedLinks::All);
         prefs.link_previews = false;
-        assert!(!prefs.previews_links(true));
-        assert!(!prefs.previews_links(false));
+        assert_eq!(prefs.previewed_links(true), PreviewedLinks::None);
+        assert_eq!(prefs.previewed_links(false), PreviewedLinks::None);
     }
 
     #[test]
