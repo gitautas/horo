@@ -444,7 +444,7 @@ async fn open_link(url: &str, token: &str, network: &Network, muted: bool) -> Re
     let identity = join.participant.as_ref().map(|p| p.identity.clone()).unwrap_or_default();
     let turn = turn_servers(&join.ice_servers);
     let (publisher, pub_events) = Peer::start(PeerConfig { estimate_upload: true, ..network(&format!("{identity}/pub"), &turn) }).await?;
-    let (subscriber, sub_events) = Peer::start(network(&format!("{identity}/sub"), &turn)).await?;
+    let (subscriber, sub_events) = Peer::start(PeerConfig { report_download: true, ..network(&format!("{identity}/sub"), &turn) }).await?;
     signal.add_track(AddTrack {
         cid: MIC_CID.into(),
         name: MIC_CID.into(),

@@ -702,8 +702,8 @@ fn stamp(frame: &horo_rtc::video::Frame) -> u16 {
     (0..16).filter(|i| frame.data[(block / 2 * frame.width + i * block + block / 2) as usize] > 128).fold(0, |tick, i| tick | 1 << i)
 }
 
-/// When Alice's upload narrows in [`with_a_narrow_upload`], opens up again,
-/// and the call ends, in seconds.
+/// When the link narrows in [`with_a_narrow_link`], opens up again, and the
+/// call ends, in seconds.
 const NARROW: f64 = 8.0;
 const WIDE: f64 = 23.0;
 const END: f64 = 50.0;
@@ -719,23 +719,30 @@ struct Second {
     estimate: u32,
 }
 
-/// Alice's upload narrows mid-call to `narrow_kbps`, and opens up again.
-/// Returns how it went, and how much of her voice Bob heard once she had had
-/// a few seconds to notice, in percent.
-async fn with_a_narrow_upload(url: &str, narrow_kbps: u32) -> ([Second; 50], usize) {
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Link {
+    AlicesUpload,
+    BobsDownload,
+}
+
+/// The way from Alice to Bob narrows mid-call to `narrow_kbps`, and opens up
+/// again. Returns how it went, and how much of her voice Bob heard once there
+/// had been a few seconds to notice, in percent.
+async fn with_a_narrow_link(url: &str, link: Link, narrow_kbps: u32) -> ([Second; 50], usize) {
     use std::sync::atomic::{AtomicU32, Ordering};
     #[cfg(feature = "cli")]
     let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::from_default_env()).with_test_writer().try_init();
-    let room = format!("narrow-{narrow_kbps}-{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
+    let room = format!("{link:?}-{narrow_kbps}-{:x}", SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos());
     let kbps = Arc::new(AtomicU32::new(8000));
     let bottleneck = kbps.clone();
     let network: Network = Arc::new(move |name, _| PeerConfig {
         host_addresses: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
         ice_tcp: false,
-        bottleneck: name.ends_with("/pub").then(|| bottleneck.clone()),
+        bottleneck: (link == Link::AlicesUpload && name == "alice/pub").then(|| bottleneck.clone()),
+        download_bottleneck: (link == Link::BobsDownload && name == "bob/sub").then(|| bottleneck.clone()),
         ..PeerConfig::default_for(name)
     });
-    let mut bob = Call::connect(url, &token("bob", &room), options()).await.expect("bob joins");
+    let mut bob = Call::connect(url, &token("bob", &room), CallOptions { network: network.clone(), ..Default::default() }).await.expect("bob joins");
     let mut alice = Call::connect(url, &token("alice", &room), CallOptions { network, ..Default::default() }).await.expect("alice joins");
     alice.call.set_camera(true);
     let mut seconds = [Second::default(); END as usize];
@@ -786,10 +793,22 @@ async fn with_a_narrow_upload(url: &str, narrow_kbps: u32) -> ([Second; 50], usi
 #[tokio::test(flavor = "multi_thread")]
 async fn a_narrow_upload_gets_a_smaller_picture_not_a_late_one() {
     let Some(url) = server() else { return };
-    let (seconds, heard) = with_a_narrow_upload(&url, 700).await;
+    let (seconds, heard) = with_a_narrow_link(&url, Link::AlicesUpload, 700).await;
     // A few seconds to notice, then steady.
     let settled = &seconds[NARROW as usize + 5..WIDE as usize];
     assert!(settled.iter().all(|s| s.sent < 750), "alice sends more than fits");
+    assert!(settled.iter().filter(|s| s.seen >= 8).count() + 2 >= settled.len(), "bob's picture of alice stutters");
+    assert!(settled.iter().filter(|s| s.late < 1000).count() + 2 >= settled.len(), "bob's picture of alice is late");
+    assert!(heard >= 90, "alice's voice broke up: {heard}%");
+    assert!(seconds[END as usize - 4..].iter().all(|s| s.height == 720), "the whole picture never came back");
+}
+
+/// The same for Bob's download: the server has to be told to send less.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_narrow_download_gets_a_smaller_picture_not_a_late_one() {
+    let Some(url) = server() else { return };
+    let (seconds, heard) = with_a_narrow_link(&url, Link::BobsDownload, 700).await;
+    let settled = &seconds[NARROW as usize + 5..WIDE as usize];
     assert!(settled.iter().filter(|s| s.seen >= 8).count() + 2 >= settled.len(), "bob's picture of alice stutters");
     assert!(settled.iter().filter(|s| s.late < 1000).count() + 2 >= settled.len(), "bob's picture of alice is late");
     assert!(heard >= 90, "alice's voice broke up: {heard}%");
@@ -801,6 +820,6 @@ async fn a_narrow_upload_gets_a_smaller_picture_not_a_late_one() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_very_narrow_upload_is_got_over() {
     let Some(url) = server() else { return };
-    let (seconds, _) = with_a_narrow_upload(&url, 250).await;
+    let (seconds, _) = with_a_narrow_link(&url, Link::AlicesUpload, 250).await;
     assert!(seconds[END as usize - 4..].iter().all(|s| s.sent > 1000), "alice never sent the whole picture again");
 }

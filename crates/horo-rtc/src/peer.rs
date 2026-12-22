@@ -53,6 +53,7 @@ use tokio::{
 };
 
 use crate::{
+    downlink::Downlink,
     turn::{Turn, TurnError, TurnEvent, frame_len},
     video::VideoCodec,
 };
@@ -116,10 +117,15 @@ pub struct PeerConfig {
     /// Estimate how much we can send, reported as [`PeerEvent::Upload`], and
     /// pace video to it. For the connection that publishes.
     pub estimate_upload: bool,
+    /// Find out how much we can receive, and tell the server. For the
+    /// connection that subscribes.
+    pub report_download: bool,
     /// A slow upload, simulated: no more than this many kbit/s leave, the
     /// rest queue for up to [`BOTTLENECK_QUEUE`] and are then lost. Can change
     /// while it runs. For tests.
     pub bottleneck: Option<Arc<AtomicU32>>,
+    /// The same for a slow download.
+    pub download_bottleneck: Option<Arc<AtomicU32>>,
 }
 
 /// Where the upload estimate starts, in kbit/s: enough for a camera, and
@@ -134,22 +140,22 @@ type Outbound = (Protocol, SocketAddr, SocketAddr, Vec<u8>);
 
 /// The [`PeerConfig::bottleneck`] at work: packets on their way through it,
 /// with when each is out.
-struct Bottleneck {
+struct Bottleneck<P> {
     kbps: Arc<AtomicU32>,
     free: Instant,
-    queue: std::collections::VecDeque<(Instant, Outbound)>,
+    queue: std::collections::VecDeque<(Instant, P)>,
 }
 
-impl Bottleneck {
-    /// Take in what's to be sent; give back what has made it through.
-    fn pass(&mut self, packets: Vec<Outbound>, now: Instant) -> Vec<Outbound> {
-        for packet in packets {
+impl<P> Bottleneck<P> {
+    /// Take in packets and their sizes; give back what has made it through.
+    fn pass(&mut self, packets: impl IntoIterator<Item = (usize, P)>, now: Instant) -> Vec<P> {
+        for (size, packet) in packets {
             let start = self.free.max(now);
             if start - now > BOTTLENECK_QUEUE {
                 continue;
             }
             // A kbit/s is a bit a millisecond. 28 bytes of IP and UDP headers.
-            let bits = (packet.3.len() + 28) as f64 * 8.0;
+            let bits = (size + 28) as f64 * 8.0;
             self.free = start + Duration::from_secs_f64(bits / f64::from(self.kbps.load(Ordering::Relaxed).max(1)) / 1000.0);
             self.queue.push_back((self.free, packet));
         }
@@ -211,7 +217,9 @@ impl PeerConfig {
             impairment: None,
             h264: None,
             estimate_upload: false,
+            report_download: false,
             bottleneck: None,
+            download_bottleneck: None,
         }
     }
 }
@@ -341,6 +349,8 @@ impl Peer {
             delayed_seq: 0,
             estimate_upload: config.estimate_upload,
             bottleneck: config.bottleneck.map(|kbps| Bottleneck { kbps, free: Instant::now(), queue: Default::default() }),
+            download: config.report_download.then(|| Downlink::new(Instant::now())),
+            download_bottleneck: config.download_bottleneck.map(|kbps| Bottleneck { kbps, free: Instant::now(), queue: Default::default() }),
         };
         // Rule 1: drain after the first mutations too.
         driver.drain()?;
@@ -762,7 +772,9 @@ struct Driver {
     delayed: std::collections::BinaryHeap<Delayed>,
     delayed_seq: u64,
     estimate_upload: bool,
-    bottleneck: Option<Bottleneck>,
+    bottleneck: Option<Bottleneck<Outbound>>,
+    download: Option<Downlink>,
+    download_bottleneck: Option<Bottleneck<Inbound>>,
 }
 
 impl Driver {
@@ -803,7 +815,9 @@ impl Driver {
         // At least once a second, for the path check in `tick`.
         let wake = relays.fold(self.timeout, Instant::min).min(Instant::now() + Duration::from_secs(1));
         let wake = self.delayed.peek().map_or(wake, |d| wake.min(d.at));
-        self.bottleneck.as_ref().and_then(|b| b.queue.front()).map_or(wake, |(at, _)| wake.min(*at))
+        let wake = self.bottleneck.as_ref().and_then(|b| b.queue.front()).map_or(wake, |(at, _)| wake.min(*at));
+        let wake = self.download_bottleneck.as_ref().and_then(|b| b.queue.front()).map_or(wake, |(at, _)| wake.min(*at));
+        self.download.as_ref().map_or(wake, |d| wake.min(d.next_poll()))
     }
 
     /// Rule 1: poll until str0m has nothing left but a timeout.
@@ -908,6 +922,20 @@ impl Driver {
                     }
                     let offer = SdpOffer::from_sdp_string(&sdp).map_err(|e| PeerError::Sdp(e.to_string()))?;
                     let answer = self.rtc.sdp_api().accept_offer(offer)?;
+                    if let Some(download) = &mut self.download {
+                        download.offered(&sdp);
+                        // LiveKit offers its lines as going both ways, so
+                        // str0m would issue sender reports for what we never
+                        // send, and put our receiver reports inside. LiveKit
+                        // doesn't look for them there, and without them it
+                        // never probes for a wider download.
+                        for mid in sdp.lines().filter_map(|line| line.strip_prefix("a=mid:")) {
+                            let mut api = self.rtc.direct_api();
+                            if let Some(ssrc) = api.stream_tx_by_mid(Mid::from(mid.trim()), None).map(|s| s.ssrc()) {
+                                api.remove_stream_tx(ssrc);
+                            }
+                        }
+                    }
                     self.drain()?;
                     self.nudge()?;
                     Ok(answer.to_sdp_string())
@@ -994,6 +1022,12 @@ impl Driver {
 
     /// A packet in: through the impairment, if there is one.
     fn arrive(&mut self, inbound: Inbound) -> Result<()> {
+        if let Some(bottleneck) = &mut self.download_bottleneck {
+            for inbound in bottleneck.pass([(inbound.data.len(), inbound)], Instant::now()) {
+                self.receive(inbound)?;
+            }
+            return Ok(());
+        }
         let Some(impairment) = self.impairment else { return self.receive(inbound) };
         let mut uniform = || {
             self.rng ^= self.rng << 13;
@@ -1038,6 +1072,9 @@ impl Driver {
         // Not STUN, DTLS, RTP or RTCP: nothing str0m wants. Drop it.
         let Ok(contents) = data.as_slice().try_into() else { return Ok(()) };
         self.rtc.handle_input(Input::Receive(now, Receive { proto, source, destination, contents }))?;
+        if let Some(download) = &mut self.download {
+            download.received(&data, now);
+        }
         self.drain()
     }
 
@@ -1048,6 +1085,19 @@ impl Driver {
         while self.delayed.peek().is_some_and(|d| d.at <= now) {
             let delayed = self.delayed.pop().expect("peeked");
             self.receive(delayed.inbound)?;
+        }
+        let through = self.download_bottleneck.as_mut().map(|b| b.pass([], now)).unwrap_or_default();
+        for inbound in through {
+            self.receive(inbound)?;
+        }
+        if let Some(download) = &mut self.download
+            && let Some(kbps) = download.poll(now)
+        {
+            let mut api = self.rtc.direct_api();
+            // Any one will do: it's for the whole connection.
+            if let Some(ssrc) = download.video().iter().map(|&ssrc| ssrc.into()).find(|ssrc| api.stream_rx(ssrc).is_some()) {
+                api.stream_rx(&ssrc).expect("found").request_remb(Bitrate::kbps(u64::from(kbps)));
+            }
         }
         for transport in self.transports.iter_mut().flatten() {
             if let Transport::Relay(relay) = transport
@@ -1074,7 +1124,7 @@ impl Driver {
         let tcp_index = self.transports.iter().position(|t| matches!(t, Some(Transport::Tcp { .. })));
         let mut packets = std::mem::take(&mut self.outbox);
         if let Some(bottleneck) = &mut self.bottleneck {
-            packets = bottleneck.pass(packets, now);
+            packets = bottleneck.pass(packets.into_iter().map(|p| (p.3.len(), p)), now);
         }
         for (proto, source, destination, data) in packets {
             let Some(transport) = self.transports.iter_mut().flatten().find(|t| match t {
@@ -1150,6 +1200,9 @@ impl Driver {
         // What the old network could take says nothing about this one.
         if self.estimate_upload {
             self.rtc.bwe().reset(Bitrate::kbps(UPLOAD_START));
+        }
+        if let Some(download) = &mut self.download {
+            download.reset(Instant::now());
         }
         tracing::info!("{}: restarted on {} new candidates", self.name, self.local_candidates.len());
 
@@ -1229,12 +1282,11 @@ mod tests {
     fn a_bottleneck_paces_queues_and_drops() {
         let start = Instant::now();
         let mut bottleneck = Bottleneck { kbps: Arc::new(AtomicU32::new(1000)), free: start, queue: Default::default() };
-        let address: SocketAddr = "127.0.0.1:1".parse().unwrap();
         // 1000 bytes on the wire each: 8 ms at 1 Mbit/s, 800 ms in all.
-        let packets = (0..100).map(|_| (Protocol::Udp, address, address, vec![0; 972])).collect();
+        let packets = (0..100).map(|n| (972, n));
         assert!(bottleneck.pass(packets, start).is_empty());
-        assert_eq!(bottleneck.pass(Vec::new(), start + Duration::from_millis(81)).len(), 10);
-        let rest = bottleneck.pass(Vec::new(), start + Duration::from_secs(5)).len();
+        assert_eq!(bottleneck.pass([], start + Duration::from_millis(81)).len(), 10);
+        let rest = bottleneck.pass([], start + Duration::from_secs(5)).len();
         assert!((26..=30).contains(&rest), "{rest} of what didn't fit the queue");
     }
 

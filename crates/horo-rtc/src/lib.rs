@@ -33,6 +33,8 @@ pub mod devices;
 #[cfg(feature = "media")]
 pub mod livekit;
 #[cfg(feature = "media")]
+mod downlink;
+#[cfg(feature = "media")]
 pub mod peer;
 #[cfg(feature = "media")]
 pub mod turn;
