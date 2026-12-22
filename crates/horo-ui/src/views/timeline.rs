@@ -3067,7 +3067,7 @@ impl Timeline {
             }
             ContentDto::File { body, media } => {
                 // Android has an app to open most files with; its card can save too.
-                let open = if cfg!(target_os = "android") { Open::Elsewhere(self.store.clone()) } else { Open::Save };
+                let open = if cfg!(target_os = "android") { Open::Elsewhere(self.store.clone()) } else { Open::Save(self.store.clone()) };
                 content::card(&id, "📎", body, media, open, palette, cx)
             }
             ContentDto::Poll { question, answers, total_votes, ended } => {

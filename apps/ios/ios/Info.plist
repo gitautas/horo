@@ -44,6 +44,8 @@
 	<string>horo uses the camera to take photos and videos you send, and for video in calls.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>horo uses the microphone for calls and voice messages.</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>horo adds the pictures and videos you save to your photos.</string>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiresFullScreen</key>

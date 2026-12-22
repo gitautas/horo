@@ -534,8 +534,8 @@ pub enum Open {
     /// Open it in another app, with "save" beside it; the store says so when
     /// it can't be fetched, and how saving went.
     Elsewhere(Entity<Store>),
-    /// Ask where, then save it.
-    Save,
+    /// Ask where, then save it; the store says so when it can't be.
+    Save(Entity<Store>),
 }
 
 /// Video, audio or a file: a card with its name and size. Video shows its
@@ -549,14 +549,12 @@ pub fn card(id: &str, glyph: &str, body: &str, media: &MediaInfoDto, open: Open,
             Media::image(mxc, Some(((w * 2.) as u32, (h * 2.) as u32)), cx).map(|image| (image, w, h))
         });
     let details = [media.duration_ms.map(duration), media.size.map(bytes)].into_iter().flatten().collect::<Vec<_>>().join(" · ");
-    let on_its_way = match &open {
-        Open::Elsewhere(store) => media.mxc.as_ref().is_some_and(|mxc| store.read(cx).fetching.contains(mxc)),
-        Open::Save => false,
-    };
+    let (Open::Elsewhere(store) | Open::Save(store)) = &open;
+    let on_its_way = media.mxc.as_ref().is_some_and(|mxc| store.read(cx).fetching.contains(mxc));
     let action = match open {
         _ if on_its_way => "downloading…",
         Open::Elsewhere(_) => "open",
-        Open::Save => "save",
+        Open::Save(_) => "save",
     };
     let (mxc, name, mime) = (media.mxc.clone(), body.to_owned(), media.mimetype.clone());
     let also_save = match &open {
@@ -576,7 +574,7 @@ pub fn card(id: &str, glyph: &str, body: &str, media: &MediaInfoDto, open: Open,
                     save_media(mxc.clone(), name.clone(), Some(store.clone()), cx);
                 })
         }),
-        Open::Save => None,
+        Open::Save(_) => None,
     };
     v_flex()
         .id(ElementId::Name(SharedString::from(format!("{id}/card"))))
@@ -618,7 +616,7 @@ pub fn card(id: &str, glyph: &str, body: &str, media: &MediaInfoDto, open: Open,
             let Some(mxc) = mxc.clone() else { return };
             match &open {
                 Open::Elsewhere(store) => open_externally(mxc, name.clone(), mime.clone(), store.clone(), cx),
-                Open::Save => save(mxc, name.clone(), cx),
+                Open::Save(store) => save_media(mxc, name.clone(), Some(store.clone()), cx),
             }
         })
         .into_any_element()
@@ -751,8 +749,55 @@ pub(crate) fn save_media(mxc: String, name: String, store: Option<Entity<Store>>
     .detach();
 }
 
+/// Fetch it, then offer it in iOS's share sheet, which saves a picture to
+/// Photos and anything to Files. The sheet goes by the file's name, so it
+/// gets an extension by what's inside, as Android's does.
+#[cfg(target_os = "ios")]
+pub(crate) fn save_media(mxc: String, name: String, store: Option<Entity<Store>>, cx: &mut App) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join("horo-saving").join(id.to_string());
+    if store.as_ref().is_some_and(|store| !fetching(store, &mxc, true, cx)) {
+        return;
+    }
+    let backend = Backend::global(cx);
+    let task = backend.run({
+        let (state, mxc, name, dir) = (backend.state.clone(), mxc.clone(), name.clone(), dir.clone());
+        async move {
+            let media = core_media::fetch(&state.core().await.map_err(|e| e.to_string())?.client, &mxc, None, None).await.map_err(|e| e.to_string())?;
+            let file = dir.join(safe_name(&name, Some(&media.mime)));
+            tokio::fs::create_dir_all(&dir).await.map_err(|e| e.to_string())?;
+            tokio::fs::write(&file, media.bytes).await.map_err(|e| e.to_string())?;
+            Ok::<_, String>(file)
+        }
+    });
+    cx.spawn(async move |cx| {
+        let fetched = task.await.map_err(|e| e.to_string()).flatten();
+        if let Some(store) = &store {
+            cx.update(|cx| fetching(store, &mxc, false, cx));
+        }
+        let saved = match fetched {
+            Ok(file) => crate::share::save_file(&file).await,
+            Err(e) => Err(e),
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        let (tone, message) = match saved {
+            Ok(true) => (crate::store::Tone::Info, format!("saved {name}")),
+            Ok(false) => return,
+            Err(e) => {
+                tracing::warn!("couldn't save {name}: {e}");
+                (crate::store::Tone::Error, format!("couldn't save {name}: {e}"))
+            }
+        };
+        if let Some(store) = store {
+            cx.update(|cx| store.update(cx, |s, cx| s.show_banner(tone, message, cx)));
+        }
+    })
+    .detach();
+}
+
 /// Ask where to put it, then download it there and show it.
-#[cfg(not(target_os = "android"))]
+#[cfg(desktop)]
 pub(crate) fn save_media(mxc: String, name: String, store: Option<Entity<Store>>, cx: &mut App) {
     let downloads = std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads")).unwrap_or_else(std::env::temp_dir);
     let chosen = cx.prompt_for_new_path(&downloads, Some(&safe_name(&name, None)));
@@ -783,10 +828,6 @@ pub(crate) fn save_media(mxc: String, name: String, store: Option<Entity<Store>>
     .detach();
 }
 
-fn save(mxc: String, name: String, cx: &mut App) {
-    save_media(mxc, name, None, cx);
-}
-
 /// A file name that can't climb out of its directory, with an extension
 /// the player will recognise.
 fn safe_name(name: &str, mime: Option<&str>) -> String {
@@ -803,6 +844,10 @@ fn safe_name(name: &str, mime: Option<&str>) -> String {
         Some("audio/ogg") => ".ogg",
         Some("audio/mpeg") => ".mp3",
         Some("audio/mp4") => ".m4a",
+        Some("image/png") => ".png",
+        Some("image/jpeg") => ".jpg",
+        Some("image/gif") => ".gif",
+        Some("image/webp") => ".webp",
         _ => "",
     };
     format!("{base}{extension}")
@@ -840,6 +885,8 @@ mod tests {
         assert_eq!(safe_name("../../etc/passwd", None), "_.._etc_passwd");
         assert_eq!(safe_name(".hidden", None), "hidden");
         assert_eq!(safe_name("clip", Some("video/mp4")), "clip.mp4");
+        assert_eq!(safe_name("sticker", Some("image/png")), "sticker.png");
+        assert_eq!(safe_name("photo.jpg", Some("image/png")), "photo.jpg");
         assert_eq!(safe_name("", None), "attachment");
     }
 

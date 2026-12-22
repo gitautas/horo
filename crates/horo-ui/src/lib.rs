@@ -38,6 +38,8 @@ pub mod resume;
 pub mod presence;
 pub mod rich;
 pub mod rooms;
+#[cfg(target_os = "ios")]
+pub mod share;
 #[cfg(not(apple))]
 pub mod picture;
 #[cfg(any(test, target_os = "android"))]
