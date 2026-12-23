@@ -410,6 +410,11 @@ pub enum VerifyAction {
 
 impl EventEmitter<horo_core::dto::TimelineUpdate> for Store {}
 
+/// A voice message is being recorded: whatever's playing pauses.
+pub struct RecordingStarted;
+
+impl EventEmitter<RecordingStarted> for Store {}
+
 /// Spaces are recomputed from the room list, at most this often.
 const SPACES_EVERY: Duration = Duration::from_secs(2);
 

@@ -28,7 +28,7 @@ use crate::{
     media::Media,
     mentions::{self, Person},
     packs::{self, Picked},
-    store::Store,
+    store::{RecordingStarted, Store},
     theme::{Palette, corner, space, text},
     views::{
         avatar::avatar,
@@ -60,9 +60,8 @@ pub struct Composer {
     picker: Option<(gpui::Point<gpui::Pixels>, Entity<EmojiPicker>)>,
     /// Custom emotes matching the `:shortcode` being typed.
     completing: Option<Completing>,
-    /// A voice message being recorded, and its recent levels for the meter.
+    /// A voice message being recorded.
     recording: Option<Recording>,
-    levels: std::collections::VecDeque<f32>,
     /// When we last told the room we're typing; `None` when we aren't.
     typing_sent: Option<std::time::Instant>,
     /// The room's members, for `@` suggestions: fetched the first time
@@ -237,7 +236,6 @@ impl Composer {
             picker: None,
             completing: None,
             recording: None,
-            levels: Default::default(),
             typing_sent: None,
             people: None,
             people_loading: false,
@@ -558,14 +556,20 @@ impl Composer {
 
     /// Start recording a voice message from the chosen microphone.
     /// The strip shows at once; the microphone opens in the background.
-    fn start_recording(&mut self, cx: &mut Context<Self>) {
+    fn start_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.recording.is_some() {
             return;
         }
+        // The strip takes the field's place, and a phone's keyboard goes with
+        // it: let go of the focus too, or it comes back up when it's sent.
+        if !cfg!(desktop) {
+            window.blur(cx);
+        }
         let microphone = self.store.read(cx).prefs.audio_input.clone();
         self.recording = Some(Recording::Starting);
-        self.levels.clear();
         self.error = None;
+        // A message playing would be recorded too.
+        self.store.update(cx, |_, cx| cx.emit(RecordingStarted));
         cx.notify();
         let opening = cx.background_spawn(async move { horo_rtc::voice::Recorder::start(microphone.as_deref()) });
         cx.spawn(async move |this, cx| {
@@ -589,9 +593,20 @@ impl Composer {
     }
 
     fn cancel_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Dropping it stops the microphone; nothing is kept.
-        self.recording = None;
-        self.input.update(cx, |state, cx| state.focus(window, cx));
+        // Dropping it stops the microphone, which can take a moment: off the
+        // UI thread. Nothing is kept.
+        if let Some(Recording::Live { recorder, .. }) = self.recording.take() {
+            cx.background_spawn(async move { drop(recorder) }).detach();
+        }
+        self.after_recording(window, cx);
+    }
+
+    /// Back to the box: ready to type into on the desktop. On a phone that
+    /// would bring the keyboard up over the messages.
+    fn after_recording(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(desktop) {
+            self.input.update(cx, |state, cx| state.focus(window, cx));
+        }
         cx.notify();
     }
 
@@ -601,20 +616,15 @@ impl Composer {
             return;
         }
         let Some(Recording::Live { recorder, .. }) = self.recording.take() else { return };
-        self.input.update(cx, |state, cx| state.focus(window, cx));
-        cx.notify();
-        let note = match recorder.finish() {
-            Ok(Some(note)) => note,
-            Ok(None) => return,
-            Err(e) => {
-                self.error = Some(e.to_string().into());
-                return;
-            }
-        };
+        self.after_recording(window, cx);
         let backend = Backend::global(cx);
-        let task = backend.run({
-            let (state, room_id, thread) = (backend.state.clone(), self.room_id.clone(), self.thread_root.clone());
-            async move { timeline::send_voice(&*state.core().await?, &room_id, thread.as_deref(), note.bytes, note.duration, note.waveform).await }
+        let (state, room_id, thread) = (backend.state.clone(), self.room_id.clone(), self.thread_root.clone());
+        // Stopping the microphone and making the file take a moment.
+        let finishing = cx.background_spawn(async move { recorder.finish() });
+        let task = backend.run(async move {
+            let note = finishing.await.map_err(|e| horo_core::Error::Other(e.to_string()))?;
+            let Some(note) = note else { return Err(horo_core::Error::Other("the microphone heard nothing".into())) };
+            timeline::send_voice(&*state.core().await?, &room_id, thread.as_deref(), note.bytes, note.duration, note.waveform).await
         });
         cx.spawn(async move |this, cx| {
             let error = match task.await {
@@ -635,22 +645,19 @@ impl Composer {
 
     /// The box while recording: cancel, the time and a live meter, send.
     fn recording_strip(&mut self, palette: &Palette, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let (elapsed, level) = match &self.recording {
-            Some(Recording::Live { recorder, .. }) => (recorder.elapsed(), recorder.level()),
+        let (elapsed, levels) = match &self.recording {
+            Some(Recording::Live { recorder, .. }) => (recorder.elapsed(), recorder.meter(METER_BARS)),
             _ => Default::default(),
         };
         let starting = matches!(self.recording, Some(Recording::Starting));
-        self.levels.push_back(level);
-        while self.levels.len() > METER_BARS {
-            self.levels.pop_front();
-        }
         let secs = elapsed.as_secs();
-        let mut meter = h_flex().flex_1().min_w_0().h(zpx(24.)).items_center().justify_end().gap(zpx(2.));
-        for _ in self.levels.len()..METER_BARS {
-            meter = meter.child(div().w(zpx(3.)).h(zpx(3.)).rounded_full().bg(palette.border));
+        let mut meter = h_flex().flex_1().min_w_0().overflow_hidden().h(zpx(24.)).items_center().justify_end().gap(zpx(2.));
+        // A phone is too narrow for them all: the oldest are cut off.
+        for _ in levels.len()..METER_BARS {
+            meter = meter.child(div().flex_none().w(zpx(3.)).h(zpx(3.)).rounded_full().bg(palette.border));
         }
-        for level in &self.levels {
-            meter = meter.child(div().w(zpx(3.)).h(zpx(3. + 19. * level)).rounded_full().bg(palette.danger));
+        for level in levels {
+            meter = meter.child(div().flex_none().w(zpx(3.)).h(zpx(3. + 19. * level)).rounded_full().bg(palette.danger));
         }
         h_flex()
             .flex_1()
@@ -1338,7 +1345,7 @@ impl Render for Composer {
                                 } else if can_send {
                                     this.send(window, cx)
                                 } else {
-                                    this.start_recording(cx)
+                                    this.start_recording(window, cx)
                                 }
                             })),
                     )

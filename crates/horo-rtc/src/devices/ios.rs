@@ -36,7 +36,9 @@
 //!
 //! Outside a call (a voice message, the settings' meter) the microphone is
 //! cpal's, as on the desktop, but the session is still this module's:
-//! [`Microphone`] asks, and holds the session open for recording.
+//! [`Microphone`] asks, and holds the session open for recording. A
+//! [`Watch`] listens to the same notifications for them, as cpal takes every
+//! route change for a lost device.
 
 use std::{
     ffi::c_void,
@@ -47,7 +49,7 @@ use std::{
         mpsc,
     },
     thread::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use block2::RcBlock;
@@ -71,6 +73,8 @@ use objc2_avf_audio::{
     AVAudioSessionModeDefault, AVAudioSessionModeVoiceChat, AVAudioSessionRecordPermission, AVAudioSessionRouteChangeNotification,
     AVAudioSessionSetActiveOptions,
 };
+#[cfg(test)]
+use objc2_avf_audio::{AVAudioSessionRouteChangeReason, AVAudioSessionRouteChangeReasonKey};
 use objc2_core_audio_types::{
     AudioBuffer, AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, kAudioFormatFlagIsFloat,
     kAudioFormatFlagIsNonInterleaved, kAudioFormatFlagIsPacked, kAudioFormatLinearPCM,
@@ -246,6 +250,8 @@ impl Drop for Microphone {
 pub struct Listening(());
 
 impl Listening {
+    /// Hold the session for listening. Off the UI thread if it can be: iOS
+    /// may be busy giving the session back.
     pub fn claim() -> Listening {
         let mut users = users();
         users.listening += 1;
@@ -266,6 +272,72 @@ impl Drop for Listening {
     fn drop(&mut self) {
         users().listening -= 1;
         release_session();
+    }
+}
+
+/// Make the session active before something is played, if a player,
+/// microphone or call holds it: an interruption or a spell in the background
+/// ends it. Without a holder (a notification's sound) it's iOS's to manage.
+pub(super) fn wake_session() -> Result<()> {
+    let users = users();
+    if users.calls == 0 && users.microphones == 0 && users.listening == 0 {
+        return Ok(());
+    }
+    unsafe { AVAudioSession::sharedInstance().setActive_error(true) }
+        .map_err(|e| DeviceError::Cpal(format!("audio session activation: {}", e.localizedDescription())))
+}
+
+/// How long a stream may stand still before it's opened again: iOS ends the
+/// session of an app it suspends without always saying so.
+const STALLED: Duration = Duration::from_secs(1);
+
+/// Says when a cpal stream has to be opened again. cpal calls it lost at
+/// every route change, and setting the session up is one: reopening for that
+/// set the session up again, so it never ended. As in a call, only a new
+/// hardware rate, the end of an interruption or the media services
+/// restarting need it, and a stream that has stopped moving.
+pub(super) struct Watch {
+    events: Arc<Events>,
+    _observers: Observers,
+    /// Something else (a phone call, Siri) has the audio.
+    interrupted: bool,
+    /// When samples last moved.
+    moved: Instant,
+}
+
+impl Watch {
+    pub(super) fn start() -> Watch {
+        let events = Arc::new(Events::default());
+        let observers = Observers::register(&events);
+        Watch { events, _observers: observers, interrupted: false, moved: Instant::now() }
+    }
+
+    /// Why the stream open at `rate` must be opened again, if it must;
+    /// `moved` is whether samples went through it since the last time.
+    pub(super) fn reopen(&mut self, rate: u32, moved: bool) -> Option<String> {
+        if moved {
+            self.moved = Instant::now();
+        }
+        if self.events.interrupted.load(Ordering::Relaxed) {
+            self.interrupted = true;
+        }
+        // Not every interruption is said to be over, but horo in front again
+        // means whatever it was has gone.
+        if self.events.in_front.swap(false, Ordering::Relaxed) {
+            self.interrupted = false;
+        }
+        let why = self.events.take_reopen(Some(rate));
+        let why = why.or_else(|| (!self.interrupted && self.moved.elapsed() >= STALLED).then(|| "it stopped moving".to_owned()));
+        if why.is_some() {
+            self.interrupted = false;
+            self.moved = Instant::now();
+        }
+        why
+    }
+
+    /// The stream was opened again: it has until [`STALLED`] to move.
+    pub(super) fn opened(&mut self) {
+        self.moved = Instant::now();
     }
 }
 
@@ -434,6 +506,8 @@ struct Events {
     /// The user allowed the microphone: open again, as what's open hears
     /// silence.
     allowed: AtomicBool,
+    /// The app came to the front (only [`Watch`] looks).
+    in_front: AtomicBool,
 }
 
 impl Events {
@@ -493,6 +567,9 @@ impl Observers {
         observe(unsafe { AVAudioSessionRouteChangeNotification }, Box::new(move |_| e.route_changed.store(true, Ordering::Relaxed)));
         let e = events.clone();
         observe(unsafe { AVAudioSessionMediaServicesWereResetNotification }, Box::new(move |_| e.reset.store(true, Ordering::Relaxed)));
+        let e = events.clone();
+        // UIKit's `UIApplicationDidBecomeActiveNotification`, by its name.
+        observe(Some(objc2_foundation::ns_string!("UIApplicationDidBecomeActiveNotification")), Box::new(move |_| e.in_front.store(true, Ordering::Relaxed)));
         Observers(tokens)
     }
 }
@@ -553,13 +630,12 @@ fn activate_session(voice_processing: bool) -> Result<u32> {
         let (Some(category), Some(mode)) = (category, mode) else {
             return Err(DeviceError::Cpal("audio session: category or mode missing".into()));
         };
-        session
-            .setCategory_mode_options_error(
-                category,
-                mode,
-                AVAudioSessionCategoryOptions::DefaultToSpeaker | AVAudioSessionCategoryOptions::AllowBluetoothHFP,
-            )
-            .map_err(|e| failed("category", e))?;
+        let options = AVAudioSessionCategoryOptions::DefaultToSpeaker | AVAudioSessionCategoryOptions::AllowBluetoothHFP;
+        // Only when it isn't so already: setting it is a route change, which
+        // whatever else is playing has to follow.
+        if !(session.category().isEqualToString(category) && session.mode().isEqualToString(mode) && session.categoryOptions() == options) {
+            session.setCategory_mode_options_error(category, mode, options).map_err(|e| failed("category", e))?;
+        }
         // Preferences only: the hardware may run at another rate (a
         // Bluetooth headset's 16 kHz), which the resamplers take care of.
         let _ = session.setPreferredSampleRate_error(SAMPLE_RATE as f64);
@@ -796,6 +872,39 @@ mod tests {
         let before = duplex.capture_stats.frames.load(Ordering::Relaxed);
         std::thread::sleep(wait);
         duplex.capture_stats.frames.load(Ordering::Relaxed) - before
+    }
+
+    /// Post a route change with its reason, the way iOS does.
+    fn post_route_change(reason: AVAudioSessionRouteChangeReason) {
+        use objc2_foundation::{NSDictionary, NSString};
+        let key: &NSString = unsafe { AVAudioSessionRouteChangeReasonKey }.unwrap();
+        let value = NSNumber::numberWithUnsignedInteger(reason.0);
+        let info = NSDictionary::<NSString, NSNumber>::from_slices(&[key], &[&*value]);
+        let info = unsafe { Retained::cast_unchecked::<NSDictionary>(info) };
+        let center = NSNotificationCenter::defaultCenter();
+        unsafe { center.postNotificationName_object_userInfo(AVAudioSessionRouteChangeNotification.unwrap(), None, Some(&info)) };
+    }
+
+    /// A voice message's microphone, with something playing beside it. On a
+    /// phone, setting the session up is itself a route change; it used to
+    /// make both of them open again, over and over, and cut holes in the
+    /// recording. (The simulator doesn't post it, so the test does.)
+    #[test]
+    #[ignore = "opens the device's audio"]
+    fn a_recording_has_no_holes() {
+        use super::super::{Capture, Playback};
+        let speaker = Playback::start(None, |frame: &mut [f32; FRAME]| frame.fill(0.0)).expect("the loudspeaker starts");
+        let microphone = Capture::start(None, |_: &[f32; FRAME]| {}).expect("the microphone starts");
+        let before = speaker.stats.frames.load(Ordering::Relaxed);
+        for _ in 0..4 {
+            post_route_change(AVAudioSessionRouteChangeReason::CategoryChange);
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let (heard, played) = (microphone.stats.frames.load(Ordering::Relaxed), speaker.stats.frames.load(Ordering::Relaxed) - before);
+        eprintln!("heard={heard} played={played}");
+        // Four seconds are 200 frames; allow for start-up.
+        assert!(heard >= 180, "the microphone delivered {heard} frames");
+        assert!(played >= 180, "the loudspeaker asked for {played} frames");
     }
 
     /// What iOS posts, posted by hand: an interruption and its end, the

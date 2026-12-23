@@ -11,9 +11,9 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -96,13 +96,10 @@ impl Recorder {
         crate::audio::FRAME_DURATION * frames as u32
     }
 
-    /// The last ~200 ms's level, 0 to 1, for a live meter.
-    pub fn level(&self) -> f32 {
-        let taken = self.taken.lock();
-        let Ok(taken) = taken else { return 0. };
-        let recent = taken.levels.iter().rev().take(10);
-        let peak = recent.fold(0f32, |a, &b| a.max(b));
-        loudness(peak)
+    /// The last `bars` levels, 0 to 1 and oldest first, for a live meter:
+    /// one per [`METER_FRAMES`], however often it's asked. Fewer at the start.
+    pub fn meter(&self, bars: usize) -> Vec<f32> {
+        self.taken.lock().map(|taken| meter(&taken.levels, bars)).unwrap_or_default()
     }
 
     /// Stop and make the file. `None` when nothing was recorded.
@@ -241,6 +238,15 @@ impl Loopback {
     }
 }
 
+/// How many frames one bar of a live meter covers: 80 ms.
+const METER_FRAMES: usize = 4;
+
+/// The last `bars` whole bars of `levels`, each the loudest of its frames.
+fn meter(levels: &[f32], bars: usize) -> Vec<f32> {
+    let whole = levels.as_chunks::<METER_FRAMES>().0;
+    whole[whole.len().saturating_sub(bars)..].iter().map(|bar| loudness(bar.iter().copied().fold(0., f32::max))).collect()
+}
+
 /// An RMS level as a 0-to-1 loudness: a square root lifts quiet speech
 /// into view, the way voice-message waveforms are usually drawn.
 fn loudness(rms: f32) -> f32 {
@@ -293,17 +299,23 @@ struct Playhead {
     volume: f32,
 }
 
-/// Decoded audio, playing through the speaker.
-pub struct VoicePlayer {
-    head: Arc<Mutex<Playhead>>,
+/// How long the speaker stays open once nothing plays: long enough for the
+/// end to be heard and for a quick pause.
+const LINGER: Duration = Duration::from_secs(1);
+
+/// The speaker, open for a [`VoicePlayer`].
+struct Speaker {
     _playback: Playback,
+    /// Heard with the ring switch on silent, and not cut off when a
+    /// microphone gives the audio session back. Given back after it stops.
+    #[cfg(target_os = "ios")]
+    _session: crate::devices::Listening,
 }
 
-impl VoicePlayer {
-    /// Start playing `samples` (48 kHz mono) on `device` (the default when
-    /// `None`).
-    pub fn start(samples: Vec<f32>, device: Option<&str>) -> Result<VoicePlayer> {
-        let head = Arc::new(Mutex::new(Playhead { samples: Arc::new(samples), at: 0, playing: true, volume: 1. }));
+impl Speaker {
+    fn open(head: &Arc<Mutex<Playhead>>, device: Option<&str>) -> Result<Speaker> {
+        #[cfg(target_os = "ios")]
+        let session = crate::devices::Listening::claim();
         let source = head.clone();
         let playback = Playback::start(device, move |frame: &mut [f32; FRAME]| {
             frame.fill(0.);
@@ -321,7 +333,79 @@ impl VoicePlayer {
                 head.playing = false;
             }
         })?;
-        Ok(VoicePlayer { head, _playback: playback })
+        Ok(Speaker {
+            _playback: playback,
+            #[cfg(target_os = "ios")]
+            _session: session,
+        })
+    }
+}
+
+/// Decoded audio, playing through the speaker. The speaker is only open
+/// while it plays, so a finished or paused message doesn't hold it (or, on a
+/// phone, keep other apps' music stopped).
+pub struct VoicePlayer {
+    head: Arc<Mutex<Playhead>>,
+    closed: Arc<AtomicBool>,
+    /// Opens and closes the speaker, so nothing here waits for it.
+    keeper: std::thread::Thread,
+}
+
+impl Drop for VoicePlayer {
+    fn drop(&mut self) {
+        // Silent at once; the keeper closes the speaker.
+        if let Ok(mut head) = self.head.lock() {
+            head.playing = false;
+        }
+        self.closed.store(true, Ordering::Relaxed);
+        self.keeper.unpark();
+    }
+}
+
+/// Keep the speaker open while `head` plays, until `closed`.
+fn keep_speaker(speaker: Speaker, head: Arc<Mutex<Playhead>>, closed: Arc<AtomicBool>, device: Option<String>) {
+    let mut speaker = Some(speaker);
+    let mut quiet: Option<Instant> = None;
+    while !closed.load(Ordering::Relaxed) {
+        let playing = head.lock().is_ok_and(|h| h.playing);
+        if playing {
+            quiet = None;
+            if speaker.is_none() {
+                match Speaker::open(&head, device.as_deref()) {
+                    Ok(opened) => speaker = Some(opened),
+                    Err(e) => {
+                        tracing::warn!("playing a voice message: {e}");
+                        if let Ok(mut head) = head.lock() {
+                            head.playing = false;
+                        }
+                    }
+                }
+            }
+        } else if speaker.is_none() {
+            // Until it's played again, or dropped.
+            std::thread::park();
+            continue;
+        } else if quiet.get_or_insert_with(Instant::now).elapsed() >= LINGER {
+            speaker = None;
+            quiet = None;
+        }
+        std::thread::park_timeout(Duration::from_millis(50));
+    }
+}
+
+impl VoicePlayer {
+    /// Start playing `samples` (48 kHz mono) on `device` (the default when
+    /// `None`). Waits for the speaker to open: off the UI thread.
+    pub fn start(samples: Vec<f32>, device: Option<&str>) -> Result<VoicePlayer> {
+        let head = Arc::new(Mutex::new(Playhead { samples: Arc::new(samples), at: 0, playing: true, volume: 1. }));
+        let speaker = Speaker::open(&head, device)?;
+        let closed = Arc::new(AtomicBool::new(false));
+        let (kept, close, device) = (head.clone(), closed.clone(), device.map(str::to_owned));
+        let keeper = std::thread::Builder::new()
+            .name("horo-voice-note".into())
+            .spawn(move || keep_speaker(speaker, kept, close, device))
+            .map_err(|e| DeviceError::Cpal(e.to_string()))?;
+        Ok(VoicePlayer { head, closed, keeper: keeper.thread().clone() })
     }
 
     pub fn is_playing(&self) -> bool {
@@ -335,6 +419,14 @@ impl VoicePlayer {
                 head.at = 0;
             }
             head.playing = !head.playing;
+        }
+        self.keeper.unpark();
+    }
+
+    /// Pause, if it's playing.
+    pub fn pause(&self) {
+        if let Ok(mut head) = self.head.lock() {
+            head.playing = false;
         }
     }
 
@@ -363,6 +455,34 @@ mod tests {
         assert!(waveform(&[0.5; 1000], WAVEFORM_POINTS).iter().all(|&p| (0. ..=1.).contains(&p)));
         assert_eq!(waveform(&[0.5; 1000], WAVEFORM_POINTS).len(), WAVEFORM_POINTS);
         assert!(waveform(&[], 10).is_empty());
+    }
+
+    #[test]
+    fn the_meter_moves_with_the_recording_not_the_screen() {
+        // Three whole bars and a started one, which isn't shown yet.
+        let levels = [[0.0; 4], [0.25; 4], [1.0; 4]].concat().into_iter().chain([1.0]).collect::<Vec<_>>();
+        assert_eq!(meter(&levels, 36), vec![0.0, loudness(0.25), 1.0]);
+        assert_eq!(meter(&levels, 2), vec![loudness(0.25), 1.0]);
+        assert!(meter(&[1.0; 3], 36).is_empty());
+    }
+
+    /// It plays to the end, gives the speaker back, and plays again.
+    #[test]
+    #[ignore = "opens the device's audio"]
+    fn a_player_lets_go_of_the_speaker_and_plays_again() {
+        let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let player = VoicePlayer::start(vec![0.; SAMPLE_RATE as usize / 2], None).expect("the loudspeaker opens");
+        // The keeper, the player and an open speaker each hold the playhead.
+        assert_eq!(Arc::strong_count(&player.head), 3);
+        assert!(player.is_playing());
+        wait(1000);
+        assert!(!player.is_playing(), "it ends");
+        wait(1500);
+        assert_eq!(Arc::strong_count(&player.head), 2, "the speaker is closed");
+        player.toggle();
+        wait(400);
+        assert!(player.position().0 > 0., "it starts over");
+        assert_eq!(Arc::strong_count(&player.head), 3, "with the speaker open");
     }
 
     #[test]

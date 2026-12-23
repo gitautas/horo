@@ -37,6 +37,8 @@ mod convert;
 pub mod ios;
 #[cfg(target_os = "ios")]
 pub use ios::Listening;
+#[cfg(target_os = "ios")]
+use ios::Watch;
 // The audio path's shape, which the devices convert to and from.
 pub use crate::audio::{FRAME, SAMPLE_RATE};
 pub use convert::{FromFrames, ToFrames};
@@ -226,6 +228,24 @@ impl Drop for Capture {
 /// between tries while it won't open.
 const REOPEN_AFTER: Duration = Duration::from_millis(300);
 
+/// Says when a stream has to be opened again besides when cpal says so,
+/// which only iOS needs ([`ios::Watch`]).
+#[cfg(not(target_os = "ios"))]
+struct Watch;
+
+#[cfg(not(target_os = "ios"))]
+impl Watch {
+    fn start() -> Watch {
+        Watch
+    }
+
+    fn reopen(&mut self, _rate: u32, _moved: bool) -> Option<String> {
+        None
+    }
+
+    fn opened(&mut self) {}
+}
+
 /// Set by a stream's error callback when cpal has given the stream up: the
 /// device went away, or its sample rate changed under us (Bluetooth
 /// headphones do, between their music and headset modes, whenever any app
@@ -235,6 +255,10 @@ fn on_stream_error(which: &'static str, lost: Arc<AtomicBool>) -> impl FnMut(cpa
     move |e| match e.kind() {
         // An overrun or a followed route change: the stream carries on.
         cpal::ErrorKind::Xrun | cpal::ErrorKind::DeviceChanged => tracing::debug!("{which}: {e}"),
+        // On iOS these are the audio session's notifications, any route
+        // change among them, and the stream carries on: `Watch` knows which
+        // of them matter.
+        cpal::ErrorKind::StreamInvalidated | cpal::ErrorKind::DeviceNotAvailable if cfg!(target_os = "ios") => tracing::debug!("{which}: {e}"),
         _ => {
             tracing::warn!("{which} stopped ({e}); reopening it");
             lost.store(true, Ordering::Relaxed);
@@ -287,6 +311,8 @@ fn capture_thread(
         return;
     }
     let lost = Arc::new(AtomicBool::new(false));
+    // From before the first open, so nothing in between is missed.
+    let mut watch = Watch::start();
     let open = |device_id: Option<&str>| {
         lost.store(false, Ordering::Relaxed);
         #[cfg(target_os = "ios")]
@@ -307,7 +333,7 @@ fn capture_thread(
         let frames = ToFrames::new(rate).map_err(DeviceError::Resampler)?;
         Ok((stream, consumer, frames, rate))
     };
-    let (mut stream, mut consumer, mut frames, rate) = match open(device_id.as_deref()) {
+    let (mut stream, mut consumer, mut frames, mut rate) = match open(device_id.as_deref()) {
         Ok(ok) => ok,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -317,18 +343,27 @@ fn capture_thread(
     let _ = ready.send(Ok(rate));
 
     let mut scratch = vec![0f32; rate as usize / 10];
+    let mut moved = true;
+    watch.opened();
     while !stop.load(Ordering::Relaxed) {
+        if let Some(why) = watch.reopen(rate, moved) {
+            tracing::info!("microphone: {why}; opening it again");
+            lost.store(true, Ordering::Relaxed);
+        }
         if lost.load(Ordering::Relaxed) {
             drop(stream);
             let Some(opened) = reopen("microphone", device_id.as_deref(), &stop, &open) else { return };
-            (stream, consumer, frames, _) = opened;
+            (stream, consumer, frames, rate) = opened;
+            watch.opened();
             continue;
         }
+        moved = false;
         loop {
             let n = consumer.pop_slice(&mut scratch);
             if n == 0 {
                 break;
             }
+            moved = true;
             frames.push(&scratch[..n], |frame| {
                 stats.frames.fetch_add(1, Ordering::Relaxed);
                 on_frame(frame);
@@ -414,8 +449,11 @@ fn playback_thread(
     ready: mpsc::Sender<Result<u32>>,
 ) {
     let lost = Arc::new(AtomicBool::new(false));
+    let mut watch = Watch::start();
     let open = |device_id: Option<&str>| {
         lost.store(false, Ordering::Relaxed);
+        #[cfg(target_os = "ios")]
+        ios::wake_session()?;
         let device = find(Direction::Output, device_id)?;
         let config = device.default_output_config()?;
         let rate = config.sample_rate();
@@ -430,7 +468,7 @@ fn playback_thread(
         let frames = FromFrames::new(rate).map_err(DeviceError::Resampler)?;
         Ok((stream, producer, frames, rate))
     };
-    let (mut stream, mut producer, mut frames, rate) = match open(device_id.as_deref()) {
+    let (mut stream, mut producer, mut frames, mut rate) = match open(device_id.as_deref()) {
         Ok(ok) => ok,
         Err(e) => {
             let _ = ready.send(Err(e));
@@ -443,7 +481,9 @@ fn playback_thread(
     let target_for = |rate: u32| (rate as usize / 1000) * 40;
     let mut target = target_for(rate);
     let mut frame = [0f32; FRAME];
+    // Whether the device had taken any since the last time.
     let mut fill = |producer: &mut ringbuf::HeapProd<f32>, frames: &mut FromFrames, target: usize| {
+        let moved = producer.occupied_len() < target;
         while producer.occupied_len() < target {
             next_frame(&mut frame);
             stats.frames.fetch_add(1, Ordering::Relaxed);
@@ -451,6 +491,7 @@ fn playback_thread(
                 producer.push_slice(samples);
             });
         }
+        moved
     };
     // Prime before starting, so the device's first callback isn't empty.
     fill(&mut producer, &mut frames, target);
@@ -459,7 +500,12 @@ fn playback_thread(
         return;
     }
     let _ = ready.send(Ok(rate));
+    let mut moved = true;
     while !stop.load(Ordering::Relaxed) {
+        if let Some(why) = watch.reopen(rate, moved) {
+            tracing::info!("loudspeaker: {why}; opening it again");
+            lost.store(true, Ordering::Relaxed);
+        }
         if lost.load(Ordering::Relaxed) {
             drop(stream);
             // Primed and started like the first time; a reopened device may
@@ -471,12 +517,12 @@ fn playback_thread(
                 Ok((stream, producer, frames, rate))
             };
             let Some(opened) = reopen("loudspeaker", device_id.as_deref(), &stop, restart) else { return };
-            let rate;
             (stream, producer, frames, rate) = opened;
             target = target_for(rate);
+            watch.opened();
             continue;
         }
-        fill(&mut producer, &mut frames, target);
+        moved = fill(&mut producer, &mut frames, target);
         std::thread::sleep(POLL);
     }
 }

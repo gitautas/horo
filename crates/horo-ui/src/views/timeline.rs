@@ -30,7 +30,7 @@ use crate::{
     media::Media,
     packs,
     rich::{self, Block},
-    store::{Lightbox, LightboxItem, Store, apply_diff},
+    store::{Lightbox, LightboxItem, RecordingStarted, Store, apply_diff},
     theme::{Palette, corner, heading, space, text},
     views::{
         avatar::{accent_for, avatar},
@@ -203,6 +203,15 @@ impl PlayState {
         }
     }
 
+    fn pause(&self) {
+        match self {
+            #[cfg(plays_media)]
+            PlayState::Playing(player) if player.is_playing() => player.toggle(),
+            PlayState::Voice(player) => player.pause(),
+            _ => {}
+        }
+    }
+
     fn seek(&self, fraction: f64) {
         match self {
             #[cfg(plays_media)]
@@ -280,6 +289,16 @@ impl Timeline {
             if update.room_id == this.key {
                 this.on_update(update.diffs.clone(), cx);
             }
+        })
+        .detach();
+        cx.subscribe(store, |this, _, _: &RecordingStarted, cx| {
+            match &this.playing {
+                // It would start once it's fetched.
+                Some(InlineMedia { state: PlayState::Loading, .. }) => this.playing = None,
+                Some(playing) => playing.state.pause(),
+                None => return,
+            }
+            cx.notify();
         })
         .detach();
 
@@ -2666,13 +2685,17 @@ impl Timeline {
         cx.spawn(async move |this, cx| {
             let outcome = download.await;
             // An Ogg file (by its first bytes, whatever its label says) is
-            // decoded here, off the UI thread, and played by horo-rtc.
-            let decoded = match &outcome {
+            // decoded here and played by horo-rtc, which waits for the speaker
+            // to open: both off the UI thread.
+            let voice = match &outcome {
                 Ok(path) if !video => {
                     let path = path.clone();
                     cx.background_spawn(async move {
                         let bytes = std::fs::read(&path).ok()?;
-                        bytes.starts_with(b"OggS").then(|| horo_rtc::voice::decode(&bytes).map_err(|e| e.to_string()))
+                        bytes.starts_with(b"OggS").then(|| {
+                            let samples = horo_rtc::voice::decode(&bytes).map_err(|e| e.to_string())?;
+                            horo_rtc::voice::VoicePlayer::start(samples, speaker.as_deref()).map_err(|e| e.to_string())
+                        })
                     })
                     .await
                 }
@@ -2681,10 +2704,10 @@ impl Timeline {
             let _ = this.update(cx, |timeline, cx| {
                 // Moved on to something else (or closed this) meanwhile.
                 let Some(playing) = timeline.playing.as_mut().filter(|p| p.event_id == event_id) else { return };
-                playing.state = match (outcome, decoded) {
-                    (Ok(path), Some(samples)) => {
+                playing.state = match (outcome, voice) {
+                    (Ok(path), Some(voice)) => {
                         playing.path = Some(path);
-                        match samples.and_then(|s| horo_rtc::voice::VoicePlayer::start(s, speaker.as_deref()).map_err(|e| e.to_string())) {
+                        match voice {
                             Ok(player) => PlayState::Voice(player),
                             Err(e) => PlayState::Failed(format!("couldn't play it: {e}").into()),
                         }
