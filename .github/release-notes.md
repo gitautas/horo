@@ -1,42 +1,10 @@
-## What's new in v0.16.1
+## What's new in v0.16.2
 
-### Voice messages
-- **No more gaps on iPhone and iPad**: recordings had pieces missing, because the microphone kept restarting while you spoke. They now come through whole.
-- **Heard with the ring switch on silent** on iPhone and iPad, and playing one right after recording no longer cuts it off.
-- **Recording pauses what's playing**, so it doesn't end up in your message.
-- **The keyboard stays down** on phones after you send or cancel a recording.
-- **Music is only stopped while a voice message plays** on iPhone and iPad, not for as long as the chat stays open.
-- **If the microphone hears nothing**, horo tells you instead of quietly sending nothing.
-
-v0.16.0 was never published, so everything new in it is listed here too.
-
-### Android
-- **Calls**: join voice and video calls from your phone. horo asks for the microphone and camera when they're first needed, you can flip the camera, and a call carries on while you use other apps. If a call can't be joined, the chat says why. Sharing your screen from Android isn't there yet.
-- **Videos and voice messages** play right in the chat.
-- **Links and files** open in your phone's other apps, and pictures and files can be saved to the phone.
-- **Back** (the button or a swipe) closes what's open, then returns to the screen before.
-- **Emoji and flags** are drawn properly, including the ones you compare when verifying a device.
-- **Typing**: the keyboard no longer covers what you're writing, its enter key submits forms, and digits and symbols work on every keyboard.
-- **Fixed** a crash on launch, and a black screen when coming back to the app.
-
-### iPhone and iPad
-- **Save pictures, videos and files**: "save" now opens the share sheet, so you can keep them in Photos or Files, or hand them to another app. For a video, press and hold it in the chat.
-- **Single sign-on** works: the sign-in page opens over horo.
-
-### On phones
-- **Swipe a message to the left** to reply to it.
-- **Picture viewer gestures**: swipe between pictures, pull one up or down to close it, and pinch to zoom.
-
-### Calls
-- **Calls hold up on a slow connection**: when yours can't carry the full picture, you get a smaller live one and keep hearing people, instead of a frozen picture and broken-up voice. Your own camera is sent at a size your connection can carry too. Full size comes back by itself once there's room.
-- **Lighter video calls**: horo only receives the video you're looking at, at the size it's shown, which saves data and processing in larger calls.
-- **Less lag on busy computers**: when yours can't keep up with incoming video, horo skips ahead to the present instead of falling further behind.
-
-### Everywhere
-- **Link previews in encrypted rooms**: YouTube, SoundCloud, Spotify, Vimeo, TikTok and Reddit links now show a card there too. Only those sites are asked, never the page a sender picked, and other links still wait for the setting in **Settings**. Turning link previews off turns these off as well.
-- **Device verification** no longer gets stuck when you press verify on both devices at once, and a request now shows up wherever you are in the app.
-- **Clearer room events**: changes to a room are described in words, with who made them, and technical events are hidden.
-- **Failed saves say so**: if a file can't be saved, horo now tells you why.
+### Smoother to look at
+- **Menus, dialogs, popups and pictures ease in** instead of popping up. It takes a fraction of a second, and closing is still instant.
+- **New messages settle into place** as they arrive, and a room's messages fade in when you open it.
+- **The marker beside your spaces** glides as you move between them.
+- **Reduce Motion is respected** on Mac, iPhone and iPad: turn it on in the system's settings, and things fade in without moving.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 

@@ -9,7 +9,7 @@ members = ["crates/*", "apps/*", "spikes/*"]
 exclude = ["apps/android"]
 
 [workspace.package]
-version = "0.16.1"
+version = "0.16.2"
 edition = "2024"
 rust-version = "1.93"
 authors = ["horo"]
