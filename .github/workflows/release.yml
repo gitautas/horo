@@ -286,6 +286,13 @@ jobs:
   # no Ad Hoc or App Store profile to sign it with. AltStore, SideStore or
   # Sideloadly re-sign it with the installer's own Apple ID. Not in
   # latest.json: iOS can't update an app from inside it.
+  #
+  # `publish` doesn't wait for this job. GitHub gives up on a job when no Mac
+  # is free for 15 minutes, which held v0.16.1 back for hours with every other
+  # platform built. The .ipa is attached whenever this finishes, to the draft
+  # or to the published release. If it fails, `gh run rerun <run id> --failed`
+  # runs only this again (not while a newer release is building: see
+  # `concurrency` above, the rerun would cancel it).
   ios:
     name: build (ios)
     needs: create-release
@@ -424,19 +431,21 @@ jobs:
           retention-days: 1        # artifact storage is billed
           path: dist-release/*
 
+  # `ios` is left out of `needs` on purpose (see that job). It also keeps a
+  # late rerun of it from running this again, which would make an older version
+  # the latest and announce it twice.
   publish:
-    needs: [create-release, build, ios, android]
+    needs: [create-release, build, android]
     if: ${{ !cancelled() && github.event_name == 'workflow_run'
             && needs.create-release.result == 'success'
             && needs.build.result == 'success'
-            && needs.ios.result == 'success'
             && needs.android.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
     steps:
-      - name: Check every platform's assets are attached
+      - name: Check the assets are attached
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
@@ -450,12 +459,15 @@ jobs:
           for want in '_aarch64\.dmg$' '_aarch64\.app\.tar\.gz$' \
                       '_amd64\.deb$' '_arm64\.deb$' \
                       '_(amd64|x86_64)\.AppImage$' '_(arm64|aarch64)\.AppImage$' \
-                      '_x64-setup\.exe$' '_ios\.ipa$' '_android_arm64\.apk$'; do
+                      '_x64-setup\.exe$' '_android_arm64\.apk$'; do
             if ! grep -qiE -- "${want}" assets.txt; then
               echo "::error::No release asset matched /${want}/"
               missing=1
             fi
           done
+          if ! grep -qiE -- '_ios\.ipa$' assets.txt; then
+            echo "::warning::Publishing without the iPhone .ipa: its job attaches it when it finishes. If that job failed, rerun it with: gh run rerun ${GITHUB_RUN_ID} --failed"
+          fi
           [ "${missing}" -eq 0 ]
 
       # ------------------------------------------------------------------------

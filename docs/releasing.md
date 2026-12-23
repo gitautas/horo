@@ -18,6 +18,14 @@ A failed CI run means no release: fix it, then move the tag (or bump and tag
 again). A manual run (`workflow_dispatch`) runs the build matrix only and
 uploads the bundles as run artifacts.
 
+The iPhone `.ipa` doesn't hold the release back: its job attaches it when it
+finishes, before or after publishing.
+
+When no Mac is free, GitHub gives up on a job after 15 minutes ("not acquired
+by Runner"). Run the failed jobs again with `gh run rerun <run id> --failed`,
+for CI as well as for a release, but not while a newer release is building: the
+rerun would cancel it.
+
 A `workflow_run` always uses `release.yml` as it is on the default branch,
 so a change to it takes effect for the next tag only once it is on `main`.
 
