@@ -21,8 +21,9 @@ concurrency:
 
 # A `release: vX.Y.Z` commit is pushed to main together with its tag, so it
 # would be tested twice on the same commit. The tag's run is the one
-# release.yml waits for; the main run of a release commit skips every job.
-# (Each job repeats this `if`, since a workflow has no top-level one.)
+# release.yml waits for; the main run of a release commit skips every job but
+# `ios`, which runs there and not for the tag (see that job).
+# (The others each repeat this `if`, since a workflow has no top-level one.)
 jobs:
   # The voice engine on the other two desktops: it has to build and pass its
   # unit tests there (cpal on WASAPI and CoreAudio, libopus and aws-lc built
@@ -70,9 +71,14 @@ jobs:
   # ad-hoc signed simulator .app, so a change that breaks the iOS build, or
   # a patch that stops applying, fails here instead of on someone's phone.
   # A device build needs a provisioning profile, which CI doesn't have.
+  #
+  # Left out of a tag's run, which the release waits for: when no Mac is free,
+  # GitHub fails the job after 15 minutes, and v0.16.1 didn't start because of
+  # it. A release commit is built in main's run instead, where nothing waits
+  # for it, and release.yml builds the iPhone app itself.
   ios:
     name: horo-ios (simulator)
-    if: ${{ !(github.event_name == 'push' && github.ref == 'refs/heads/main' && startsWith(github.event.head_commit.message, 'release:')) }}
+    if: ${{ github.ref_type != 'tag' }}
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
