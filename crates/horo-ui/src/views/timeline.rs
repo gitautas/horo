@@ -34,7 +34,7 @@ use crate::{
     theme::{Palette, corner, heading, space, text},
     views::{
         avatar::{accent_for, avatar},
-        menu,
+        menu, motion,
         content::{self, Open},
         emoji_picker::{EmojiPicker, PickerEvent},
         space_settings::banner_gradient,
@@ -126,6 +126,8 @@ pub struct Timeline {
     replying: Option<(String, Tug)>,
     /// Message currently being edited inline in the timeline.
     editing: Option<InlineEdit>,
+    /// Messages that just came in, easing into their places.
+    arrivals: motion::Arrivals,
     /// Message text being forwarded to another room/DM, plus its room filter input.
     forwarding: Option<(String, Entity<InputState>)>,
     /// Multi-selected message event IDs (in selection order) for bulk copy / forward / delete.
@@ -342,6 +344,7 @@ impl Timeline {
             joining_invites: HashSet::new(),
             replying: None,
             editing: None,
+            arrivals: motion::Arrivals::default(),
             forwarding: None,
             selected_events: Vec::new(),
         };
@@ -370,6 +373,8 @@ impl Timeline {
         for diffs in std::mem::take(&mut self.early) {
             self.on_update(diffs, cx);
         }
+        // The room comes in as one.
+        self.arrivals.clear();
         // A fresh room often opens with a handful of events: fill the screen.
         if self.shown_messages() < FILL_UNTIL {
             self.fill_pages = 1;
@@ -511,6 +516,7 @@ impl Timeline {
             self.early.push(diffs);
             return;
         }
+        let before = motion::Arrivals::tail(&self.items);
         for diff in diffs {
             if let Some((range, count)) = apply_diff(&mut self.items, diff) {
                 // The item after a change can gain or lose its header (it may
@@ -531,6 +537,7 @@ impl Timeline {
                 }
             }
         }
+        self.arrivals.note(&before, &self.items);
         self.mark_read(cx);
         self.report_people(cx);
         if self.thread_root.is_none() {
@@ -922,8 +929,10 @@ impl Timeline {
                                             this.forward_to(rid.clone(), rname.clone(), fwd_body.clone(), cx);
                                         }))
                                 })),
-                        ),
+                        )
+                        .map(|card| motion::rise("forward-card-in", card)),
                 )
+                .map(|over| motion::fade("forward-in", over))
                 .into_any_element(),
         )
     }
@@ -1188,6 +1197,7 @@ impl Timeline {
                         ),
                 )
                 .child(div().id("pins-scroll").flex_1().min_h_0().overflow_y_scroll().child(body))
+                .map(|card| motion::drop_absolute("pins-in", card))
                 .into_any_element(),
         )
     }
@@ -1936,11 +1946,13 @@ impl Render for Timeline {
         if let Some((_, tug)) = &self.replying {
             tug.animate(window);
         }
+        self.arrivals.animate(window);
         if let Some(error) = &self.error {
             return div().size_full().flex().items_center().justify_center().text_color(palette.danger).child(error.clone()).into_any_element();
         }
         if !self.loaded {
-            return div().size_full().flex().items_center().justify_center().text_color(palette.text_tertiary).child("loading…").into_any_element();
+            let loading = div().size_full().flex().items_center().justify_center().text_color(palette.text_tertiary).child("loading…");
+            return motion::after_a_moment("timeline-loading", loading).into_any_element();
         }
         let jump_bar = (self.scrolled_up || self.around().is_some()).then(|| {
             h_flex()
@@ -1963,6 +1975,7 @@ impl Render for Timeline {
                 .on_click(cx.listener(|this, _, _, cx| this.jump_to_present(cx)))
                 .child(div().text_xs().text_color(palette.text_secondary).child("you're viewing older messages"))
                 .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(palette.accent).child("jump to present ↓"))
+                .map(|bar| motion::rise_absolute("jump-in", bar, gpui::px(0.)))
         });
 
         let this: WeakEntity<Self> = cx.weak_entity();
@@ -1972,15 +1985,16 @@ impl Render for Timeline {
             .size_full()
             .children(self.pinned_banner(&palette, cx))
             .children(self.search_bar(&palette, cx))
-            .child(
-                list(self.list.clone(), move |ix, _, cx| {
-                    this.update(cx, |timeline, cx| timeline.render_item(ix, &palette_for_rows, cx))
-                        .unwrap_or_else(|_| div().into_any_element())
-                })
-                .flex_1()
-                .min_h_0()
-                .w_full(),
-            )
+            .child(motion::fade(
+                "timeline-in",
+                div().flex_1().min_h_0().w_full().child(
+                    list(self.list.clone(), move |ix, _, cx| {
+                        this.update(cx, |timeline, cx| timeline.render_item(ix, &palette_for_rows, cx))
+                            .unwrap_or_else(|_| div().into_any_element())
+                    })
+                    .size_full(),
+                ),
+            ))
             .child(self.footer(&palette, cx))
             .children(self.selection_bar(&palette, cx))
             .children(jump_bar)
@@ -2401,6 +2415,7 @@ impl Timeline {
                 .text_color(palette.text_secondary)
                 .child(dots)
                 .child(format!("{} {verb} typing~", join_names(&typing)))
+                .map(|line| motion::fade("typing-in", line))
         });
 
         let right = (!readers.is_empty()).then(|| {
@@ -2488,7 +2503,8 @@ impl Timeline {
                             .is_some_and(|prev| continues_group(prev, event));
                     let search_hit = self.search_matches.get(self.search_cursor) == Some(&ix)
                         || (self.search.is_none() && event.event_id.is_some() && self.around() == event.event_id.as_deref());
-                    self.message(event, continues, search_hit, palette, cx)
+                    let row = self.message(event, continues, search_hit, palette, cx);
+                    self.arrivals.place(&item.id, row)
                 }
                 None => div().into_any_element(),
             },

@@ -360,8 +360,10 @@ impl Render for QuickSwitcher {
                             .text_color(palette.text_tertiary)
                             .child("↑↓ navigate · ↵ jump · esc close")
                             .child(SharedString::from(if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" })),
-                    ),
+                    )
+                    .map(|card| super::motion::drop("quick-switcher-card-in", card)),
             )
+            .map(|over| super::motion::fade("quick-switcher-in", over))
     }
 }
 

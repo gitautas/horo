@@ -128,7 +128,7 @@ pub fn dialog(store: &Entity<Store>, palette: &Palette, cx: &App) -> Option<AnyE
         .children(state.verification_error.clone().map(|e| div().text_sm().text_color(palette.danger).child(e)))
         .child(buttons);
 
-    Some(scrim(palette).child(card).into_any_element())
+    Some(super::motion::fade("verification-in", scrim(palette).child(super::motion::rise("verification-card-in", card))).into_any_element())
 }
 
 /// The strips at the top of the room pane: an incoming request to answer,

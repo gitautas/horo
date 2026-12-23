@@ -11,7 +11,7 @@ use gpui_component::{h_flex, v_flex};
 use crate::theme::zpx;
 use crate::{
     theme::{Palette, corner, heading, space},
-    views::verification::scrim,
+    views::{motion, verification::scrim},
 };
 
 pub fn modal(
@@ -24,53 +24,50 @@ pub fn modal(
     body: AnyElement,
 ) -> AnyElement {
     let (escape, outside, button) = (on_close.clone(), on_close.clone(), on_close);
-    scrim(palette)
+    let card = v_flex()
+        .id(id)
+        .track_focus(focus)
+        .w(zpx(width))
+        .max_w_full()
+        .max_h(gpui::relative(0.88))
+        .rounded(corner(24.))
+        .bg(palette.card)
+        .border_1()
+        .border_color(palette.border)
+        .shadow_lg()
+        .text_color(palette.text)
+        .capture_key_down(move |event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                cx.stop_propagation();
+                escape(window, cx);
+            }
+        })
+        .on_mouse_down_out(move |_: &MouseDownEvent, window, cx| outside(window, cx))
         .child(
-            v_flex()
-                .id(id)
-                .track_focus(focus)
-                .w(zpx(width))
-                .max_w_full()
-                .max_h(gpui::relative(0.88))
-                .rounded(corner(24.))
-                .bg(palette.card)
-                .border_1()
-                .border_color(palette.border)
-                .shadow_lg()
-                .text_color(palette.text)
-                .capture_key_down(move |event: &KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" {
-                        cx.stop_propagation();
-                        escape(window, cx);
-                    }
-                })
-                .on_mouse_down_out(move |_: &MouseDownEvent, window, cx| outside(window, cx))
+            h_flex()
+                .flex_none()
+                .justify_between()
+                .px(space(24.))
+                .pt(space(22.))
+                .pb(space(14.))
+                .child(div().font_family(palette.heading_font.clone()).font_weight(FontWeight::EXTRA_BOLD).text_size(heading(21.)).child(title))
                 .child(
-                    h_flex()
-                        .flex_none()
-                        .justify_between()
-                        .px(space(24.))
-                        .pt(space(22.))
-                        .pb(space(14.))
-                        .child(div().font_family(palette.heading_font.clone()).font_weight(FontWeight::EXTRA_BOLD).text_size(heading(21.)).child(title))
-                        .child(
-                            div()
-                                .id((id, 1usize))
-                                .size(zpx(28.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .cursor_pointer()
-                                .text_color(palette.text_tertiary)
-                                .hover(|d| d.bg(palette.raised).text_color(palette.text))
-                                .child("✕")
-                                .on_click(move |_: &ClickEvent, window, cx| button(window, cx)),
-                        ),
-                )
-                .child(div().id((id, 2usize)).flex_1().min_h_0().overflow_y_scroll().px(space(24.)).pb(space(24.)).child(body)),
+                    div()
+                        .id((id, 1usize))
+                        .size(zpx(28.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .cursor_pointer()
+                        .text_color(palette.text_tertiary)
+                        .hover(|d| d.bg(palette.raised).text_color(palette.text))
+                        .child("✕")
+                        .on_click(move |_: &ClickEvent, window, cx| button(window, cx)),
+                ),
         )
-        .into_any_element()
+        .child(div().id((id, 2usize)).flex_1().min_h_0().overflow_y_scroll().px(space(24.)).pb(space(24.)).child(body));
+    motion::fade((id, 3usize), scrim(palette).child(motion::rise((id, 4usize), card))).into_any_element()
 }
 
 /// The small upper-case label over a field, as `RaveLabel` draws it.

@@ -15,6 +15,7 @@ pub mod lightbox;
 pub mod login;
 pub mod menu;
 pub mod modal;
+pub mod motion;
 pub mod pack_settings;
 #[cfg(not(desktop))]
 pub mod pages;

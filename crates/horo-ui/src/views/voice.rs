@@ -34,7 +34,7 @@ use crate::{
     theme::Palette,
     views::{
         avatar::{avatar, avatar_of, speaking_ring},
-        menu,
+        menu, motion,
         verification::scrim,
     },
 };
@@ -1795,6 +1795,7 @@ pub fn mixer(store: &Entity<Store>, palette: &Palette, window: &mut gpui::Window
                     ),
             )
             .child(div().id("mix-scroll").flex_1().min_h_0().overflow_y_scroll().p(space(10.)).child(rows))
+            .map(|card| motion::rise_absolute("call-mixer-in", card, gpui::px(0.)))
             .into_any_element(),
     )
 }
@@ -1899,6 +1900,7 @@ pub fn soundboard_popover(store: &Entity<Store>, palette: &Palette, cx: &mut App
                     )
                     .child(grid),
             )
+            .map(|card| motion::rise_absolute("call-soundboard-in", card, gpui::px(0.)))
             .into_any_element(),
     )
 }
@@ -1982,6 +1984,7 @@ pub fn stats_popover(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> 
                     .child(row("remote audio tracks", stats.tracks.to_string(), palette.text_secondary))
                     .child(row("video streams", stats.video_streams.to_string(), palette.text_secondary)),
             )
+            .map(|card| motion::rise_absolute("call-stats-in", card, gpui::px(0.)))
             .into_any_element(),
     )
 }
@@ -2206,8 +2209,10 @@ pub fn ringing(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> Option
                                     .label("answer")
                                     .on_click(move |_, _, cx| answer.update(cx, |s, cx| s.answer(cx))),
                             ),
-                    ),
+                    )
+                    .map(|card| motion::rise("ringing-card-in", card)),
             )
+            .map(|over| motion::fade("ringing-in", over))
             .into_any_element(),
     )
 }

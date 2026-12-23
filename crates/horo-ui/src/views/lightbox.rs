@@ -708,6 +708,7 @@ pub fn lightbox(store: &Entity<Store>, palette: &Palette, window: &Window, cx: &
             )
             .children(prev_button)
             .children(next_button)
+            .map(|root| super::motion::fade("lightbox-in", root))
             .into_any_element(),
     )
 }

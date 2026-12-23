@@ -9,7 +9,7 @@ use crate::theme::zpx;
 use crate::{
     store::{Phase, Store},
     theme::Palette,
-    views::{login::Login, rtc_debug, shell::Shell, title_bar},
+    views::{login::Login, motion, rtc_debug, shell::Shell, title_bar},
 };
 
 pub struct AppView {
@@ -29,10 +29,12 @@ impl AppView {
         let store = cx.new(Store::new);
         let rtc_debug_focus = cx.focus_handle();
         cx.observe_in(&store, window, |this, _, window, cx| this.sync_views(window, cx)).detach();
+        motion::refresh();
         // "Don't notify for the room I'm reading" needs to know whether
         // anyone is reading.
         cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
+            motion::refresh();
             this.store.update(cx, |s, _| s.set_window_active(active));
         })
         .detach();

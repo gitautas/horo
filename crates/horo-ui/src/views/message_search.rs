@@ -390,8 +390,10 @@ impl Render for MessageSearch {
                         .text_size(text(10.5))
                         .text_color(palette.text_tertiary)
                         .child(self.status()),
-                ),
+                )
+                .map(|card| super::motion::drop("message-search-card-in", card)),
         )
+        .map(|over| super::motion::fade("message-search-in", over))
     }
 }
 

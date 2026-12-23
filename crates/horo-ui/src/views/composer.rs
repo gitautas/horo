@@ -1214,7 +1214,7 @@ impl Render for Composer {
                         })),
                 );
             }
-            list
+            super::motion::rise_absolute("shortcodes-in", list, zpx(6.))
         });
         div()
             .flex_none()
@@ -1250,6 +1250,7 @@ impl Render for Composer {
                             .child("✕")
                             .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
                     )
+                    .map(|bar| super::motion::rise("composer-bar-in", bar))
             }))
             .children(staged)
             .child(
@@ -1336,7 +1337,10 @@ impl Render for Composer {
                                 gpui_component::tooltip::Tooltip::new(words).build(window, cx)
                             })
                             // Empty, it records; recording, it sends that.
-                            .child(icon(if can_send || recording { "icons/send.svg" } else { "icons/mic.svg" }).size(zpx(17.)).text_color(palette.text_on_accent))
+                            .child(super::motion::fade(
+                                ("composer-send-icon", usize::from(can_send || recording)),
+                                div().child(icon(if can_send || recording { "icons/send.svg" } else { "icons/mic.svg" }).size(zpx(17.)).text_color(palette.text_on_accent)),
+                            ))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 // While recording it sends, once it's been
                                 // going long enough (send_recording checks).

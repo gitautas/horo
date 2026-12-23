@@ -31,7 +31,7 @@ use crate::{
     rooms::{self, Filter, View},
     store::{Phase, SettingsSection, Store, Tone},
     theme::{Palette, corner, heading, label, space, text},
-    views::{menu, avatar::{accent_for, avatar, initials, presence_dot, room_avatar, with_presence}, composer::Composer, profile::{ProfileCard, same_target}, quick_switcher::{self, QuickSwitcher}, message_search::MessageSearch, room_info::{OpenRoomSettings, RoomInfo}, room_settings::RoomSettings, space_settings::{self, SpaceSection, SpaceSettings}, invite_pane::InvitePane, invite_to_space::InviteToSpace, leave_space::LeaveSpace, category_dialog::CategoryDialog, explore::{Explore, Closed}, create_room::CreateRoom,
+    views::{menu, motion, avatar::{accent_for, avatar, initials, presence_dot, room_avatar, with_presence}, composer::Composer, profile::{ProfileCard, same_target}, quick_switcher::{self, QuickSwitcher}, message_search::MessageSearch, room_info::{OpenRoomSettings, RoomInfo}, room_settings::RoomSettings, space_settings::{self, SpaceSection, SpaceSettings}, invite_pane::InvitePane, invite_to_space::InviteToSpace, leave_space::LeaveSpace, category_dialog::CategoryDialog, explore::{Explore, Closed}, create_room::CreateRoom,
         settings::Settings, timeline::{Timeline, TimelineAction}, verification, lightbox, voice},
 };
 
@@ -829,6 +829,7 @@ impl Shell {
                         ),
                 )
                 .child(body)
+                .map(|card| motion::drop_absolute("inbox-in", card))
                 .into_any_element(),
         )
     }
@@ -926,8 +927,10 @@ impl Shell {
                                                 .child(keys.clone()),
                                         )
                                 })),
-                        ),
+                        )
+                        .map(|card| motion::rise("shortcuts-card-in", card)),
                 )
+                .map(|over| motion::fade("shortcuts-in", over))
                 .into_any_element(),
         )
     }
@@ -1498,6 +1501,7 @@ impl Shell {
             .collect();
         let home_active = open.is_none();
         let home = rail_pill(
+            "pill-home".into(),
             home_active,
             home_unread.any,
             palette,
@@ -1537,6 +1541,7 @@ impl Shell {
             let active = open.as_deref() == Some(&space.id);
             let (unread, call) = inside.get(&space.id).copied().unwrap_or_default();
             let tile = rail_pill(
+                SharedString::from(format!("pill-{}", space.id)),
                 active,
                 unread.any,
                 palette,
@@ -3525,7 +3530,8 @@ fn banner(store: &Entity<Store>, palette: &Palette, cx: &mut Context<Shell>) -> 
                             .hover(|d| d.text_color(palette.text).bg(palette.inset))
                             .child("✕")
                             .on_click(move |_, _, cx| store.update(cx, |s, cx| s.dismiss_banner(cx))),
-                    ),
+                    )
+                    .map(|pill| motion::rise("banner-in", pill)),
             )
             .into_any_element(),
     )
@@ -3616,7 +3622,8 @@ fn update_banner(store: &Entity<Store>, palette: &Palette, cx: &mut gpui::App) -
                             .hover(|d| d.text_color(palette.text))
                             .child("✕")
                             .on_click(move |_, _, cx| dismiss.update(cx, |s, cx| s.dismiss_update(cx))),
-                    ),
+                    )
+                    .map(|pill| motion::drop("update-banner-in", pill)),
             )
             .into_any_element(),
     )
@@ -3763,25 +3770,26 @@ impl Render for DragPill {
     }
 }
 
-/// A rail entry wrapped with Discord's left-edge active/unread pill indicator.
-fn rail_pill(active: bool, unread: bool, palette: &Palette, child: impl IntoElement) -> impl IntoElement {
+/// A rail entry wrapped with Discord's left-edge active/unread pill indicator,
+/// which grows and shrinks from one to the other.
+fn rail_pill(id: SharedString, active: bool, unread: bool, palette: &Palette, child: impl IntoElement) -> impl IntoElement {
+    let height = match (active, unread) {
+        (true, _) => 34.,
+        (false, true) => 8.,
+        (false, false) => 0.,
+    };
     div()
         .relative()
         .w_full()
         .flex()
         .items_center()
         .justify_center()
-        .when(active || unread, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .w(zpx(4.))
-                    .h(zpx(if active { 34. } else { 8. }))
-                    .rounded_r_full()
-                    .bg(if active { palette.accent } else { palette.text }),
-            )
-        })
+        .child(motion::glide_height(
+            id,
+            // Shrinking to nothing it's the accent's: mostly it was the open one.
+            div().absolute().left_0().w(zpx(4.)).rounded_r_full().bg(if unread && !active { palette.text } else { palette.accent }),
+            height,
+        ))
         .child(child)
 }
 

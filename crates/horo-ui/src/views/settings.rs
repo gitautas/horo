@@ -1910,8 +1910,10 @@ impl Settings {
                                 .child(div().max_w(zpx(580.)).mx_auto().child(body)),
                         )
                         .child(close_button),
-                ),
+                )
+                .map(|card| super::motion::rise("settings-card-in", card)),
         )
+        .map(|over| super::motion::fade("settings-in", over))
         .into_any_element()
     }
 

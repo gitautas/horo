@@ -7,6 +7,7 @@ use gpui_component::{h_flex, v_flex};
 
 use crate::theme::zpx;
 use crate::theme::{Palette, corner, space, text};
+use crate::views::motion;
 
 /// The menu's card; the caller adds its rows and how it closes.
 pub fn frame(id: impl Into<ElementId>, palette: &Palette) -> Stateful<Div> {
@@ -71,7 +72,7 @@ pub fn place(at: Point<Pixels>, menu: impl IntoElement) -> AnyElement {
         Sheet(menu.into_any_element()).into_any_element()
     };
     #[cfg(desktop)]
-    gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(zpx(8.)).child(menu)).with_priority(2).into_any_element()
+    gpui::deferred(gpui::anchored().position(at).snap_to_window_with_margin(zpx(8.)).child(motion::drop(opened_at(at), div().child(menu)))).with_priority(2).into_any_element()
 }
 
 /// The emoji picker, its `anchor` corner where the button was; on a phone, a
@@ -83,7 +84,22 @@ pub fn place_picker(at: Point<Pixels>, anchor: gpui::Anchor, picker: impl IntoEl
         Sheet(picker.into_any_element()).into_any_element()
     };
     #[cfg(desktop)]
-    gpui::deferred(gpui::anchored().position(at).anchor(anchor).snap_to_window_with_margin(zpx(10.)).child(picker)).with_priority(1).into_any_element()
+    {
+        let picker = div().child(picker);
+        // Out of the button, whichever side of it this is on.
+        let picker = match anchor {
+            gpui::Anchor::BottomLeft | gpui::Anchor::BottomCenter | gpui::Anchor::BottomRight => motion::rise(opened_at(at), picker),
+            _ => motion::drop(opened_at(at), picker),
+        };
+        gpui::deferred(gpui::anchored().position(at).anchor(anchor).snap_to_window_with_margin(zpx(10.)).child(picker)).with_priority(1).into_any_element()
+    }
+}
+
+/// One menu opened right after another, elsewhere, is a new one, and comes in
+/// as one.
+#[cfg(desktop)]
+fn opened_at(at: Point<Pixels>) -> ElementId {
+    ElementId::Name(format!("opened-at/{},{}", f32::from(at.x), f32::from(at.y)).into())
 }
 
 /// A menu on a phone: across the foot of the screen, as tall as it needs to
@@ -110,9 +126,10 @@ impl gpui::RenderOnce for Sheet {
             .border_color(palette.border)
             .child(grip)
             .child(self.0);
+        let sheet = motion::enter("sheet-in", sheet, 40., |sheet, by| sheet.relative().top(by));
         // Holding outside the menu closes it too, and no more: not stopped,
         // lifting the finger would tap what's behind.
         let over = v_flex().occlude().on_mouse_down(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation()).w(screen.width).h(screen.height).justify_end().bg(gpui::Hsla { a: 0.5, ..gpui::black() }).child(sheet);
-        gpui::deferred(gpui::anchored().position(Point::default()).child(over)).with_priority(2)
+        gpui::deferred(gpui::anchored().position(Point::default()).child(motion::fade("sheet-over-in", over))).with_priority(2)
     }
 }

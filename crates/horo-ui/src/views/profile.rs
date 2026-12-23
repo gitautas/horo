@@ -403,7 +403,7 @@ impl Render for ProfileCard {
             );
 
         // Anchored where they were clicked, kept inside the window.
-        deferred(anchored().position(self.target.at).snap_to_window_with_margin(zpx(12.)).child(card)).with_priority(1)
+        deferred(anchored().position(self.target.at).snap_to_window_with_margin(zpx(12.)).child(super::motion::rise("profile-card-in", card))).with_priority(1)
     }
 }
 
