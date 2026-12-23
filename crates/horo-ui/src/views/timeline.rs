@@ -835,6 +835,13 @@ impl Timeline {
                 .items_center()
                 .justify_center()
                 .bg(Hsla { a: 0.55, ..palette.app })
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.forwarding = None;
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.forwarding = None;
                     cx.notify();
@@ -1157,9 +1164,12 @@ impl Timeline {
                 .border_color(palette.border)
                 .shadow_lg()
                 .overflow_hidden()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.pins_open = false;
-                    cx.notify();
+                // After the press: the pins button has to find it still open.
+                .on_mouse_down_out(cx.listener(|_, _, window, cx| {
+                    cx.defer_in(window, |this, _, cx| {
+                        this.pins_open = false;
+                        cx.notify();
+                    });
                 }))
                 .child(
                     h_flex()
@@ -1767,6 +1777,12 @@ impl Timeline {
         self.list.scroll_to_reveal_item(ix);
         self.start_edit(event_id, body, window, cx);
         true
+    }
+
+    /// The inline editor's focus. Its row isn't drawn while it's scrolled out
+    /// of view.
+    pub fn editor_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        self.editing.as_ref().map(|editing| gpui::Focusable::focus_handle(&editing.input, cx))
     }
 
     /// Leave inline edit mode without saving and return focus to the composer.
@@ -4120,6 +4136,8 @@ impl Timeline {
         };
 
         let actions = if is_editing || selecting { None } else { self.actions(event, &name, palette, cx) };
+        // Last on the desktop: drawn over the words it covers.
+        let (actions, actions_on_top) = if cfg!(desktop) { (None, actions) } else { (actions, None) };
         let can_pull = event.can_reply && !is_editing && !selecting;
         let pulled = self.replying.as_ref().filter(|(id, _)| event.event_id.as_ref() == Some(id)).map(|(_, tug)| tug.at().0.clamp(-REPLY_PULL_MAX, 0.)).filter(|x| *x < 0.);
 
@@ -4192,7 +4210,8 @@ impl Timeline {
                     })
                     .children(actions)
                     .children(reply_header)
-                    .child(h_flex().w_full().items_start().gap(if compact { space(8.) } else { space(12.) }).child(column).child(content)),
+                    .child(h_flex().w_full().items_start().gap(if compact { space(8.) } else { space(12.) }).child(column).child(content))
+                    .children(actions_on_top),
             )
             .into_any_element()
     }

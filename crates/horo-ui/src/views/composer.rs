@@ -411,9 +411,9 @@ impl Composer {
         .detach();
     }
 
-    /// Put the caret in the box.
-    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |state, cx| state.focus(window, cx));
+    /// The box's focus: having it is having the caret in the box.
+    pub fn focus_handle(&self, cx: &App) -> gpui::FocusHandle {
+        gpui::Focusable::focus_handle(&self.input, cx)
     }
 
     /// Reply to what the timeline says, or reclaim focus after an inline edit.

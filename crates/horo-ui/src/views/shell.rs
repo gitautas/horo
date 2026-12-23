@@ -75,6 +75,9 @@ pub struct Shell {
     /// Holds the window's focus when nothing inside does, so ⌘, still
     /// reaches the shell.
     focus: FocusHandle,
+    /// What has had the keyboard, the latest last, to go back to when that's
+    /// gone.
+    had_focus: Vec<gpui::WeakFocusHandle>,
     /// The room list's search box and filter.
     search: Entity<InputState>,
     filter: Filter,
@@ -120,6 +123,26 @@ impl Shell {
         crate::frames::observe(cx, |this: &Shell, cx| voice::any_camera(&this.store, cx));
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // A dialog closed with the caret in its field leaves the window's
+        // focus there: gpui-component keeps the last field used alive, so
+        // it's never "nothing focused" (see `render`), but keys reach no one.
+        if cfg!(desktop) {
+            cx.on_focus_lost(window, |this, window, cx| {
+                let lost = window.focused(cx);
+                // A message being edited keeps it while scrolled out of view.
+                let editing = this.timeline.as_ref().and_then(|(_, timeline, _)| timeline.read(cx).editor_focus(cx));
+                if editing.is_some() && editing == lost {
+                    return;
+                }
+                // Once this frame is done, or nothing draws the next.
+                cx.defer_in(window, move |this, window, cx| {
+                    if window.focused(cx) == lost {
+                        this.refocus(window, cx);
+                    }
+                });
+            })
+            .detach();
+        }
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("find or start a conversation"));
         cx.subscribe(&search, |_, _, _: &InputEvent, cx| cx.notify()).detach();
         let initial_status = store.read(cx).prefs.custom_status.clone();
@@ -139,13 +162,34 @@ impl Shell {
             }
         })
         .detach();
-        let mut shell = Shell { store, timeline: None, info: None, explore: None, create: None, room_settings: None, invite: None, space_menu: None, room_menu: None, room_menu_can_delete: None, category_menu: None, category_dialog: None, invite_to_space: None, space_settings: None, leave_space: None, browse: None, settings: None, quick_switcher: None, message_search: None, status_menu: None, status_input, profile: None, focus, search, filter: Filter::All, filters_open: false, space_hierarchy: None, joining: HashSet::new(), inbox_open: false, inbox_tab: InboxTab::Unreads, shortcuts_open: false, #[cfg(not(desktop))] swiping_back: None, #[cfg(not(desktop))] searching: false };
+        let mut shell = Shell { store, timeline: None, info: None, explore: None, create: None, room_settings: None, invite: None, space_menu: None, room_menu: None, room_menu_can_delete: None, category_menu: None, category_dialog: None, invite_to_space: None, space_settings: None, leave_space: None, browse: None, settings: None, quick_switcher: None, message_search: None, status_menu: None, status_input, profile: None, focus, had_focus: Vec::new(), search, filter: Filter::All, filters_open: false, space_hierarchy: None, joining: HashSet::new(), inbox_open: false, inbox_tab: InboxTab::Unreads, shortcuts_open: false, #[cfg(not(desktop))] swiping_back: None, #[cfg(not(desktop))] searching: false };
         shell.follow_room(window, cx);
         shell.follow_space(cx);
         shell.follow_settings(window, cx);
         #[cfg(target_os = "android")]
         crate::back::listen(window, cx);
         shell
+    }
+
+    /// Remember what has the keyboard, for `refocus`.
+    fn note_focus(&mut self, focused: FocusHandle) {
+        if focused == self.focus {
+            // Only held here: nothing to go back to.
+            self.had_focus.clear();
+        } else if self.had_focus.last().is_none_or(|last| *last != focused) {
+            self.had_focus.retain(|h| *h != focused && h.upgrade().is_some());
+            self.had_focus.push(focused.downgrade());
+        }
+    }
+
+    /// Give the keyboard back to what had it before and is still there
+    /// (settings, under a closed quick switcher), or the room's composer, so
+    /// typing just works, or the shell itself.
+    fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let before = self.had_focus.iter().rev().filter_map(|h| h.upgrade());
+        let composer = self.timeline.as_ref().map(|(_, _, composer)| composer.read(cx).focus_handle(cx));
+        let there = before.chain(composer).find(|h| self.focus.contains(h, window));
+        there.unwrap_or_else(|| self.focus.clone()).focus(window, cx);
     }
 
     /// Fetch the open space's hierarchy whenever the space or its children
@@ -760,9 +804,12 @@ impl Shell {
                 .border_color(palette.border)
                 .shadow_lg()
                 .overflow_hidden()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.inbox_open = false;
-                    cx.notify();
+                // After the press: the inbox button has to find it still open.
+                .on_mouse_down_out(cx.listener(|_, _, window, cx| {
+                    cx.defer_in(window, |this, _, cx| {
+                        this.inbox_open = false;
+                        cx.notify();
+                    });
                 }))
                 .child(
                     h_flex()
@@ -2756,7 +2803,9 @@ impl Shell {
             .bg(palette.raised)
             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("pinned messages").build(window, cx))
             .child(voice::icon("icons/flag.svg").size(zpx(17.)).text_color(palette.text_secondary))
-            .on_click(cx.listener(|this, _, _, cx| {
+            // On press, before the popover's own "pressed outside" closes it
+            // and a click would open it again.
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                 if let Some((_, timeline, _)) = &this.timeline {
                     timeline.update(cx, |t, cx| t.toggle_pins(cx));
                 }
@@ -2799,7 +2848,8 @@ impl Shell {
             .when(inbox_highlights > 0, |d| {
                 d.child(div().absolute().top(zpx(5.)).right(zpx(5.)).size(zpx(7.)).rounded_full().bg(palette.danger))
             })
-            .on_click(cx.listener(|this, _, _, cx| {
+            // On press, as the pins button.
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.inbox_open = !this.inbox_open;
                 cx.notify();
             }));
@@ -3225,14 +3275,13 @@ impl Render for Shell {
         let palette = cx.global::<Palette>().clone();
         // Closing settings or a dialog drops the element that had the
         // keyboard, and with nothing focused ⌘, (or any action) has no path
-        // to the shell's handlers. Take it back: the room's composer, so
-        // typing just works, or the shell itself.
-        // (Not the composer on a phone: focusing it brings the keyboard up.)
-        if window.focused(cx).is_none() {
-            match &self.timeline {
-                Some((_, _, composer)) if cfg!(desktop) => composer.update(cx, |c, cx| c.focus(window, cx)),
-                _ => self.focus.focus(window, cx),
-            }
+        // to the shell's handlers. Take it back.
+        // (Not for the composer on a phone: focusing it brings the keyboard up.)
+        match window.focused(cx) {
+            Some(focused) if cfg!(desktop) => self.note_focus(focused),
+            None if cfg!(desktop) => self.refocus(window, cx),
+            None => self.focus.focus(window, cx),
+            Some(_) => {}
         }
         h_flex()
             .id("shell")
