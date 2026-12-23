@@ -1,4 +1,14 @@
-## What's new in v0.16.0
+## What's new in v0.16.1
+
+### Voice messages
+- **No more gaps on iPhone and iPad**: recordings had pieces missing, because the microphone kept restarting while you spoke. They now come through whole.
+- **Heard with the ring switch on silent** on iPhone and iPad, and playing one right after recording no longer cuts it off.
+- **Recording pauses what's playing**, so it doesn't end up in your message.
+- **The keyboard stays down** on phones after you send or cancel a recording.
+- **Music is only stopped while a voice message plays** on iPhone and iPad, not for as long as the chat stays open.
+- **If the microphone hears nothing**, horo tells you instead of quietly sending nothing.
+
+v0.16.0 was never published, so everything new in it is listed here too.
 
 ### Android
 - **Calls**: join voice and video calls from your phone. horo asks for the microphone and camera when they're first needed, you can flip the camera, and a call carries on while you use other apps. If a call can't be joined, the chat says why. Sharing your screen from Android isn't there yet.
@@ -10,11 +20,12 @@
 - **Fixed** a crash on launch, and a black screen when coming back to the app.
 
 ### iPhone and iPad
-- **Save pictures and files**: "save" now opens the share sheet, so you can keep them in Photos or Files, or hand them to another app.
+- **Save pictures, videos and files**: "save" now opens the share sheet, so you can keep them in Photos or Files, or hand them to another app. For a video, press and hold it in the chat.
+- **Single sign-on** works: the sign-in page opens over horo.
 
 ### On phones
 - **Swipe a message to the left** to reply to it.
-- **Picture viewer gestures**: swipe between pictures, and pull one up or down to close it. Pinch to zoom on Android; on iPhone and iPad, tap a picture to zoom in.
+- **Picture viewer gestures**: swipe between pictures, pull one up or down to close it, and pinch to zoom.
 
 ### Calls
 - **Calls hold up on a slow connection**: when yours can't carry the full picture, you get a smaller live one and keep hearing people, instead of a frozen picture and broken-up voice. Your own camera is sent at a size your connection can carry too. Full size comes back by itself once there's room.
