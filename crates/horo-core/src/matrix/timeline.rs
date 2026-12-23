@@ -21,6 +21,8 @@ use matrix_sdk::{
             },
         },
     },
+    send_queue::{LocalEchoContent, RoomSendQueue, SendHandle},
+    store::QueuedRequestKind,
 };
 use matrix_sdk_ui::timeline::{
     RoomExt, TimelineEventFocusThreadMode, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineReadReceiptTracking,
@@ -177,6 +179,10 @@ pub async fn open(
     }
 
     let items: Vec<_> = initial.iter().map(|i| convert_timeline_item(i, &own_user)).collect();
+
+    if let Err(e) = retry_refused_files(core, room_id).await {
+        tracing::warn!("looking for refused files in {room_id}: {e}");
+    }
 
     // Typing notices only matter for the room the user is actually looking at.
     if thread_root.is_none()
@@ -726,6 +732,57 @@ pub async fn redact(
     let timeline = get(core, room_id, thread_root).await?;
     let item_id = TimelineEventItemId::EventId(EventId::parse(event_id)?);
     timeline.redact(&item_id, reason).await?;
+    Ok(())
+}
+
+/// Try a message that couldn't be sent again, now.
+pub async fn retry_unsent(core: &MatrixCore, room_id: &RoomId, transaction_id: &str) -> Result<()> {
+    let queue = core.room(&room_id.to_owned())?.send_queue();
+    unsent(&queue, transaction_id).await?.unwedge().await.map_err(|e| Error::Other(e.to_string()))?;
+    // Still off if it was the connection that failed.
+    queue.set_enabled(true);
+    Ok(())
+}
+
+/// Give up on a message that hasn't gone out, and go on with the next.
+pub async fn remove_unsent(core: &MatrixCore, room_id: &RoomId, transaction_id: &str) -> Result<()> {
+    let queue = core.room(&room_id.to_owned())?.send_queue();
+    if !unsent(&queue, transaction_id).await?.abort().await.map_err(|e| Error::Other(e.to_string()))? {
+        return Err(Error::Other(NOT_WAITING.into()));
+    }
+    queue.set_enabled(true);
+    Ok(())
+}
+
+const NOT_WAITING: &str = "it isn't waiting to be sent any more";
+
+/// A message still in a room's send queue, by its transaction ID: it has no
+/// event ID until the server takes it.
+async fn unsent(queue: &RoomSendQueue, transaction_id: &str) -> Result<SendHandle> {
+    let (waiting, _) = queue.subscribe().await.map_err(|e| Error::Other(e.to_string()))?;
+    waiting
+        .into_iter()
+        .find(|echo| echo.transaction_id.as_str() == transaction_id)
+        .and_then(|echo| match echo.content {
+            LocalEchoContent::Event { send_handle, .. } => Some(send_handle),
+            _ => None,
+        })
+        .ok_or_else(|| Error::Other(NOT_WAITING.into()))
+}
+
+/// Try the files the server refused once more, so that they say again they
+/// weren't sent. The SDK only says so as it happens: in a timeline opened
+/// since, they look like they're still on their way.
+async fn retry_refused_files(core: &MatrixCore, room_id: &RoomId) -> matrix_sdk::Result<()> {
+    let store = core.client.state_store();
+    for request in store.load_send_queue_requests(room_id).await? {
+        if request.is_wedged() && matches!(request.kind, QueuedRequestKind::MediaUpload { .. }) {
+            store.update_send_queue_request_status(room_id, &request.transaction_id, None).await?;
+            if let Some(room) = core.client.get_room(room_id) {
+                room.send_queue().set_enabled(true);
+            }
+        }
+    }
     Ok(())
 }
 

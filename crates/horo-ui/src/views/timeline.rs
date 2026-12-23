@@ -1731,6 +1731,56 @@ impl Timeline {
         cx.notify();
     }
 
+    /// Try a message of ours that couldn't be sent again, or drop it.
+    fn settle_unsent(&mut self, transaction_id: String, retry: bool, cx: &mut Context<Self>) {
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let (state, room_id) = (backend.state.clone(), self.room_id.clone());
+            async move {
+                let core = state.core().await?;
+                if retry {
+                    timeline::retry_unsent(&core, &room_id, &transaction_id).await
+                } else {
+                    timeline::remove_unsent(&core, &room_id, &transaction_id).await
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let error = match task.await {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            let what = if retry { "send it again" } else { "remove it" };
+            let _ = this.update(cx, |t, cx| t.failed_action(format!("couldn't {what}: {error}"), cx));
+        })
+        .detach();
+    }
+
+    /// Under a message of ours that couldn't be sent: whether it's tried again
+    /// by itself (`retried`), and what else can be done about it.
+    fn unsent_line(&self, transaction_id: String, retried: bool, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let link = |label: &'static str, retry: bool| {
+            let id = transaction_id.clone();
+            div()
+                .id(SharedString::from(format!("unsent-{retry}/{id}")))
+                .cursor_pointer()
+                .text_color(palette.accent)
+                .hover(|d| d.underline())
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.settle_unsent(id.clone(), retry, cx)))
+        };
+        h_flex()
+            .flex_wrap()
+            .mt(zpx(6.))
+            .gap(space(10.))
+            .text_size(text(11.5))
+            .child(div().text_color(palette.danger).child(if retried { "couldn't send yet — still trying" } else { "couldn't send" }))
+            .child(link(if retried { "try now" } else { "try again" }, true))
+            .child(link("remove", false))
+            .into_any_element()
+    }
+
     /// An action failed: say so where the user is looking.
     fn failed_action(&mut self, error: String, cx: &mut Context<Self>) {
         tracing::warn!("{error}");
@@ -4023,7 +4073,12 @@ impl Timeline {
         });
 
         let pending = event.send_state.as_ref().is_some_and(|s| matches!(s, horo_core::dto::SendStateDto::NotSentYet { .. }));
-        let failed = event.send_state.as_ref().is_some_and(|s| matches!(s, horo_core::dto::SendStateDto::Failed { .. }));
+        let unsent = match &event.send_state {
+            Some(horo_core::dto::SendStateDto::Failed { is_recoverable, .. }) => {
+                event.transaction_id.clone().map(|id| self.unsent_line(id, *is_recoverable, palette, cx))
+            }
+            _ => None,
+        };
 
         let shield = event.shield.as_ref().map(|shield| {
             let message = shield.message.clone();
@@ -4084,9 +4139,7 @@ impl Timeline {
             .children(preview_card)
             .children(reactions)
             .children(thread)
-            .when(failed, |c| {
-                c.child(div().mt(zpx(6.)).text_size(text(11.5)).text_color(palette.danger).child("couldn't send — it'll retry when you're back online"))
-            });
+            .children(unsent);
 
         let compact = self.store.read(cx).prefs.timeline_density == crate::prefs::TimelineDensity::Compact;
         let selecting = !self.selected_events.is_empty();

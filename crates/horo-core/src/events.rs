@@ -135,10 +135,10 @@ pub fn register_space_listener(host: Host, client: &matrix_sdk::Client) {
     });
 }
 
-/// First wait before restarting a sync that stopped on an error, doubled on
-/// each failure in a row up to [`SYNC_RETRY_MAX`].
-const SYNC_RETRY_MIN: Duration = Duration::from_secs(2);
-const SYNC_RETRY_MAX: Duration = Duration::from_secs(60);
+/// First wait before restarting something that stopped on an error (sync, or
+/// sending), doubled on each failure in a row up to [`RETRY_MAX`].
+const RETRY_MIN: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(60);
 
 /// Mirror the sync service's state so the UI can show a connection indicator,
 /// and restart it when it stops on an error.
@@ -150,7 +150,7 @@ const SYNC_RETRY_MAX: Duration = Duration::from_secs(60);
 pub fn spawn_sync_status_task(host: Host, core: Arc<MatrixCore>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut states = core.sync_service.state();
-        let mut retry = SYNC_RETRY_MIN;
+        let mut retry = RETRY_MIN;
 
         // Sync is started before this task subscribes, and a subscriber only
         // hears about later changes, so start from where it already is. Without
@@ -177,11 +177,11 @@ pub fn spawn_sync_status_task(host: Host, core: Arc<MatrixCore>) -> JoinHandle<(
             emit(&host, Event::SyncStatus(SyncStatus { state: sync_state, message }));
 
             match state {
-                State::Running => retry = SYNC_RETRY_MIN,
+                State::Running => retry = RETRY_MIN,
                 State::Error(error) => {
                     tracing::warn!("sync stopped: {error}; restarting in {retry:?}");
                     tokio::time::sleep(retry).await;
-                    retry = (retry * 2).min(SYNC_RETRY_MAX);
+                    retry = (retry * 2).min(RETRY_MAX);
                     // Signing out stops the service on purpose; don't fight it.
                     if core.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
                         break;
@@ -189,6 +189,71 @@ pub fn spawn_sync_status_task(host: Host, core: Arc<MatrixCore>) -> JoinHandle<(
                     core.sync_service.start().await;
                 }
                 _ => {}
+            }
+        }
+    })
+}
+
+/// Keep every room's send queue going.
+///
+/// The SDK turns a room's queue off after any failed send and leaves turning
+/// it back on to us. Until then nothing else sent in that room goes out.
+///
+/// A message the server refuses is set aside, so the rest can go on at once.
+/// One that failed on the way stays first in line, and trying it again waits:
+/// for sync to be back when we're offline, else a little longer each time.
+pub fn spawn_send_queue_task(core: Arc<MatrixCore>) -> JoinHandle<()> {
+    use matrix_sdk::send_queue::RoomSendQueueUpdate as Update;
+    use matrix_sdk_ui::sync_service::State;
+    use tokio::{sync::broadcast::error::RecvError, time::Instant};
+
+    // Listening from here on, not from when the task gets its turn: a room
+    // opened before that starts sending right away.
+    let mut updates = core.client.send_queue().subscribe();
+    let mut states = core.sync_service.state();
+
+    tokio::spawn(async move {
+        let queues = core.client.send_queue();
+        let mut wait = RETRY_MIN;
+        let mut retry_at: Option<Instant> = None;
+
+        // What the last run left unsent, in rooms that may not be opened.
+        queues.set_enabled(true).await;
+
+        loop {
+            tokio::select! {
+                update = updates.recv() => match update.map(|u| (u.room_id, u.update)) {
+                    Ok((room_id, Update::SendError { is_recoverable: false, .. })) => {
+                        if let Some(room) = core.client.get_room(&room_id) {
+                            room.send_queue().set_enabled(true);
+                        }
+                    }
+                    // Falling behind, we may have missed a failure.
+                    Ok((_, Update::SendError { .. })) | Err(RecvError::Lagged(_)) => {
+                        if retry_at.is_none() {
+                            retry_at = Some(Instant::now() + wait);
+                            wait = (wait * 2).min(RETRY_MAX);
+                        }
+                    }
+                    Ok((_, Update::SentEvent { .. })) => wait = RETRY_MIN,
+                    Ok(_) => {}
+                    Err(RecvError::Closed) => break,
+                },
+                state = states.next() => match state {
+                    Some(State::Running) => {
+                        retry_at = None;
+                        queues.set_enabled(true).await;
+                    }
+                    Some(_) => {}
+                    None => break,
+                },
+                _ = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)), if retry_at.is_some() => {
+                    retry_at = None;
+                    // Offline, there's no use until sync says it's back.
+                    if !matches!(states.get(), State::Offline) {
+                        queues.set_enabled(true).await;
+                    }
+                }
             }
         }
     })
