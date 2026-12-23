@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use futures_util::{StreamExt, pin_mut};
 use matrix_sdk::{
+    config::RequestConfig,
     room::edit::EditedContent,
     ruma::{
         EventId, OwnedEventId, RoomId,
@@ -86,29 +87,7 @@ pub async fn open(
     // showing a single message.
     core.room_list.subscribe_to_rooms(&[room_id]).await;
 
-    let room = core.room(&room_id.to_owned())?;
-
-    let focus = match &thread_root {
-        // In a thread, that thread; otherwise the room, its threads' replies
-        // left out as in the live timeline.
-        Some(root) if let Some(target) = around_what(root) => TimelineFocus::Event {
-            target: EventId::parse(target)?,
-            num_context_events: PAGE_SIZE,
-            thread_mode: TimelineEventFocusThreadMode::Automatic { hide_threaded_events: true },
-        },
-        Some(root) => TimelineFocus::Thread { root_event_id: EventId::parse(root)? },
-        // Threaded replies are hidden from the live timeline because we surface
-        // them through the thread summary chip instead, as the design does.
-        None => TimelineFocus::Live { hide_threaded_events: true },
-    };
-
-    let timeline = room
-        .timeline_builder()
-        .with_focus(focus)
-        .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
-        .build()
-        .await?;
-    let timeline = Arc::new(timeline);
+    let timeline = Arc::new(build(core, room_id, thread_root.as_deref()).await?);
 
     // Member profiles power avatars and display names on every message; without
     // this the first paint shows raw user IDs.
@@ -188,6 +167,33 @@ pub async fn open(
     Ok(items)
 }
 
+/// Make the timeline of a room, of a thread in it, or [`around`] a message.
+async fn build(core: &MatrixCore, room_id: &RoomId, thread_root: Option<&str>) -> Result<matrix_sdk_ui::Timeline> {
+    let room = core.room(&room_id.to_owned())?;
+
+    let focus = match thread_root {
+        // In a thread, that thread; otherwise the room, its threads' replies
+        // left out as in the live timeline.
+        Some(root) if let Some(target) = around_what(root) => TimelineFocus::Event {
+            target: EventId::parse(target)?,
+            num_context_events: PAGE_SIZE,
+            thread_mode: TimelineEventFocusThreadMode::Automatic { hide_threaded_events: true },
+        },
+        Some(root) => TimelineFocus::Thread { root_event_id: EventId::parse(root)? },
+        // Threaded replies are hidden from the live timeline because we surface
+        // them through the thread summary chip instead, as the design does.
+        None => TimelineFocus::Live { hide_threaded_events: true },
+    };
+
+    let timeline = room
+        .timeline_builder()
+        .with_focus(focus)
+        .track_read_marker_and_receipts(TimelineReadReceiptTracking::MessageLikeEvents)
+        .build()
+        .await?;
+    Ok(timeline)
+}
+
 pub async fn close(core: &MatrixCore, room_id: &RoomId, thread_root: Option<&str>) -> Result<()> {
     let key = timeline_key(room_id, thread_root);
     // Dropping `OpenTimeline` aborts its stream task.
@@ -209,7 +215,8 @@ pub async fn close_all(core: &MatrixCore, room_id: &RoomId) {
         .retain(|key, _| key != own && !key.starts_with(&prefix));
 }
 
-
+/// The timeline if it's open, and [`Error::NoTimeline`] if it isn't. To send
+/// something new, use [`for_sending`].
 async fn get(
     core: &MatrixCore,
     room_id: &RoomId,
@@ -222,6 +229,23 @@ async fn get(
         .get(&key)
         .map(|open| open.timeline.clone())
         .ok_or_else(|| Error::NoTimeline(key))
+}
+
+/// The timeline to send through: the open one, or else one made for this send.
+///
+/// The composer is there before the room's timeline has opened, and a voice
+/// message can finish after it's closed. What's sent waits in the room's own
+/// queue, not in the timeline, so it goes out whatever happens to this one and
+/// shows in any that's open or opens later.
+async fn for_sending(
+    core: &MatrixCore,
+    room_id: &RoomId,
+    thread_root: Option<&str>,
+) -> Result<Arc<matrix_sdk_ui::Timeline>> {
+    match get(core, room_id, thread_root).await {
+        Err(Error::NoTimeline(_)) => Ok(Arc::new(build(core, room_id, thread_root).await?)),
+        found => found,
+    }
 }
 
 fn convert_diff(
@@ -526,7 +550,7 @@ pub async fn send(
     room_id: &RoomId,
     options: SendOptions,
 ) -> Result<()> {
-    let timeline = get(core, room_id, options.thread_root.as_deref()).await?;
+    let timeline = for_sending(core, room_id, options.thread_root.as_deref()).await?;
     let content = build_message(&options);
 
     match &options.reply_to {
@@ -541,6 +565,22 @@ pub async fn send(
         }
     }
 
+    Ok(())
+}
+
+/// Send `body` to any joined room, whichever is on screen.
+///
+/// An open room shows the message going out, or failing to, like any other. In
+/// the rest nobody would see it fail, so this waits for the server to take it.
+pub async fn forward(core: &MatrixCore, room_id: &RoomId, body: &str) -> Result<()> {
+    let content = RoomMessageEventContent::text_markdown(body);
+    if let Ok(timeline) = get(core, room_id, None).await {
+        timeline.send(content.into()).await?;
+        return Ok(());
+    }
+    // Encrypts if the room is encrypted. Retried as often as the send queue
+    // does: by default a struggling server is asked again for 15 minutes.
+    core.room(&room_id.to_owned())?.send(content).with_request_config(RequestConfig::short_retry()).await?;
     Ok(())
 }
 
@@ -564,7 +604,7 @@ pub async fn send_sticker(
         return Err(Error::Other("that sticker isn't on this server".into()));
     }
 
-    let timeline = get(core, room_id, thread_root).await?;
+    let timeline = for_sending(core, room_id, thread_root).await?;
 
     let mut info = ImageInfo::new();
     info.width = sticker.width.map(Into::into);
@@ -615,7 +655,7 @@ pub async fn send_poll(
     let answers = UnstablePollAnswers::try_from(poll_answers).map_err(|e| Error::Other(e.to_string()))?;
     let block = UnstablePollStartContentBlock::new(question, answers);
     let content = UnstablePollStartEventContent::New(NewUnstablePollStartEventContent::plain_text(fallback, block));
-    let timeline = get(core, room_id, thread_root).await?;
+    let timeline = for_sending(core, room_id, thread_root).await?;
     timeline.send(AnyMessageLikeEventContent::UnstablePollStart(content)).await?;
     Ok(())
 }
@@ -776,7 +816,7 @@ pub async fn send_attachment(
 ) -> Result<()> {
     use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource};
 
-    let timeline = get(core, room_id, thread_root).await?;
+    let timeline = for_sending(core, room_id, thread_root).await?;
     let path = std::path::PathBuf::from(path);
 
     let mime = mime_guess::from_path(&path).first_or_octet_stream();
@@ -839,7 +879,7 @@ pub async fn send_attachment_data(
         .and_then(|m| m.parse::<mime::Mime>().ok())
         .unwrap_or_else(|| mime_guess::from_path(&filename).first_or_octet_stream());
 
-    let timeline = get(core, room_id, thread_root).await?;
+    let timeline = for_sending(core, room_id, thread_root).await?;
     let thumbnail = if mime.type_() == mime::VIDEO {
         let ext = std::path::Path::new(&filename).extension().and_then(|e| e.to_str()).unwrap_or("mp4").to_owned();
         let data = bytes.clone();
@@ -892,7 +932,7 @@ pub async fn send_voice(
     let filename = format!("voice-message-{}.ogg", chrono_stamp());
     let mime: mime::Mime = "audio/ogg".parse().map_err(|e| Error::Other(format!("{e}")))?;
 
-    let timeline = get(core, room_id, thread_root).await?;
+    let timeline = for_sending(core, room_id, thread_root).await?;
     timeline
         .send_attachment(AttachmentSource::Data { bytes, filename }, mime, config)
         .use_send_queue()

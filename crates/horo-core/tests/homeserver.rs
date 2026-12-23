@@ -21,11 +21,18 @@ use std::{
 
 use horo_core::{
     AppState, Event, EventSink, Host,
-    dto::{ContentDto, Diff, RegisterAuth, RegisterStep, RoomMembership, RoomSummary, SendOptions, SessionInfo, TimelineItemDto},
+    dto::{ContentDto, Diff, RegisterAuth, RegisterStep, RoomMembership, RoomSummary, SendOptions, SendStateDto, SessionInfo, TimelineItemDto},
     matrix::{auth, media, profile, rooms, search::{Query, Search}, session, spaces, timeline},
     verification::{self, RequestState, SasEmoji, SasStage, VerificationRequestDto},
 };
-use matrix_sdk::ruma::{OwnedRoomId, RoomId, events::room::message::RoomMessageEventContent};
+use matrix_sdk::{
+    room::{IncludeRelations, RelationsOptions, power_levels::RoomPowerLevelChanges},
+    ruma::{
+        EventId, OwnedRoomId, RoomId,
+        api::client::room::get_room_event,
+        events::{relation::RelationType, room::message::RoomMessageEventContent},
+    },
+};
 use tokio::sync::Notify;
 
 /// How long to wait for the server to reflect a change before giving up.
@@ -188,6 +195,17 @@ impl Person {
             })
             .await
     }
+}
+
+/// A room both are in, made by `host` as `new` says. Neither has opened it.
+async fn shared_room(host: &Person, guest: &Person, new: serde_json::Value) -> OwnedRoomId {
+    let created = rooms::create(&*host.core().await, serde_json::from_value(new).unwrap()).await.expect("room created");
+    let room_id = RoomId::parse(&created.room_id).unwrap();
+    rooms::invite(&*host.core().await, &room_id, &guest.info.user_id).await.expect("invite");
+    guest.wait_for_room(&room_id, "the invite", |r| r.membership == RoomMembership::Invited).await;
+    rooms::join(&*guest.core().await, room_id.as_str(), &[]).await.expect("join");
+    guest.wait_for_room(&room_id, "the join", |r| r.membership == RoomMembership::Joined).await;
+    room_id
 }
 
 fn unique() -> String {
@@ -359,6 +377,76 @@ async fn messages_reach_the_other_person() {
     let event = theirs.event.as_ref().unwrap();
     assert!(!event.is_own);
     assert_eq!(event.sender, alice.info.user_id);
+}
+
+/// Only the room on screen has a timeline. Forwarding to any other arrives all
+/// the same, encrypted if that room is, and says so when it's refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn forwarding_reaches_rooms_that_arent_open() {
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "friend").await;
+    let bob = Person::register(&server, "forwarder").await;
+    let lounge = shared_room(&alice, &bob, serde_json::json!({ "name": "lounge" })).await;
+    let secret = shared_room(&alice, &bob, serde_json::json!({ "name": "secret", "encrypted": true })).await;
+    let (theirs, ours) = (alice.core().await, bob.core().await);
+    timeline::open(&alice.host, &theirs, &lounge, None).await.expect("alice's lounge");
+    timeline::open(&alice.host, &theirs, &secret, None).await.expect("alice's secret room");
+
+    timeline::forward(&ours, &lounge, "have a look").await.expect("forwarded to the lounge");
+    alice.wait_for_message(&lounge, "have a look").await;
+
+    timeline::forward(&ours, &secret, "between us").await.expect("forwarded to the secret room");
+    let id = alice.wait_for_message(&secret, "between us").await.event.unwrap().event_id.unwrap();
+    let request = get_room_event::v3::Request::new(secret.clone(), EventId::parse(id).unwrap());
+    let stored = theirs.client.send(request).await.expect("the event as the server has it").event;
+    assert_eq!(stored.get_field::<String>("type").unwrap().as_deref(), Some("m.room.encrypted"));
+
+    // Only Alice may write here now. Being refused leaves nothing behind that
+    // would hold up what Bob sends once he may again.
+    let room = theirs.room(&lounge).unwrap();
+    let who_can_send = |level| room.apply_power_level_changes(RoomPowerLevelChanges { events_default: Some(level), ..Default::default() });
+    who_can_send(100).await.expect("only alice can send");
+    timeline::forward(&ours, &lounge, "not allowed").await.expect_err("the server refuses it");
+    who_can_send(0).await.expect("everyone can send");
+
+    // Open, it shows on its way out like any other message.
+    timeline::open(&bob.host, &ours, &lounge, None).await.expect("bob's lounge");
+    timeline::forward(&ours, &lounge, "one more").await.expect("forwarded to the open lounge");
+    let echo = bob.wait_for_message(&lounge, "one more").await.event.unwrap();
+    assert!(matches!(echo.send_state, Some(SendStateDto::NotSentYet { .. })), "{echo:?}");
+    alice.wait_for_message(&lounge, "one more").await;
+}
+
+/// The box can be typed in before the room's timeline has opened, and a voice
+/// message can finish after it's closed. Both go out all the same, into the
+/// thread they were made in.
+#[tokio::test(flavor = "multi_thread")]
+async fn sending_doesnt_need_an_open_timeline() {
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "patient").await;
+    let bob = Person::register(&server, "hasty").await;
+    let room_id = shared_room(&alice, &bob, serde_json::json!({ "name": "early" })).await;
+    let (theirs, ours) = (alice.core().await, bob.core().await);
+    timeline::open(&alice.host, &theirs, &room_id, None).await.expect("alice's timeline");
+
+    bob.send(&room_id, "sent before opening").await;
+    let root = alice.wait_for_message(&room_id, "sent before opening").await.event.unwrap().event_id.unwrap();
+
+    let reply = serde_json::from_value(serde_json::json!({ "body": "in the thread", "threadRoot": root })).unwrap();
+    timeline::send(&ours, &room_id, reply).await.expect("a reply in the thread");
+    timeline::send_voice(&ours, &room_id, Some(&root), b"OggS".to_vec(), Duration::from_secs(1), vec![0.5]).await.expect("a voice message");
+
+    // From the server: an open thread isn't told what others add to it.
+    let (room, root) = (theirs.room(&room_id).unwrap(), EventId::parse(root).unwrap());
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let thread = RelationsOptions { include_relations: IncludeRelations::RelationsOfType(RelationType::Thread), ..Default::default() };
+        if room.relations(root.clone(), thread).await.expect("the thread").chunk.len() == 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for both in the thread");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// Messages from before Bob ever opened the room: not in his store until

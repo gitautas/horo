@@ -784,20 +784,7 @@ impl Timeline {
         let backend = Backend::global(cx);
         let task = backend.run({
             let state = backend.state.clone();
-            async move {
-                let core = state.core().await?;
-                let options = horo_core::dto::SendOptions {
-                    body,
-                    markdown: true,
-                    reply_to: None,
-                    thread_root: None,
-                    msgtype: None,
-                    emotes: Vec::new(),
-                    mentions: Vec::new(),
-                    role_mentions: Vec::new(),
-                };
-                horo_core::matrix::timeline::send(&core, &room_id, options).await
-            }
+            async move { timeline::forward(&*state.core().await?, &room_id, &body).await }
         });
         cx.spawn(async move |_, cx| {
             let outcome = task.await;
