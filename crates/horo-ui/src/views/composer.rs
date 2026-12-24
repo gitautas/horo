@@ -8,8 +8,10 @@
 //! thing someone else said, as in the WebView build. (Mentions, emoji and
 //! pack autocomplete, attachments and stickers follow.)
 
+use std::sync::Arc;
+
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    AnyElement, App, AppContext, AsyncApp, Context, Entity, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
     StyledImage, WeakEntity, Window, div, img, prelude::FluentBuilder,
 };
 use gpui_component::{
@@ -17,10 +19,11 @@ use gpui_component::{
     input::{IndentInline, InputEvent, MoveDown, MoveUp, Textarea, TextareaState},
 };
 use horo_core::{
+    MatrixCore,
     dto::{MentionRef, RoleMentionRef, SendOptions, StickerOptions},
     matrix::{roles::RoleDto, timeline},
 };
-use matrix_sdk::ruma::OwnedRoomId;
+use matrix_sdk::ruma::{OwnedRoomId, RoomId};
 
 use crate::theme::zpx;
 use crate::{
@@ -28,7 +31,7 @@ use crate::{
     media::Media,
     mentions::{self, Person},
     packs::{self, Picked},
-    store::{RecordingStarted, Store},
+    store::{RecordingStarted, Store, Tone},
     theme::{Palette, corner, space, text},
     views::{
         avatar::avatar,
@@ -249,12 +252,63 @@ impl Composer {
         draft_key(&self.room_id, self.thread_root.as_deref())
     }
 
+    /// Whether this is the box on screen. When another room opens, the last
+    /// one's lives on until the next frame.
+    fn on_screen(&self, cx: &App) -> bool {
+        let store = self.store.read(cx);
+        store.room.as_deref() == Some(self.room_id.as_str()) && store.thread == self.thread_root
+    }
+
     /// Something went out. From beside an old message, back to the newest,
-    /// where it shows.
-    fn sent(&self, cx: &mut Context<Self>) {
-        if self.thread_root.as_deref().and_then(timeline::around_what).is_some() {
-            self.store.update(cx, |s, cx| s.open_thread(None, cx));
+    /// where it shows. This box goes then, so a banner says what it said.
+    fn sent(&mut self, cx: &mut Context<Self>) {
+        if self.thread_root.as_deref().and_then(timeline::around_what).is_none() || !self.on_screen(cx) {
+            return;
         }
+        let error = self.error.take();
+        self.store.update(cx, |s, cx| {
+            s.open_thread(None, cx);
+            if let Some(error) = error {
+                s.show_banner(Tone::Error, error, cx);
+            }
+        });
+    }
+
+    /// Say what went wrong by the box it was sent from or, with that gone
+    /// because another room is open, in a banner that names the room.
+    fn tell(this: &WeakEntity<Self>, store: &Entity<Store>, room_id: &RoomId, error: String, cx: &mut AsyncApp) {
+        let told = this.update(cx, |composer, cx| {
+            let on_screen = composer.on_screen(cx);
+            if on_screen {
+                composer.error = Some(error.clone().into());
+                cx.notify();
+            }
+            on_screen
+        });
+        if !told.unwrap_or(false) {
+            store.update(cx, |s, cx| {
+                let room = s.rooms.iter().find(|r| r.id == room_id.as_str());
+                let message = room.map_or_else(|| error.clone(), |r| format!("{} — {error}", r.name));
+                s.show_banner(Tone::Error, message, cx);
+            });
+        }
+    }
+
+    /// Hear how a send went; `what` says what couldn't be done.
+    fn follow(&self, task: impl Future<Output = anyhow::Result<horo_core::Result<()>>> + 'static, what: &'static str, cx: &mut Context<Self>) {
+        let (store, room_id) = (self.store.clone(), self.room_id.clone());
+        cx.spawn(async move |this, cx| {
+            let error = match task.await {
+                Ok(Ok(())) => {
+                    let _ = this.update(cx, |composer, cx| composer.sent(cx));
+                    return;
+                }
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            Composer::tell(&this, &store, &room_id, format!("{what}: {error}"), cx);
+        })
+        .detach();
     }
 
     fn save_draft(&self, cx: &mut Context<Self>) {
@@ -363,21 +417,7 @@ impl Composer {
                 timeline::send(&core, &room_id, options).await
             }
         });
-        cx.spawn(async move |this, cx| {
-            let err = match task.await {
-                Ok(Ok(())) => {
-                    let _ = this.update(cx, |composer, cx| composer.sent(cx));
-                    return;
-                }
-                Ok(Err(e)) => e.to_string(),
-                Err(e) => e.to_string(),
-            };
-            let _ = this.update(cx, |composer, cx| {
-                composer.error = Some(format!("couldn't send GIF: {err}").into());
-                cx.notify();
-            });
-        })
-        .detach();
+        self.follow(task, "couldn't send GIF", cx);
     }
 
     fn send_sticker(&mut self, image: horo_core::matrix::packs::PackImageDto, cx: &mut Context<Self>) {
@@ -394,21 +434,7 @@ impl Composer {
             let (state, room_id, thread) = (backend.state.clone(), self.room_id.clone(), self.thread_root.clone());
             async move { timeline::send_sticker(&*state.core().await?, &room_id, thread.as_deref(), sticker).await }
         });
-        cx.spawn(async move |this, cx| {
-            let error = match task.await {
-                Ok(Ok(())) => {
-                    let _ = this.update(cx, |composer, cx| composer.sent(cx));
-                    return;
-                }
-                Ok(Err(e)) => e.to_string(),
-                Err(e) => e.to_string(),
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.error = Some(format!("couldn't send the sticker: {error}").into());
-                cx.notify();
-            });
-        })
-        .detach();
+        self.follow(task, "couldn't send the sticker", cx);
     }
 
     /// Put the caret in the box.
@@ -626,21 +652,7 @@ impl Composer {
             let Some(note) = note else { return Err(horo_core::Error::Other("the microphone heard nothing".into())) };
             timeline::send_voice(&*state.core().await?, &room_id, thread.as_deref(), note.bytes, note.duration, note.waveform).await
         });
-        cx.spawn(async move |this, cx| {
-            let error = match task.await {
-                Ok(Ok(())) => {
-                    let _ = this.update(cx, |composer, cx| composer.sent(cx));
-                    return;
-                }
-                Ok(Err(e)) => e.to_string(),
-                Err(e) => e.to_string(),
-            };
-            let _ = this.update(cx, |this, cx| {
-                this.error = Some(format!("couldn't send the voice message: {error}").into());
-                cx.notify();
-            });
-        })
-        .detach();
+        self.follow(task, "couldn't send the voice message", cx);
     }
 
     /// The box while recording: cancel, the time and a live meter, send.
@@ -765,180 +777,146 @@ impl Composer {
         true
     }
 
-    /// Queue each file in turn, saying under the box which ones failed;
-    /// done when the last is queued.
-    fn upload(&mut self, files: Vec<(Outgoing, bool)>, cx: &mut Context<Self>) -> gpui::Task<()> {
-        let (room_id, thread_root) = (self.room_id.clone(), self.thread_root.clone());
-        self.error = None;
-        cx.spawn(async move |this, cx| {
-            for (file, spoiler) in files {
-                let name = file.name();
-                if let Outgoing::Path(path) = &file
-                    && std::fs::metadata(path).is_ok_and(|m| m.len() > MAX_ATTACHMENT_BYTES)
-                {
-                    let _ = this.update(cx, |composer, cx| {
-                        composer.error = Some(format!("{name} is too big to send — 100mb is the limit here").into());
-                        cx.notify();
-                    });
-                    continue;
-                }
-                let caption = spoiler.then(|| format!("SPOILER_{name}"));
-                let Ok(task) = this.update(cx, |_, cx| {
-                    let backend = Backend::global(cx);
-                    let (state, room_id, thread) = (backend.state.clone(), room_id.clone(), thread_root.clone());
-                    backend.run(async move {
-                        let core = state.core().await?;
-                        match file {
-                            Outgoing::Path(path) => {
-                                timeline::send_attachment(&core, &room_id, thread.as_deref(), &path.to_string_lossy(), caption).await
-                            }
-                            Outgoing::Bytes { bytes, mime, name } => {
-                                let name = if spoiler && !name.starts_with("SPOILER_") { format!("SPOILER_{name}") } else { name };
-                                timeline::send_attachment_data(&core, &room_id, thread.as_deref(), &name, Some(mime), bytes, None).await
-                            }
-                        }
-                    })
-                }) else {
-                    return;
-                };
-                let error = match task.await {
-                    Ok(Ok(())) => continue,
-                    Ok(Err(e)) => e.to_string(),
-                    Err(e) => e.to_string(),
-                };
-                let _ = this.update(cx, |composer, cx| {
-                    composer.error = Some(format!("couldn't send {name}: {error}").into());
-                    cx.notify();
-                });
-            }
-        })
-    }
-
+    /// Send what's in the box: each file as its own message, then the words.
+    ///
+    /// It's all one job on the core's runtime, and the box only hears how it
+    /// went: opening another room drops the box, and the rest still goes.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let raw_body = self.input.read(cx).value().trim().to_owned();
-        // Pasted files go first, then the words, as their own message.
-        let files: Vec<(Outgoing, bool)> = std::mem::take(&mut self.staged).into_iter().map(|s| (s.file, s.spoiler)).collect();
-        let uploaded = (!files.is_empty()).then(|| self.upload(files, cx));
-        if raw_body.is_empty() {
-            if let Some(uploaded) = uploaded {
-                cx.spawn(async move |this, cx| {
-                    uploaded.await;
-                    let _ = this.update(cx, |composer, cx| composer.sent(cx));
-                })
-                .detach();
-            }
+        // `/poll Question | Option 1 | Option 2` sends an interactive Matrix poll.
+        let poll: Option<Vec<String>> = raw_body
+            .strip_prefix("/poll")
+            .map(str::trim)
+            .filter(|rest| !rest.is_empty())
+            .map(|rest| rest.split('|').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect());
+        if poll.as_ref().is_some_and(|parts| parts.len() < 3) {
+            // Any files stay in the box with it.
+            self.error = Some("usage: /poll Question | Option 1 | Option 2".into());
             cx.notify();
             return;
         }
-        // `/poll Question | Option 1 | Option 2` sends an interactive Matrix poll.
-        if let Some(rest) = raw_body.strip_prefix("/poll").map(str::trim)
-            && !rest.is_empty()
-        {
-            let parts: Vec<String> = rest.split('|').map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).collect();
-            if parts.len() < 3 {
-                self.error = Some("usage: /poll Question | Option 1 | Option 2".into());
-                cx.notify();
-                return;
-            }
-            let question = parts[0].clone();
-            let answers = parts[1..].to_vec();
+        let files: Vec<(Outgoing, bool)> = std::mem::take(&mut self.staged).into_iter().map(|s| (s.file, s.spoiler)).collect();
+        if files.is_empty() && raw_body.is_empty() {
+            return;
+        }
+        self.error = None;
+        let what = if poll.is_some() { "couldn't start poll" } else { "couldn't send" };
+        // Given back with the text if it can't go.
+        let (mode, mentions, role_mentions) = (self.mode.clone(), self.mentions.clone(), self.role_mentions.clone());
+        let words = (!raw_body.is_empty()).then(|| {
             self.input.update(cx, |state, cx| state.set_value("", window, cx));
             self.save_draft(cx);
             self.stop_typing(cx);
-            self.error = None;
-            let backend = Backend::global(cx);
-            let (state, room_id, thread) = (backend.state.clone(), self.room_id.clone(), self.thread_root.clone());
-            let task = backend.run(async move {
-                let core = state.core().await?;
-                timeline::send_poll(&core, &room_id, thread.as_deref(), question, answers).await
-            });
-            cx.spawn_in(window, async move |this, cx| {
-                if let Some(uploaded) = uploaded {
-                    uploaded.await;
-                }
-                let err = match task.await {
-                    Ok(Ok(())) => None,
-                    Ok(Err(e)) => Some(e.to_string()),
-                    Err(e) => Some(e.to_string()),
-                };
-                let _ = this.update(cx, |composer, cx| match err {
-                    Some(e) => {
-                        composer.error = Some(format!("couldn't start poll: {e}").into());
-                        cx.notify();
-                    }
-                    None => composer.sent(cx),
-                });
-            })
-            .detach();
-            cx.notify();
-            return;
-        }
-        let (body, msgtype, silent) = expand_slash_command(&raw_body);
-        if body.is_empty() {
-            cx.notify();
-            return;
-        }
-        let mode = std::mem::replace(&mut self.mode, Mode::Write);
-        self.input.update(cx, |state, cx| state.set_value("", window, cx));
-        self.save_draft(cx);
-        self.stop_typing(cx);
-        self.error = None;
-        let mentions = if silent { Vec::new() } else { std::mem::take(&mut self.mentions) };
-        let role_mentions = if silent { Vec::new() } else { std::mem::take(&mut self.role_mentions) };
-        if silent {
-            self.mentions.clear();
-            self.role_mentions.clear();
-        }
-        let backend = Backend::global(cx);
-        let job = {
-            let (state, room_id, body, msgtype, mode) = (backend.state.clone(), self.room_id.clone(), body.clone(), msgtype.map(str::to_owned), mode.clone());
-            let thread_root = self.thread_root.clone();
+            if let Some(mut answers) = poll {
+                let question = answers.remove(0);
+                return Words::Poll { question, answers };
+            }
+            let (body, msgtype, silent) = expand_slash_command(&raw_body);
+            let reply_to = match std::mem::replace(&mut self.mode, Mode::Write) {
+                Mode::Reply { event_id, .. } => Some(event_id),
+                Mode::Write => None,
+            };
+            // The core keeps only the ones still named in the text.
+            let (mut mentions, mut role_mentions) = (std::mem::take(&mut self.mentions), std::mem::take(&mut self.role_mentions));
+            if silent {
+                mentions.clear();
+                role_mentions.clear();
+            }
             // Every emote we know; the backend puts in the ones the text uses.
             let emotes = packs::emote_refs(&self.store.read(cx).packs);
-            // The core keeps only the ones still named in the text.
-            let mentions = mentions.clone();
-            let role_mentions = role_mentions.clone();
+            let thread_root = self.thread_root.clone();
+            Words::Message(SendOptions { body, markdown: true, reply_to, thread_root, msgtype: msgtype.map(str::to_owned), emotes, mentions, role_mentions })
+        });
+        let (failed, mut failures) = tokio::sync::mpsc::unbounded_channel();
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let (state, room_id, thread) = (backend.state.clone(), self.room_id.clone(), self.thread_root.clone());
             async move {
-                let core = state.core().await?;
-                let reply_to = match mode {
-                    Mode::Reply { event_id, .. } => Some(event_id),
-                    Mode::Write => None,
-                };
-                let options = SendOptions { body, markdown: true, reply_to, thread_root, msgtype, emotes, mentions, role_mentions };
-                timeline::send(&core, &room_id, options).await
-            }
-        };
-        // The message shows in the timeline as soon as the SDK queues it;
-        // only a failure needs telling here, with the text and the mode
-        // given back.
-        cx.spawn_in(window, async move |this, cx| {
-            // After the files are queued, so it lands under them.
-            if let Some(uploaded) = uploaded {
-                uploaded.await;
-            }
-            let Ok(task) = this.update(cx, |_, cx| Backend::global(cx).run(job)) else { return };
-            let failure = match task.await {
-                Ok(Ok(())) => None,
-                Ok(Err(e)) => Some(e.to_string()),
-                Err(e) => Some(e.to_string()),
-            };
-            if let Some(error) = failure {
-                let _ = this.update_in(cx, |composer, window, cx| {
-                    composer.error = Some(format!("couldn't send: {error}").into());
-                    if composer.input.read(cx).value().is_empty() {
-                        composer.input.update(cx, |state, cx| state.set_value(body, window, cx));
-                        composer.mode = mode;
-                        composer.mentions = mentions;
+                // Not kept between files: signing out ends the session, and
+                // whoever signs in next mustn't send the rest.
+                let session = Arc::downgrade(&state.core().await?);
+                let core = || session.upgrade().ok_or(horo_core::Error::NotSignedIn);
+                for (file, spoiler) in files {
+                    if let Err(error) = send_file(&*core()?, &room_id, thread.as_deref(), file, spoiler).await {
+                        let _ = failed.send(error);
                     }
-                    cx.notify();
-                });
-            } else {
-                let _ = this.update(cx, |composer, cx| composer.sent(cx));
+                }
+                match words {
+                    Some(Words::Message(options)) => timeline::send(&*core()?, &room_id, options).await,
+                    Some(Words::Poll { question, answers }) => timeline::send_poll(&*core()?, &room_id, thread.as_deref(), question, answers).await,
+                    None => Ok(()),
+                }
             }
+        });
+        // It shows in the timeline as soon as the SDK queues it; only a
+        // failure needs telling here, with the text and the mode given back.
+        let (store, room_id, draft) = (self.store.clone(), self.room_id.clone(), self.draft_key());
+        let sender = store.read(cx).own_user_id().map(str::to_owned);
+        cx.spawn_in(window, async move |this, cx| {
+            // Everything that went wrong, a line each.
+            let mut wrong = Vec::new();
+            while let Some(error) = failures.recv().await {
+                wrong.push(error);
+                Composer::tell(&this, &store, &room_id, wrong.join("\n"), cx);
+            }
+            let error = match task.await {
+                Ok(Ok(())) => {
+                    let _ = this.update(cx, |composer, cx| composer.sent(cx));
+                    return;
+                }
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            wrong.push(format!("{what}: {error}"));
+            Composer::tell(&this, &store, &room_id, wrong.join("\n"), cx);
+            if raw_body.is_empty() {
+                return;
+            }
+            // The draft has it too, for when the box is gone; not for whoever
+            // signed in since.
+            store.update(cx, |s, _| {
+                if s.own_user_id() == sender.as_deref() {
+                    s.drafts.entry(draft).or_insert_with(|| raw_body.clone());
+                }
+            });
+            let _ = this.update_in(cx, |composer, window, cx| {
+                if composer.input.read(cx).value().is_empty() {
+                    composer.input.update(cx, |state, cx| state.set_value(raw_body, window, cx));
+                    composer.mode = mode;
+                    composer.mentions = mentions;
+                    composer.role_mentions = role_mentions;
+                    cx.notify();
+                }
+            });
         })
         .detach();
         cx.notify();
     }
+}
+
+/// What's said under the files.
+enum Words {
+    Message(SendOptions),
+    Poll { question: String, answers: Vec<String> },
+}
+
+/// Queue a file as its own message. An error says which file it was.
+async fn send_file(core: &MatrixCore, room_id: &RoomId, thread: Option<&str>, file: Outgoing, spoiler: bool) -> Result<(), String> {
+    let name = file.name();
+    let sent = match file {
+        Outgoing::Path(path) => {
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_ATTACHMENT_BYTES) {
+                return Err(format!("{name} is too big to send — 100mb is the limit here"));
+            }
+            let caption = spoiler.then(|| format!("SPOILER_{name}"));
+            timeline::send_attachment(core, room_id, thread, &path.to_string_lossy(), caption).await
+        }
+        Outgoing::Bytes { bytes, mime, name } => {
+            let name = if spoiler && !name.starts_with("SPOILER_") { format!("SPOILER_{name}") } else { name };
+            timeline::send_attachment_data(core, room_id, thread, &name, Some(mime), bytes, None).await
+        }
+    };
+    sent.map_err(|e| format!("couldn't send {name}: {e}"))
 }
 
 /// Where a draft is kept: with its thread, or its room (also when writing
