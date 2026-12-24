@@ -359,8 +359,6 @@ impl Render for ProfileCard {
         let loading = self.profile.is_none() && self.context.is_none();
         let card = v_flex()
             .id("profile-card")
-            .track_focus(&self.focus)
-            .occlude()
             .w(zpx(WIDTH))
             .max_h(zpx(560.))
             .overflow_y_scroll()
@@ -370,13 +368,6 @@ impl Render for ProfileCard {
             .border_color(palette.border_strong)
             .shadow_lg()
             .text_color(palette.text)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close(cx);
-                    cx.stop_propagation();
-                }
-            }))
             .child(header)
             .child(
                 v_flex()
@@ -408,6 +399,20 @@ impl Render for ProfileCard {
                     .children(self.error.clone().map(|e| div().text_sm().text_color(palette.danger).child(e)))
                     .children(actions.map(|a| a.pt_3())),
             );
+
+        // Takes the presses: a scrolling element misses those on its border,
+        // and the card opens with its left one right under the pointer.
+        let card = div()
+            .track_focus(&self.focus)
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(card);
 
         // Anchored where they were clicked, kept inside the window.
         deferred(anchored().position(self.target.at).snap_to_window_with_margin(zpx(12.)).child(card)).with_priority(1)

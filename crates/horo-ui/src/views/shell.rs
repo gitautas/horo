@@ -181,10 +181,14 @@ impl Shell {
     /// (settings, under a closed quick switcher), or the room's composer, so
     /// typing just works, or the shell itself.
     fn refocus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let drawn = |h: &FocusHandle| self.focus.contains(h, window);
         let before = self.had_focus.iter().rev().filter_map(|h| h.upgrade());
-        let composer = self.timeline.as_ref().map(|(_, _, composer)| composer.read(cx).focus_handle(cx));
-        let there = before.chain(composer).find(|h| self.focus.contains(h, window));
-        there.unwrap_or_else(|| self.focus.clone()).focus(window, cx);
+        let composer = self.timeline.as_ref().map(|(_, _, composer)| composer.read(cx).focus_handle(cx)).filter(drawn);
+        // A message being edited isn't drawn while it's scrolled out of view,
+        // until it has the keyboard again.
+        let editor = composer.as_ref().and_then(|_| self.timeline.as_ref()?.1.read(cx).editor_focus(cx));
+        let back = before.chain(composer).find(|h| drawn(h) || editor.as_ref() == Some(h));
+        back.unwrap_or_else(|| self.focus.clone()).focus(window, cx);
     }
 
     /// Fetch the open space's hierarchy whenever the space or its children

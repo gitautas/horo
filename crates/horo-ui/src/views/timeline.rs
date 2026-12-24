@@ -1629,7 +1629,12 @@ impl Timeline {
             let event_id = id.clone();
             bar = bar.child(
                 icon_button("more-reactions", "icons/smile.svg", "more reactions", palette.text_secondary)
-                    .on_click(cx.listener(move |this, click: &gpui::ClickEvent, window, cx| this.open_picker(event_id.clone(), click.position(), window, cx))),
+                    // On press, as the composer's emoji button.
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, press: &gpui::MouseDownEvent, window, cx| {
+                        // Beside the button, which can then be pressed again.
+                        let beside = gpui::point(press.position.x - zpx(26.), press.position.y);
+                        this.open_picker(event_id.clone(), beside, window, cx)
+                    })),
             );
         }
 
@@ -1688,12 +1693,18 @@ impl Timeline {
     }
 
     fn open_picker(&mut self, event_id: String, at: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        // Pressed again, its button closes it.
+        if self.picker.take().is_some_and(|(id, ..)| id == event_id) {
+            cx.notify();
+            return;
+        }
         let store = self.store.clone();
         // No stickers: a reaction is a string, and a sticker can't be one.
         let picker = cx.new(|cx| EmojiPicker::new(store, false, window, cx));
         let target = event_id.clone();
         cx.subscribe(&picker, move |this, _, event: &PickerEvent, cx| {
-            this.picker = None;
+            // Not another message's, opened by the press that closes this one.
+            this.picker.take_if(|(id, ..)| *id == target);
             if let PickerEvent::Pick(picked) = event {
                 this.toggle_reaction(target.clone(), packs::reaction_key(picked), cx);
             }
@@ -1801,9 +1812,14 @@ impl Timeline {
     /// scrolled out of view, or the keyboard would reach no one.
     fn splice(&self, range: std::ops::Range<usize>, count: usize, cx: &App) {
         let edited = self.edited_row();
-        let focus = |ix| self.editing.as_ref().filter(|_| edited == Some(ix)).map(|editing| gpui::Focusable::focus_handle(&editing.input, cx));
+        let focus = |ix| self.editor_focus(cx).filter(|_| edited == Some(ix));
         let rows = range.start..range.start + count;
         self.list.splice_focusable(range, rows.map(focus));
+    }
+
+    /// The keyboard's place in the message being edited.
+    pub fn editor_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        self.editing.as_ref().map(|editing| gpui::Focusable::focus_handle(&editing.input, cx))
     }
 
     /// Typing in a message scrolled out of view brings it back.
