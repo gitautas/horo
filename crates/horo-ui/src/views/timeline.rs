@@ -1764,11 +1764,22 @@ impl Timeline {
             let id = transaction_id.clone();
             div()
                 .id(SharedString::from(format!("unsent-{retry}/{id}")))
+                // Room for a finger, up to the text above and the other link.
+                .px(space(5.))
+                .mx(space(-5.))
+                .py(zpx(6.))
+                .my(zpx(-6.))
                 .cursor_pointer()
                 .text_color(palette.accent)
                 .hover(|d| d.underline())
                 .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.settle_unsent(id.clone(), retry, cx)))
+                .on_click(cx.listener(move |this, click: &gpui::ClickEvent, _, cx| {
+                    // By the second click of a double one, another message's
+                    // link may have moved here.
+                    if click.click_count() < 2 {
+                        this.settle_unsent(id.clone(), retry, cx);
+                    }
+                }))
         };
         h_flex()
             .flex_wrap()

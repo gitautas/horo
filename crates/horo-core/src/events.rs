@@ -227,6 +227,11 @@ pub fn spawn_send_queue_task(core: Arc<MatrixCore>) -> JoinHandle<()> {
                         if let Some(room) = core.client.get_room(&room_id) {
                             room.send_queue().set_enabled(true);
                         }
+                        // For as long as it's there, the SDK would call it the
+                        // room's latest message, whatever comes after it.
+                        let latest = core.client.latest_events().await;
+                        latest.forget_room(&room_id).await;
+                        let _ = latest.listen_to_room(&room_id).await;
                     }
                     // Falling behind, we may have missed a failure.
                     Ok((_, Update::SendError { .. })) | Err(RecvError::Lagged(_)) => {
