@@ -1750,7 +1750,7 @@ pub fn mixer(store: &Entity<Store>, palette: &Palette, window: &mut gpui::Window
             .border_color(palette.border)
             .shadow_lg()
             .overflow_hidden()
-            .on_mouse_down_out(move |_, _, cx| close_out.update(cx, |s, cx| s.close_call_mixer(cx)))
+            .on_mouse_down_out(move |_, _, cx| close_after_press(&close_out, cx, Store::close_call_mixer))
             .child(
                 h_flex()
                     .items_center()
@@ -1860,7 +1860,7 @@ pub fn soundboard_popover(store: &Entity<Store>, palette: &Palette, cx: &mut App
             .border_1()
             .border_color(palette.border)
             .shadow_lg()
-            .on_mouse_down_out(move |_, _, cx| close_out.update(cx, |s, cx| s.close_call_soundboard(cx)))
+            .on_mouse_down_out(move |_, _, cx| close_after_press(&close_out, cx, Store::close_call_soundboard))
             .child(
                 v_flex()
                     .gap(space(10.))
@@ -1946,7 +1946,7 @@ pub fn stats_popover(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> 
             .border_color(palette.border)
             .shadow_lg()
             .overflow_hidden()
-            .on_mouse_down_out(move |_, _, cx| close_out.update(cx, |s, cx| s.close_call_stats(cx)))
+            .on_mouse_down_out(move |_, _, cx| close_after_press(&close_out, cx, Store::close_call_stats))
             .child(
                 h_flex()
                     .items_center()
@@ -1984,6 +1984,24 @@ pub fn stats_popover(store: &Entity<Store>, palette: &Palette, cx: &mut App) -> 
             )
             .into_any_element(),
     )
+}
+
+/// Close a popover pressed outside of, but after the press: its own button has
+/// to find it still open, or it would open it again.
+fn close_after_press(store: &Entity<Store>, cx: &mut App, close: fn(&mut Store, &mut gpui::Context<Store>)) {
+    let store = store.clone();
+    cx.defer(move |cx| store.update(cx, close));
+}
+
+/// A popover's button: it acts on the press, as the popover is closed by the
+/// time of the click. A keyboard only clicks.
+fn on_press(button: Button, store: Entity<Store>, toggle: fn(&mut Store, &mut gpui::Context<Store>)) -> Button {
+    let by_key = store.clone();
+    button.on_mouse_down(gpui::MouseButton::Left, move |_, _, cx| store.update(cx, toggle)).on_click(move |click, _, cx| {
+        if click.is_keyboard() {
+            by_key.update(cx, toggle);
+        }
+    })
 }
 
 /// Our camera, screen, microphone, hearing, volume mixer and the way out.
@@ -2051,7 +2069,7 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
             .icon(icon("icons/bell.svg"))
             .tooltip("soundboard")
             .when(sb_open, |b| b.primary())
-            .on_click(move |_, _, cx| sb_store.update(cx, |s, cx| s.toggle_call_soundboard(cx))),
+            .map(|b| on_press(b, sb_store, Store::toggle_call_soundboard)),
     )
     .child(
         Button::new(SharedString::from(format!("{prefix}-call-mixer")))
@@ -2059,7 +2077,7 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
             .icon(gpui_component::Icon::new(gpui_component::IconName::Settings2))
             .tooltip("per-user volume mixer")
             .when(mixer_open, |b| b.primary())
-            .on_click(move |_, _, cx| mixer_store.update(cx, |s, cx| s.toggle_call_mixer(cx))),
+            .map(|b| on_press(b, mixer_store, Store::toggle_call_mixer)),
     )
     .child(
         Button::new(SharedString::from(format!("{prefix}-call-stats")))
@@ -2067,7 +2085,7 @@ fn controls(store: &Entity<Store>, call: &CallView, prefix: &'static str) -> gpu
             .icon(gpui_component::Icon::new(gpui_component::IconName::Info))
             .tooltip("connection stats")
             .when(stats_open, |b| b.primary())
-            .on_click(move |_, _, cx| stats_store.update(cx, |s, cx| s.toggle_call_stats(cx))),
+            .map(|b| on_press(b, stats_store, Store::toggle_call_stats)),
     )
     .child(
         Button::new(SharedString::from(format!("{prefix}-call-leave")))

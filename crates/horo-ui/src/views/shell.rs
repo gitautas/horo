@@ -127,13 +127,8 @@ impl Shell {
         // focus there: gpui-component keeps the last field used alive, so
         // it's never "nothing focused" (see `render`), but keys reach no one.
         if cfg!(desktop) {
-            cx.on_focus_lost(window, |this, window, cx| {
+            cx.on_focus_lost(window, |_, window, cx| {
                 let lost = window.focused(cx);
-                // A message being edited keeps it while scrolled out of view.
-                let editing = this.timeline.as_ref().and_then(|(_, timeline, _)| timeline.read(cx).editor_focus(cx));
-                if editing.is_some() && editing == lost {
-                    return;
-                }
                 // Once this frame is done, or nothing draws the next.
                 cx.defer_in(window, move |this, window, cx| {
                     if window.focused(cx) == lost {
@@ -992,7 +987,8 @@ impl Shell {
         };
         use crate::prefs::PresenceMode;
         let mut list = menu::frame("status-menu", palette)
-            .on_mouse_down_out(cx.listener(move |this, _, _, cx| close(this, cx)))
+            // After the press: its button has to find it still open.
+            .on_mouse_down_out(cx.listener(move |_, _, window, cx| cx.defer_in(window, move |this, _, cx| close(this, cx))))
             .child(menu::caption("status", palette));
 
         for (id, label_text, target, shown_match) in [
@@ -1748,8 +1744,9 @@ impl Shell {
                         .rounded(corner(10.))
                         .cursor_pointer()
                         .hover(|d| d.bg(palette.raised))
-                        .on_click(cx.listener(|this, click: &gpui::ClickEvent, _, cx| {
-                            this.status_menu = if this.status_menu.is_some() { None } else { Some(click.position()) };
+                        // On press, as the pins button.
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, press: &gpui::MouseDownEvent, _, cx| {
+                            this.status_menu = if this.status_menu.is_some() { None } else { Some(press.position) };
                             cx.notify();
                         }))
                         .child(with_presence(face, Some(shown), ground, palette))
@@ -3331,6 +3328,8 @@ impl Render for Shell {
                     let closed_local = this.space_menu.take().is_some()
                         | this.room_menu.take().is_some()
                         | this.category_menu.take().is_some()
+                        | this.status_menu.take().is_some()
+                        | this.timeline.as_ref().is_some_and(|(_, timeline, _)| timeline.update(cx, |t, cx| t.close_pins(cx)))
                         | std::mem::take(&mut this.inbox_open)
                         | std::mem::take(&mut this.shortcuts_open);
                     let closed_call = this.store.read(cx).call_participant_menu.is_some()

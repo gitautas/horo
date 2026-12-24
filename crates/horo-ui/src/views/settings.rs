@@ -228,15 +228,14 @@ impl Settings {
             let typed = if crate::theme::FONT_PRESETS.iter().any(|(_, f)| *f == prefs.font_family) { String::new() } else { prefs.font_family.clone() };
             InputState::new(window, cx).placeholder("or any installed font, by name").default_value(typed)
         });
-        cx.subscribe(&font, |this, input, event: &InputEvent, cx| {
+        cx.subscribe(&font, |this, _, event: &InputEvent, cx| {
             if let InputEvent::PressEnter { .. } | InputEvent::Blur = event {
-                let family = input.read(cx).value().trim().to_owned();
-                if !family.is_empty() && family != this.store.read(cx).prefs.font_family {
-                    this.store.update(cx, |s, cx| s.set_appearance(|p| p.font_family = family, cx));
-                }
+                this.save_font(cx);
             }
         })
         .detach();
+        // Closing settings drops the field before it hears it lost focus.
+        cx.on_release(|this: &mut Settings, cx| this.save_font(cx)).detach();
         let klipy_key = cx.new(|cx| InputState::new(window, cx).placeholder("paste free key from partner.klipy.com").default_value(prefs.klipy_api_key.clone()));
         cx.subscribe(&klipy_key, |this, input, event: &InputEvent, cx| {
             if let InputEvent::PressEnter { .. } | InputEvent::Blur | InputEvent::Change = event {
@@ -312,6 +311,14 @@ impl Settings {
     fn edited(&mut self, cx: &mut Context<Self>) {
         self.saved = false;
         cx.notify();
+    }
+
+    /// Use the font typed by name, if there's one.
+    fn save_font(&mut self, cx: &mut gpui::App) {
+        let family = self.font.read(cx).value().trim().to_owned();
+        if !family.is_empty() && family != self.store.read(cx).prefs.font_family {
+            self.store.update(cx, |s, cx| s.set_appearance(|p| p.font_family = family, cx));
+        }
     }
 
     fn load_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {

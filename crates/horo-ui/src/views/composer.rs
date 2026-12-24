@@ -192,7 +192,10 @@ impl Composer {
             state.set_submit_on_enter(true, cx);
             state.set_placeholder(placeholder, window, cx);
             if !saved_draft.is_empty() {
+                // With the caret after it, to go on from there.
+                let end = saved_draft.len();
                 state.set_value(saved_draft, window, cx);
+                state.set_selected_range(end..end, cx);
             }
             state
         });

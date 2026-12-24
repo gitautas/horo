@@ -14,7 +14,7 @@ use horo_core::matrix::MatrixCore;
 type Job = Pin<Box<dyn Future<Output = horo_core::Result<()>> + Send>>;
 
 use gpui::{
-    AnyElement, AppContext as _, AsyncWindowContext, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
+    AnyElement, App, AppContext as _, AsyncWindowContext, Context, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, WeakEntity, Window, div, img, prelude::FluentBuilder,
 };
 use gpui_component::{
@@ -35,7 +35,7 @@ use crate::{
     backend::Backend,
     media::Media,
     packs,
-    store::Store,
+    store::{Store, Tone},
     theme::{Palette, corner, heading, space, text},
     views::{
         modal::{accent_button, label, well},
@@ -64,6 +64,9 @@ pub struct PackSettings {
     names: HashMap<String, Entity<InputState>>,
     /// The image open for editing: (pack id, shortcode) and its field.
     editing: Option<(String, String, Entity<InputState>)>,
+    /// What's typed in one of those fields, until it's saved: the pack's id
+    /// and the change.
+    unsaved: Option<(String, PackEdit)>,
     new_pack_name: Entity<InputState>,
 }
 
@@ -85,6 +88,8 @@ impl PackSettings {
     fn with_mode(store: Entity<Store>, mode: PackMode, window: &mut Window, cx: &mut Context<Self>) -> PackSettings {
         let new_pack_name = cx.new(|cx| InputState::new(window, cx).placeholder("pack name"));
         cx.subscribe(&new_pack_name, |_, _, _: &InputEvent, cx| cx.notify()).detach();
+        // Closing settings drops the fields before they hear they lost focus.
+        cx.on_release(|this: &mut PackSettings, cx| this.save_closing(cx)).detach();
         let settings = PackSettings {
             store,
             mode,
@@ -94,6 +99,7 @@ impl PackSettings {
             error: None,
             names: HashMap::new(),
             editing: None,
+            unsaved: None,
             new_pack_name,
         };
         settings.refresh(window, cx);
@@ -163,15 +169,16 @@ impl PackSettings {
                 None => {
                     let name = pack.display_name.clone();
                     let field = cx.new(|cx| InputState::new(window, cx).placeholder("pack name").default_value(name));
-                    let (id, target) = (pack.id.clone(), target_of(pack));
-                    cx.subscribe_in(&field, window, move |this, field, event: &InputEvent, window, cx| {
-                        if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    let id = pack.id.clone();
+                    cx.subscribe_in(&field, window, move |this, field, event: &InputEvent, window, cx| match event {
+                        InputEvent::Change => {
                             let name = field.read(cx).value().trim().to_owned();
-                            let current = this.packs.iter().flatten().find(|p| p.id == id).map(|p| p.display_name.clone());
-                            if !name.is_empty() && current.as_deref() != Some(name.as_str()) {
-                                this.run_edit(target.clone(), PackEdit::SetName { name }, window, cx);
-                            }
+                            let current = this.packs.iter().flatten().find(|p| p.id == id).map(|p| p.display_name.as_str());
+                            let changed = !name.is_empty() && current != Some(name.as_str());
+                            this.unsaved = changed.then(|| (id.clone(), PackEdit::SetName { name }));
                         }
+                        InputEvent::Blur | InputEvent::PressEnter { .. } => this.save(window, cx),
+                        _ => {}
                     })
                     .detach();
                     self.names.insert(pack.id.clone(), field);
@@ -217,6 +224,47 @@ impl PackSettings {
 
     fn run_edit(&mut self, target: PackTarget, edit: PackEdit, window: &mut Window, cx: &mut Context<Self>) {
         self.run(window, cx, move |core| Box::pin(async move { core_packs::edit(&core, target, edit).await }));
+    }
+
+    /// The name just typed, if its pack is still there.
+    fn take_unsaved(&mut self) -> Option<(PackTarget, PackEdit)> {
+        if self.busy {
+            return None;
+        }
+        let (id, edit) = self.unsaved.take()?;
+        let pack = self.packs.iter().flatten().find(|p| p.id == id)?;
+        Some((target_of(pack), edit))
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((target, edit)) = self.take_unsaved() {
+            self.run_edit(target, edit, window, cx);
+        }
+    }
+
+    /// The same with this gone by the time it's saved.
+    fn save_closing(&mut self, cx: &mut App) {
+        let Some((target, edit)) = self.take_unsaved() else { return };
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let state = backend.state.clone();
+            async move { core_packs::edit(&*state.core().await?, target, edit).await }
+        });
+        let store = self.store.clone();
+        cx.spawn(async move |cx| {
+            let error = match task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(e) => Some(e.to_string()),
+            };
+            store.update(cx, |s, cx| {
+                if let Some(error) = error {
+                    s.show_banner(Tone::Error, format!("couldn't rename it: {error}"), cx);
+                }
+                s.reload_packs(cx);
+            });
+        })
+        .detach();
     }
 
     fn put(image: &PackImageDto, is_emoticon: bool, is_sticker: bool) -> PackEdit {
@@ -275,17 +323,18 @@ impl PackSettings {
             cx.notify();
             return;
         }
-        let code = image.shortcode.clone();
+        let (id, code) = (pack.id.clone(), image.shortcode.clone());
         let field = cx.new(|cx| InputState::new(window, cx).default_value(code.clone()));
-        let target = target_of(pack);
-        cx.subscribe_in(&field, window, move |this, field, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+        cx.subscribe_in(&field, window, move |this, field, event: &InputEvent, window, cx| match event {
+            InputEvent::Change => {
                 let to = field.read(cx).value().trim().to_owned();
-                if !to.is_empty() && to != code {
-                    this.editing = None;
-                    this.run_edit(target.clone(), PackEdit::Rename { from: code.clone(), to }, window, cx);
-                }
+                this.unsaved = (!to.is_empty() && to != code).then(|| (id.clone(), PackEdit::Rename { from: code.clone(), to }));
             }
+            InputEvent::Blur | InputEvent::PressEnter { .. } if this.unsaved.is_some() => {
+                this.editing = None;
+                this.save(window, cx);
+            }
+            _ => {}
         })
         .detach();
         self.editing = Some((pack.id.clone(), image.shortcode.clone(), field));
