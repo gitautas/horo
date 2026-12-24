@@ -354,10 +354,17 @@ pub async fn room_packs(
     };
 
     let events = match pack_events_from_server(core, room_id).await {
-        Some(events) => events,
-        None => pack_events_from_store(&room).await?,
+        Ok(events) => events,
+        Err(e) => {
+            tracing::debug!("couldn't fetch packs in {room_id} from the server, falling back to cache: {e}");
+            pack_events_from_store(&room).await?
+        }
     };
+    Ok(merge_packs(room_id, &events))
+}
 
+/// The packs in a room's pack events, by state key.
+fn merge_packs(room_id: &RoomId, events: &[serde_json::Value]) -> Vec<(String, ImagePackContent)> {
     // Insertion order is the reading order, so the stable name is seen first and
     // `or_insert` leaves it in place.
     let mut merged: BTreeMap<String, ImagePackContent> = BTreeMap::new();
@@ -393,7 +400,7 @@ pub async fn room_packs(
         }
     }
 
-    Ok(merged.into_iter().collect())
+    merged.into_iter().collect()
 }
 
 /// A room's pack events, straight from the homeserver.
@@ -402,31 +409,22 @@ pub async fn room_packs(
 /// has no pack events in it, so the local store never receives them: a pack
 /// read only from there is a pack that doesn't exist. Packs have arbitrary
 /// state keys, so there's no asking for them one by one — this takes the
-/// room's whole state and keeps the pack events. `None` when the server can't
-/// be reached, so the caller can fall back to whatever the store has.
-async fn pack_events_from_server(core: &MatrixCore, room_id: &RoomId) -> Option<Vec<serde_json::Value>> {
+/// room's whole state and keeps the pack events.
+async fn pack_events_from_server(core: &MatrixCore, room_id: &RoomId) -> Result<Vec<serde_json::Value>> {
     use matrix_sdk::ruma::api::client::state::get_state_events;
 
-    let request = get_state_events::v3::Request::new(room_id.to_owned());
-    match core.client.send(request).await {
-        Ok(response) => Some(
-            response
-                .room_state
-                .into_iter()
-                .filter_map(|raw| {
-                    let kind = raw.get_field::<String>("type").ok().flatten()?;
-                    [ROOM_PACK, ROOM_PACK_LEGACY].contains(&kind.as_str()).then_some(raw)
-                })
-                // Raw JSON rather than a typed event: ruma has no type for
-                // either name, and the state key and content are right there.
-                .filter_map(|raw| raw.deserialize_as_unchecked::<serde_json::Value>().ok())
-                .collect(),
-        ),
-        Err(e) => {
-            tracing::debug!("couldn't fetch packs in {room_id} from the server, falling back to cache: {e}");
-            None
-        }
-    }
+    let response = core.client.send(get_state_events::v3::Request::new(room_id.to_owned())).await?;
+    Ok(response
+        .room_state
+        .into_iter()
+        .filter_map(|raw| {
+            let kind = raw.get_field::<String>("type").ok().flatten()?;
+            [ROOM_PACK, ROOM_PACK_LEGACY].contains(&kind.as_str()).then_some(raw)
+        })
+        // Raw JSON rather than a typed event: ruma has no type for either
+        // name, and the state key and content are right there.
+        .filter_map(|raw| raw.deserialize_as_unchecked::<serde_json::Value>().ok())
+        .collect())
 }
 
 /// A room's pack events as the local store has them — for when we're offline.
@@ -1059,15 +1057,16 @@ fn usage_list(is_emoticon: bool, is_sticker: bool) -> Option<Vec<String>> {
 /// Read one pack back for editing, so a write is always against what's there.
 ///
 /// Reading first matters: two clients editing the same pack would otherwise
-/// have the second overwrite whatever the first added.
+/// have the second overwrite whatever the first added. From the server or not at
+/// all: the store has no room packs, and an edit built on an empty one would
+/// wipe the pack for everyone.
 pub async fn one(
     core: &MatrixCore,
     room_id: Option<&RoomId>,
     state_key: Option<&str>,
 ) -> Result<ImagePackContent> {
     match (room_id, state_key) {
-        (Some(room), Some(key)) => Ok(room_packs(core, room)
-            .await?
+        (Some(room), Some(key)) => Ok(merge_packs(room, &pack_events_from_server(core, room).await?)
             .into_iter()
             .find(|(k, _)| k == key)
             .map(|(_, pack)| pack)
