@@ -14,6 +14,7 @@
 //! is a failure, not a skip.
 
 use std::{
+    collections::HashSet,
     path::Path,
     sync::{Arc, Mutex},
     time::Duration,
@@ -773,4 +774,94 @@ async fn a_busy_thread_opened_late_still_has_its_start() {
     }
     alice.open_thread(&room_id, &root).await;
     alice.wait_in_thread(&room_id, &root, "root").await;
+}
+
+/// A server in front of `server` that says how much is unread, which Synapse
+/// always puts at 0 in this sync. It counts as Continuwuity does: every message
+/// from someone else, in a thread or not, until a read receipt or a message of
+/// your own. Good for one person in one room.
+async fn counting_unread(server: &str) -> String {
+    use axum::{body, extract::Request, http::header};
+
+    #[derive(Default)]
+    struct Unread {
+        count: u64,
+        seen: HashSet<String>,
+        /// The room a receipt was sent in, until the sync has said so.
+        read: Option<String>,
+    }
+
+    let (client, server, unread) = (reqwest::Client::new(), server.to_owned(), Arc::new(Mutex::new(Unread::default())));
+    let app = axum::Router::new().fallback(move |request: Request| {
+        let (client, server, unread) = (client.clone(), server.clone(), unread.clone());
+        async move {
+            let (mut parts, body) = request.into_parts();
+            // A compressed answer couldn't be read here.
+            parts.headers.remove(header::ACCEPT_ENCODING);
+            let path = parts.uri.path().replace("%3A", ":");
+            if let Some((room, _)) = path.split_once("/receipt/") {
+                let mut unread = unread.lock().unwrap();
+                unread.count = 0;
+                unread.read = room.rsplit('/').next().map(str::to_owned);
+            }
+            let body = body::to_bytes(body, usize::MAX).await.unwrap();
+            let answer = client.request(parts.method, format!("{server}{}", parts.uri)).headers(parts.headers).body(body).send().await.unwrap();
+            let (status, mut body) = (answer.status(), answer.bytes().await.unwrap());
+            // The encryption sync has the same address, but no list of rooms.
+            if path.ends_with("/sync")
+                && let Ok(mut sync) = serde_json::from_slice::<serde_json::Value>(&body)
+                && sync["lists"]["all_rooms"].is_object()
+                && let Some(rooms) = sync["rooms"].as_object_mut()
+            {
+                let Unread { count, seen, read } = &mut *unread.lock().unwrap();
+                if let Some(room) = read.take() {
+                    rooms.entry(room).or_insert_with(|| serde_json::json!({}));
+                }
+                for room in rooms.values_mut() {
+                    for event in room.get("timeline").and_then(|t| t.as_array()).into_iter().flatten() {
+                        if event["type"] == "m.room.message" && seen.insert(event["event_id"].to_string()) {
+                            *count = if event["unsigned"]["transaction_id"].is_string() { 0 } else { *count + 1 };
+                        }
+                    }
+                    room["notification_count"] = (*count).into();
+                }
+                body = serde_json::to_vec(&sync).unwrap().into();
+            }
+            (status, [(header::CONTENT_TYPE, "application/json")], body)
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    url
+}
+
+/// The room's timeline leaves replies in threads out, but they count.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_in_a_thread_doesnt_leave_the_room_unread() {
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&counting_unread(&server).await, "counted").await;
+    let bob = Person::register(&server, "replier").await;
+    let (room_id, root) = thread_start(&alice, &bob).await;
+    let core = alice.core().await;
+    alice.open_thread(&room_id, &root).await;
+    bob.open_thread(&room_id, &root).await;
+
+    // Reading the room, first a message of its own and then a reply.
+    for what in ["the message", "the reply"] {
+        alice.wait_for_room(&room_id, &format!("{what} to count"), |r| r.notification_count == 1).await;
+        timeline::mark_as_read(&core, &room_id).await.expect("marked as read");
+        alice.wait_for_room(&room_id, &format!("{what} to be read"), |r| !r.has_unread).await;
+        bob.reply(&room_id, &root, what).await;
+    }
+
+    // Answering it, when that's sent before the sync brings it back.
+    alice.wait_for_room(&room_id, "the last reply to count", |r| r.notification_count == 1).await;
+    core.sync_service.stop().await;
+    alice.reply(&room_id, &root, "answer").await;
+    let sent = |item: &TimelineItemDto| text_of(item) == Some("answer") && item.event.as_ref().is_some_and(|e| e.event_id.is_some());
+    let there = |event: &Event| matches!(event, Event::Timeline(update) if update.diffs.iter().flat_map(diff_values).any(sent));
+    alice.recorder.wait_for("the answer to be sent", |events| events.iter().any(there).then_some(())).await;
+    core.sync_service.start().await;
+    alice.wait_for_room(&room_id, "the answer to clear the count", |r| !r.has_unread).await;
 }

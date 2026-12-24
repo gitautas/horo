@@ -10,6 +10,7 @@ use matrix_sdk::{
         events::room::{member::MembershipState, power_levels::UserPowerLevel},
     },
 };
+use matrix_sdk_base::RoomInfoNotableUpdateReasons;
 use matrix_sdk_ui::room_list_service::filters;
 use tokio::task::JoinHandle;
 
@@ -436,8 +437,28 @@ pub fn spawn_room_list_task(host: Host, core: Arc<MatrixCore>) -> JoinHandle<()>
         controller.set_filter(Box::new(filters::new_filter_non_left()));
 
         pin_mut!(stream);
+        let mut updates = core.client.room_info_notable_update_receiver();
 
-        while let Some(diffs) = stream.next().await {
+        loop {
+            let diffs = tokio::select! {
+                diffs = stream.next() => match diffs {
+                    Some(diffs) => diffs,
+                    None => break,
+                },
+                // The list skips an update that only moves a room up, and with
+                // it a count that went down, as after a reply of your own.
+                // Looked at here, in turn with the list's own diffs, so an
+                // older summary can't come after this one.
+                update = updates.recv() => {
+                    if let Ok(update) = update
+                        && update.reasons == RoomInfoNotableUpdateReasons::RECENCY_STAMP
+                        && count_dropped(&core, &update.room_id).await
+                    {
+                        emit_room_refresh(&host, &core, &update.room_id).await;
+                    }
+                    continue;
+                }
+            };
             if core.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
                 break;
             }
@@ -462,6 +483,16 @@ pub fn spawn_room_list_task(host: Host, core: Arc<MatrixCore>) -> JoinHandle<()>
             crate::events::emit(&host, Event::Rooms(update));
         }
     })
+}
+
+/// Whether less is unread in a room than the UI was last told. A count that
+/// went up has to wait for the list: the banner it raises quotes the room's
+/// latest message, and that isn't known yet.
+async fn count_dropped(core: &MatrixCore, room_id: &RoomId) -> bool {
+    let Some(room) = core.client.get_room(room_id) else { return false };
+    let now = room.unread_notification_counts();
+    let mirror = core.rooms.lock().await;
+    mirror.rooms.iter().any(|told| told.id == room_id.as_str() && now.notification_count < told.notification_count)
 }
 
 /// How often call rosters are checked for memberships that ran out.
