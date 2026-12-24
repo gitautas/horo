@@ -58,7 +58,9 @@ pub struct PackSettings {
     packs: Option<Vec<ImagePackDto>>,
     /// In `Space` mode, whether this account may create/edit packs in the space.
     can_edit_space: bool,
-    busy: bool,
+    /// How many changes are being saved, and how many there have been.
+    busy: usize,
+    changes: usize,
     error: Option<SharedString>,
     /// Each editable pack's name field, by pack id.
     names: HashMap<String, Entity<InputState>>,
@@ -95,7 +97,8 @@ impl PackSettings {
             mode,
             packs: None,
             can_edit_space: false,
-            busy: false,
+            busy: 0,
+            changes: 0,
             error: None,
             names: HashMap::new(),
             editing: None,
@@ -108,6 +111,7 @@ impl PackSettings {
 
     /// Read packs for the current mode.
     fn refresh(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let changes = self.changes;
         let backend = Backend::global(cx);
         let mode = self.mode.clone();
         let task = backend.run({
@@ -129,6 +133,11 @@ impl PackSettings {
         cx.spawn_in(window, async move |this, cx| {
             let outcome = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
+                // A change has started since, and this would put the old name
+                // back. Once that's saved, everything is read again.
+                if this.changes != changes {
+                    return;
+                }
                 match outcome {
                     Ok(Ok((all, can_edit_space))) => {
                         this.sync_names(&all, window, cx);
@@ -159,7 +168,9 @@ impl PackSettings {
         for pack in all.iter().filter(|p| p.can_edit) {
             match self.names.get(&pack.id) {
                 Some(field) => {
+                    let unsaved = matches!(&self.unsaved, Some((id, PackEdit::SetName { .. })) if *id == pack.id);
                     if field.read(cx).value() != pack.display_name.as_str()
+                        && !unsaved
                         && !gpui::Focusable::focus_handle(field.read(cx), cx).is_focused(window)
                     {
                         let name = pack.display_name.clone();
@@ -187,36 +198,61 @@ impl PackSettings {
         }
     }
 
-    /// Run one change, then read everything again (here and the picker's).
+    /// Run one change, unless another is still running: the buttons go by
+    /// what's on the page, and that's about to change.
     fn run(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         job: impl FnOnce(Arc<MatrixCore>) -> Job + Send + 'static,
     ) {
-        if self.busy {
-            return;
+        if self.busy == 0 {
+            self.start(window, cx, None, job);
         }
-        self.busy = true;
+    }
+
+    /// Run one change, then read everything again (here and the picker's).
+    /// `typed` is the change itself if it came from a field.
+    fn start(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        typed: Option<(String, PackEdit)>,
+        job: impl FnOnce(Arc<MatrixCore>) -> Job + Send + 'static,
+    ) {
+        self.busy += 1;
+        self.changes += 1;
         self.error = None;
         let backend = Backend::global(cx);
         let task = backend.run({
             let state = backend.state.clone();
             async move { job(state.core().await?).await }
         });
+        let store = self.store.clone();
         cx.spawn_in(window, async move |this: WeakEntity<Self>, cx: &mut AsyncWindowContext| {
             let outcome = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.busy = false;
-                match outcome {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => this.error = Some(e.to_string().into()),
-                    Err(e) => this.error = Some(e.to_string().into()),
+                this.busy -= 1;
+                let error = match outcome {
+                    Ok(Ok(())) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(e) => Some(e.to_string()),
+                };
+                if let Some(error) = error {
+                    this.error = Some(error.into());
+                    // The pack's name is still in its field, so Enter can try
+                    // again. An image's field has closed.
+                    if this.unsaved.is_none() {
+                        this.unsaved = typed.filter(|(_, edit)| matches!(edit, PackEdit::SetName { .. }));
+                    }
                 }
-                this.refresh(window, cx);
-                this.store.update(cx, |s, cx| s.reload_packs(cx));
+                if this.busy == 0 {
+                    this.refresh(window, cx);
+                }
                 cx.notify();
             });
+            // Settings may have closed by now; the picker is still there.
+            store.update(cx, |s, cx| s.reload_packs(cx));
         })
         .detach();
         cx.notify();
@@ -228,17 +264,21 @@ impl PackSettings {
 
     /// The name just typed, if its pack is still there.
     fn take_unsaved(&mut self) -> Option<(PackTarget, PackEdit)> {
-        if self.busy {
-            return None;
-        }
         let (id, edit) = self.unsaved.take()?;
-        let pack = self.packs.iter().flatten().find(|p| p.id == id)?;
+        let pack = self.packs.iter_mut().flatten().find(|p| p.id == id)?;
+        // Its name from now on, or typing the old one again wouldn't count as
+        // a change until the packs are read.
+        if let PackEdit::SetName { name } = &edit {
+            pack.display_name = name.clone();
+        }
         Some((target_of(pack), edit))
     }
 
+    /// Doesn't wait for other changes: images can take a while to upload.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.unsaved.clone();
         if let Some((target, edit)) = self.take_unsaved() {
-            self.run_edit(target, edit, window, cx);
+            self.start(window, cx, typed, move |core| Box::pin(async move { core_packs::edit(&core, target, edit).await }));
         }
     }
 
@@ -330,7 +370,7 @@ impl PackSettings {
                 let to = field.read(cx).value().trim().to_owned();
                 this.unsaved = (!to.is_empty() && to != code).then(|| (id.clone(), PackEdit::Rename { from: code.clone(), to }));
             }
-            InputEvent::Blur | InputEvent::PressEnter { .. } if this.unsaved.is_some() => {
+            InputEvent::Blur | InputEvent::PressEnter { .. } if matches!(this.unsaved, Some((_, PackEdit::Rename { .. }))) => {
                 this.editing = None;
                 this.save(window, cx);
             }
@@ -523,7 +563,7 @@ impl PackSettings {
             Some(self.image_editor(pack, &image, &field, palette, cx))
         });
         let target = target_of(pack);
-        let busy = self.busy;
+        let busy = self.busy > 0;
         let can_delete = !locked && pack.room_id.is_some() && pack.state_key.is_some();
         let delete_btn = can_delete.then(|| {
             let (room, key) = (pack.room_id.clone().unwrap_or_default(), pack.state_key.clone().unwrap_or_default());
@@ -600,7 +640,7 @@ impl PackSettings {
     }
 
     fn new_pack_card(&mut self, palette: &Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let ready = !self.new_pack_name.read(cx).value().trim().is_empty() && !self.busy;
+        let ready = !self.new_pack_name.read(cx).value().trim().is_empty() && self.busy == 0;
         let card = || {
             v_flex()
                 .p(space(16.))
@@ -629,7 +669,7 @@ impl PackSettings {
                             .child(accent_button("new-personal-pack", "make it~", ready, false, palette).on_click(cx.listener(
                                 move |this, _, window, cx| {
                                     let name = this.new_pack_name.read(cx).value().trim().to_owned();
-                                    if name.is_empty() || this.busy {
+                                    if name.is_empty() || this.busy > 0 {
                                         return;
                                     }
                                     this.new_pack_name.update(cx, |f, cx| f.set_value("", window, cx));
@@ -660,7 +700,7 @@ impl PackSettings {
                                 .child(accent_button("new-space-pack", "make it~", ready, false, palette).on_click(cx.listener(
                                     move |this, _, window, cx| {
                                         let name = this.new_pack_name.read(cx).value().trim().to_owned();
-                                        if name.is_empty() || this.busy {
+                                        if name.is_empty() || this.busy > 0 {
                                             return;
                                         }
                                         this.new_pack_name.update(cx, |f, cx| f.set_value("", window, cx));

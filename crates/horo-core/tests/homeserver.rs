@@ -438,6 +438,63 @@ async fn search_reaches_back_past_what_was_loaded() {
     assert_eq!(left, 0);
 }
 
+/// A change to your packs shows as soon as it's saved, and the next one adds
+/// to it. Sync would bring each one back a moment later, so it's stopped here:
+/// what shows has to come from the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn pack_changes_show_at_once_and_add_up() {
+    use horo_core::matrix::packs::{self, PackEdit, PackSource, PackTarget, ReadFrom};
+
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "packs").await;
+    let room_id = alice.create_room("pack room").await;
+    alice.wait_for_room(&room_id, "the new room", |r| r.name == "pack room").await;
+    let core = alice.core().await;
+    core.sync_service.stop().await;
+
+    let image = |shortcode: &str| PackEdit::PutImage {
+        shortcode: shortcode.into(),
+        url: "mxc://localhost/x".into(),
+        body: None,
+        is_emoticon: true,
+        is_sticker: true,
+        width: None,
+        height: None,
+        size: None,
+        mimetype: None,
+    };
+
+    // The one pack of hers that's in her account and not in a room.
+    let own = PackTarget { room_id: None, state_key: None };
+    for edit in [image("one"), PackEdit::SetName { name: "old name".into() }] {
+        packs::edit(&core, own.clone(), edit).await.expect("her own pack changed");
+    }
+    // Images still being added while the pack is renamed.
+    let (added, renamed) = tokio::join!(
+        packs::edit(&core, own.clone(), image("two")),
+        packs::edit(&core, own.clone(), PackEdit::SetName { name: "new name".into() }),
+    );
+    added.expect("another image");
+    renamed.expect("a new name");
+    // And two in a room, both switched on for everywhere.
+    for key in ["first", "second"] {
+        let target = PackTarget { room_id: Some(room_id.to_string()), state_key: Some(key.into()) };
+        packs::edit(&core, target, image(key)).await.expect("a pack in a room");
+        packs::set_everywhere(&core, &room_id, key, true).await.expect("switched on");
+    }
+
+    let settings = packs::all(&core).await.expect("what settings lists");
+    let picker = packs::available(&core, Some(&room_id), ReadFrom::Server).await.expect("what the picker lists");
+    for listed in [settings, picker] {
+        let own = listed.iter().find(|p| p.source == PackSource::User).expect("her own pack");
+        assert_eq!(own.display_name, "new name");
+        assert_eq!(own.images.iter().map(|i| i.shortcode.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+        let mut everywhere: Vec<_> = listed.iter().filter(|p| p.everywhere).filter_map(|p| p.state_key.as_deref()).collect();
+        everywhere.sort_unstable();
+        assert_eq!(everywhere, ["first", "second"]);
+    }
+}
+
 /// Every way a picture reaches the server, checked by downloading what the
 /// server was given from someone else's account.
 #[tokio::test(flavor = "multi_thread")]
