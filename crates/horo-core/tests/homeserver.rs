@@ -190,6 +190,17 @@ impl Person {
     }
 }
 
+/// A room both are in, made by `host` as `new` says. Neither has opened it.
+async fn shared_room(host: &Person, guest: &Person, new: serde_json::Value) -> OwnedRoomId {
+    let created = rooms::create(&*host.core().await, serde_json::from_value(new).unwrap()).await.expect("room created");
+    let room_id = RoomId::parse(&created.room_id).unwrap();
+    rooms::invite(&*host.core().await, &room_id, &guest.info.user_id).await.expect("invite");
+    guest.wait_for_room(&room_id, "the invite", |r| r.membership == RoomMembership::Invited).await;
+    rooms::join(&*guest.core().await, room_id.as_str(), &[]).await.expect("join");
+    guest.wait_for_room(&room_id, "the join", |r| r.membership == RoomMembership::Joined).await;
+    room_id
+}
+
 fn unique() -> String {
     static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -687,4 +698,79 @@ async fn pressing_verify_at_the_same_moment_still_verifies() {
     };
     verification::accept(&*asked.core().await, &asked.info.user_id, &flow_id).await.expect("accept");
     finish_verifying(laptop, phone, &flow_id).await;
+}
+
+impl Person {
+    async fn open_thread(&self, room_id: &RoomId, root: &str) {
+        let core = self.core().await;
+        timeline::open(&self.host, &core, room_id, Some(root.to_owned())).await.expect("the thread");
+        timeline::paginate_back(&core, room_id, Some(root)).await.expect("its older replies");
+    }
+
+    async fn reply(&self, room_id: &RoomId, root: &str, body: &str) {
+        let options: SendOptions = serde_json::from_value(serde_json::json!({ "body": body, "threadRoot": root })).unwrap();
+        timeline::send(&*self.core().await, room_id, options).await.expect("reply sent");
+    }
+
+    /// Wait for a text message with this body in an open thread.
+    async fn wait_in_thread(&self, room_id: &RoomId, root: &str, body: &str) {
+        let key = timeline::timeline_key(room_id, Some(root));
+        let there = |event: &Event| matches!(event, Event::Timeline(update) if update.room_id == key && update.diffs.iter().flat_map(diff_values).any(|item| text_of(item) == Some(body)));
+        self.recorder.wait_for(&format!("{body:?} in the thread"), |events| events.iter().any(there).then_some(())).await;
+    }
+
+    /// Wait until the room shows this many replies on a thread's first message.
+    async fn wait_for_replies(&self, room_id: &RoomId, root: &str, count: u32) {
+        let shown = |item: &TimelineItemDto| item.event.as_ref().is_some_and(|e| e.event_id.as_deref() == Some(root) && e.thread_summary.as_ref().is_some_and(|t| t.num_replies == count));
+        let there = |event: &Event| matches!(event, Event::Timeline(update) if update.room_id == room_id.as_str() && update.diffs.iter().flat_map(diff_values).any(shown));
+        self.recorder.wait_for(&format!("{count} replies on the message"), |events| events.iter().any(there).then_some(())).await;
+    }
+}
+
+/// A message both see in a room they both have open, for a thread to start on.
+async fn thread_start(host: &Person, guest: &Person) -> (OwnedRoomId, String) {
+    let room_id = shared_room(host, guest, serde_json::json!({ "name": "threads" })).await;
+    for who in [host, guest] {
+        timeline::open(&who.host, &who.core().await, &room_id, None).await.expect("the room's timeline");
+    }
+    guest.send(&room_id, "root").await;
+    let root = host.wait_for_message(&room_id, "root").await.event.unwrap().event_id.unwrap();
+    (room_id, root)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_thread_gets_new_replies() {
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "reader").await;
+    let bob = Person::register(&server, "replier").await;
+    let (room_id, root) = thread_start(&alice, &bob).await;
+    alice.open_thread(&room_id, &root).await;
+    bob.open_thread(&room_id, &root).await;
+
+    for n in 1..=2 {
+        let body = format!("reply {n}");
+        bob.reply(&room_id, &root, &body).await;
+        alice.wait_in_thread(&room_id, &root, &body).await;
+        alice.wait_for_replies(&room_id, &root, n).await;
+    }
+}
+
+/// More replies than a page holds came in before the thread was opened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_thread_opened_late_still_has_its_start() {
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "late").await;
+    let bob = Person::register(&server, "busy").await;
+    let (room_id, root) = thread_start(&alice, &bob).await;
+    bob.open_thread(&room_id, &root).await;
+
+    for n in 1..=u32::from(timeline::PAGE_SIZE) + 5 {
+        bob.reply(&room_id, &root, &format!("reply {n}")).await;
+        // Few enough at a time that sync doesn't skip any.
+        if n % 15 == 0 {
+            alice.wait_for_replies(&room_id, &root, n).await;
+        }
+    }
+    alice.open_thread(&room_id, &root).await;
+    alice.wait_in_thread(&room_id, &root, "root").await;
 }
