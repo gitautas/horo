@@ -923,15 +923,22 @@ async fn retry_refused_files(core: &MatrixCore, room_id: &RoomId) -> matrix_sdk:
     Ok(())
 }
 
-/// Mark everything up to the newest event as read.
-pub async fn mark_as_read(core: &MatrixCore, room_id: &RoomId) -> Result<()> {
+/// Mark everything up to the newest event as read, in the room or in the
+/// thread that's open in its place.
+pub async fn mark_as_read(core: &MatrixCore, room_id: &RoomId, thread_root: Option<&str>) -> Result<()> {
     use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 
-    let timeline = get(core, room_id, None).await?;
+    let timeline = get(core, room_id, thread_root).await?;
+    // A server that doesn't count threads apart may take a receipt in one for
+    // the whole room. With threading support on, this only counts messages
+    // outside threads: nobody reading a thread has seen those.
+    if thread_root.is_some() && timeline.room().num_unread_messages() > 0 {
+        return Ok(());
+    }
     let sent = timeline.mark_as_read(ReceiptType::Read).await?;
     // The room's timeline leaves thread replies out, so its receipt stops short
     // of a newer one, which would keep the room unread for good.
-    if !sent && timeline.room().unread_notification_counts().notification_count > 0 {
+    if thread_root.is_none() && !sent && timeline.room().unread_notification_counts().notification_count > 0 {
         super::rooms::mark_read(core, room_id).await?;
     }
     Ok(())

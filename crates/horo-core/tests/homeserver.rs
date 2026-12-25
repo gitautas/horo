@@ -1358,7 +1358,7 @@ async fn a_reply_in_a_thread_doesnt_leave_the_room_unread() {
     // Reading the room, first a message of its own and then a reply.
     for what in ["the message", "the reply"] {
         alice.wait_for_room(&room_id, &format!("{what} to count"), |r| r.notification_count == 1).await;
-        timeline::mark_as_read(&core, &room_id).await.expect("marked as read");
+        timeline::mark_as_read(&core, &room_id, None).await.expect("marked as read");
         alice.wait_for_room(&room_id, &format!("{what} to be read"), |r| !r.has_unread).await;
         bob.reply(&room_id, &root, what).await;
     }
@@ -1372,4 +1372,43 @@ async fn a_reply_in_a_thread_doesnt_leave_the_room_unread() {
     alice.recorder.wait_for("the answer to be sent", |events| events.iter().any(there).then_some(())).await;
     core.sync_service.start().await;
     alice.wait_for_room(&room_id, "the answer to clear the count", |r| !r.has_unread).await;
+}
+
+/// With a thread open the room's own timeline is closed: what's in the thread
+/// is being read, what's said beside it isn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_thread_is_read_but_not_the_room_behind_it() {
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&counting_unread(&server).await, "inthread").await;
+    let bob = Person::register(&server, "replier").await;
+    let (room_id, root) = thread_start(&alice, &bob).await;
+    let core = alice.core().await;
+    bob.open_thread(&room_id, &root).await;
+    let counted = async |what: &str, count: u64| {
+        alice.wait_for_room(&room_id, &format!("{what} to make it {count} unread"), |r| r.notification_count == count).await;
+    };
+    counted("the first message", 1).await;
+    timeline::mark_as_read(&core, &room_id, None).await.expect("the room marked as read");
+    alice.wait_for_room(&room_id, "the first message to be read", |r| !r.has_unread).await;
+
+    // As the app does it: the thread takes the room's place.
+    alice.open_thread(&room_id, &root).await;
+    timeline::close(&core, &room_id, None).await.unwrap();
+    for body in ["one", "two"] {
+        bob.reply(&room_id, &root, body).await;
+        alice.wait_in_thread(&room_id, &root, body).await;
+        counted(body, 1).await;
+        timeline::mark_as_read(&core, &room_id, Some(&root)).await.expect("the thread marked as read");
+        alice.wait_for_room(&room_id, &format!("{body} to be read"), |r| !r.has_unread).await;
+    }
+
+    // Nobody has seen this one, so reading on in the thread leaves it unread.
+    bob.send(&room_id, "beside the thread").await;
+    counted("the message beside it", 1).await;
+    for (body, count) in [("three", 2), ("four", 3)] {
+        bob.reply(&room_id, &root, body).await;
+        alice.wait_in_thread(&room_id, &root, body).await;
+        counted(body, count).await;
+        timeline::mark_as_read(&core, &room_id, Some(&root)).await.expect("the thread marked as read");
+    }
 }

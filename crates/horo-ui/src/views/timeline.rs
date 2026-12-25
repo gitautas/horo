@@ -492,7 +492,7 @@ impl Timeline {
         self.items.iter().filter_map(|i| i.event.as_deref()).filter(|e| worth_showing(&e.content)).count()
     }
 
-    /// The room is on screen, so what's in it has been seen: move the read
+    /// The room or thread is on screen, so what's in it has been seen: move the read
     /// marker (which clears its unread badge), at most once a second.
     fn mark_read(&mut self, cx: &mut Context<Self>) {
         // An old message on screen says nothing about the newest.
@@ -505,8 +505,8 @@ impl Timeline {
             let Ok(task) = this.update(cx, |timeline, cx| {
                 timeline.marking_read = false;
                 let backend = Backend::global(cx);
-                let (state, room_id) = (backend.state.clone(), timeline.room_id.clone());
-                backend.run(async move { timeline::mark_as_read(&*state.core().await?, &room_id).await })
+                let (state, room_id, thread) = (backend.state.clone(), timeline.room_id.clone(), timeline.thread_root.clone());
+                backend.run(async move { timeline::mark_as_read(&*state.core().await?, &room_id, thread.as_deref()).await })
             }) else {
                 return;
             };
