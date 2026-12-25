@@ -1,10 +1,28 @@
-## What's new in v0.16.2
+## What's new in v0.17.0
 
-### Smoother to look at
-- **Menus, dialogs, popups and pictures ease in** instead of popping up. It takes a fraction of a second, and closing is still instant.
-- **New messages settle into place** as they arrive, and a room's messages fade in when you open it.
-- **The marker beside your spaces** glides as you move between them.
-- **Reduce Motion is respected** on Mac, iPhone and iPad: turn it on in the system's settings, and things fade in without moving.
+### Messages that get where they're going
+- **One failed message no longer blocks a room.** The rest still go out, and horo keeps trying after a connection problem. A message that couldn't be sent has "try again" and "remove" under it.
+- **Leave a room while it's sending** and everything still goes out: files, and the text after them. If something fails, a notice names the room.
+- **Forwarding works to any room**, not only the one on screen.
+- **Edits, reactions and poll votes the server refuses are taken back**, and horo tells you. They used to look as if they had gone through.
+- On a Mac, a video that can't be previewed no longer holds up everything sent after it.
+
+### Threads and unread counts
+- **An open thread shows new replies as they arrive.**
+- **Replies in threads no longer leave a room unread** after you've seen them.
+
+### Menus and the keyboard
+- **Typing works again right after you close a dialog or search**, without a click first.
+- Pressing a button again closes its menu instead of reopening it, and Esc closes the status menu, pinned messages and the forward dialog.
+- Clicks no longer go through pinned messages, or a message's buttons, to what's underneath.
+- A note on someone's profile is saved however you close the card.
+
+### Calls
+- **Resizing the small call window no longer moves it**, and it doesn't jump when you pick it up.
+
+### Emoji and sticker packs
+- **Editing a room's pack can no longer wipe it** when the server has a hiccup.
+- A renamed pack shows its new name at once, and several quick changes all stick.
 
 <!-- Prepend the changelog for this release above this line before publishing. -->
 
