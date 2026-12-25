@@ -696,7 +696,17 @@ pub async fn paginate_back(
 ) -> Result<bool> {
     let timeline = get(core, room_id, thread_root).await?;
     // `true` means we've hit the start of the timeline.
-    let reached_start = timeline.paginate_backwards(PAGE_SIZE).await?;
+    let mut reached_start = timeline.paginate_backwards(PAGE_SIZE).await?;
+    // A thread nobody opened keeps the replies that came in live, and the SDK
+    // takes a page of nothing but those for the thread's start. Without its
+    // first message it isn't: ask for enough to reach past them.
+    if reached_start
+        && let Some(root) = thread_root.filter(|root| around_what(root).is_none())
+        && timeline.item_by_event_id(&EventId::parse(root)?).await.is_none()
+    {
+        let known = u16::try_from(timeline.items().await.len()).unwrap_or(u16::MAX);
+        reached_start = timeline.paginate_backwards(PAGE_SIZE.saturating_add(known)).await?;
+    }
     Ok(reached_start)
 }
 
@@ -918,7 +928,12 @@ pub async fn mark_as_read(core: &MatrixCore, room_id: &RoomId) -> Result<()> {
     use matrix_sdk::ruma::api::client::receipt::create_receipt::v3::ReceiptType;
 
     let timeline = get(core, room_id, None).await?;
-    timeline.mark_as_read(ReceiptType::Read).await?;
+    let sent = timeline.mark_as_read(ReceiptType::Read).await?;
+    // The room's timeline leaves thread replies out, so its receipt stops short
+    // of a newer one, which would keep the room unread for good.
+    if !sent && timeline.room().unread_notification_counts().notification_count > 0 {
+        super::rooms::mark_read(core, room_id).await?;
+    }
     Ok(())
 }
 

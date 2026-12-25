@@ -87,6 +87,8 @@ pub struct Timeline {
     error: Option<SharedString>,
     /// A read marker is due to go out shortly.
     marking_read: bool,
+    /// The room's unread count when last looked at.
+    unread: u64,
     /// The message whose delete button is asking "sure?".
     confirm_delete: Option<String>,
     /// The last action on a message that failed.
@@ -281,8 +283,17 @@ impl Timeline {
                 }
             });
         });
-        // Presence dots change with the store.
-        cx.observe(store, |_, _, cx| cx.notify()).detach();
+        // Presence dots change with the store, and so does the room's unread
+        // count: a reply in a thread that starts further up than what's loaded
+        // raises it without changing anything here.
+        cx.observe(store, |this, store, cx| {
+            let unread = store.read(cx).rooms.iter().find(|r| r.id == this.room_id.as_str()).map_or(0, |r| r.notification_count);
+            if unread > std::mem::replace(&mut this.unread, unread) {
+                this.mark_read(cx);
+            }
+            cx.notify();
+        })
+        .detach();
         // Android's player decodes in its own time: a paused video that was
         // moved along shows its new picture when it's there.
         #[cfg(target_os = "android")]
@@ -322,6 +333,7 @@ impl Timeline {
             resume_pages: 0,
             error: None,
             marking_read: false,
+            unread: 0,
             confirm_delete: None,
             notice: None,
             picker: None,

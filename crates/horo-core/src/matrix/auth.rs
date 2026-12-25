@@ -6,7 +6,7 @@ use std::{
 };
 
 use matrix_sdk::{
-    Client, HttpError, SessionMeta, SessionTokens,
+    Client, HttpError, SessionMeta, SessionTokens, ThreadingSupport,
     authentication::matrix::MatrixSession,
     encryption::{BackupDownloadStrategy, EncryptionSettings},
     ruma::{
@@ -83,6 +83,10 @@ fn encryption_settings() -> EncryptionSettings {
         auto_enable_backups: true,
     }
 }
+
+/// Off by default in the SDK, and then replies that come in are never sorted
+/// into their threads: one that's open only shows what it had when it opened.
+const THREADING: ThreadingSupport = ThreadingSupport::Enabled { with_subscriptions: false };
 
 // Why every store is opened with `CrossProcessLockConfig::SingleProcess`.
 //
@@ -577,6 +581,7 @@ async fn finish_login(
         .sqlite_store(&store_path, Some(&passphrase))
         .user_agent(user_agent())
         .with_encryption_settings(encryption_settings())
+        .with_threading_support(THREADING)
         .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
         .handle_refresh_tokens()
         .build()
@@ -614,6 +619,7 @@ pub async fn restore(
         .sqlite_store(&restored.store_path, Some(&restored.store_passphrase))
         .user_agent(user_agent())
         .with_encryption_settings(encryption_settings())
+        .with_threading_support(THREADING)
         .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
         .handle_refresh_tokens()
         .build()
