@@ -819,6 +819,11 @@ pub async fn send_attachment(
     let timeline = for_sending(core, room_id, thread_root).await?;
     let path = std::path::PathBuf::from(path);
 
+    // Given the path, the SDK would upload the file as it is, a photo's
+    // location included. Read before the preview is made, so a file that's
+    // gone says so at once.
+    let bytes = strip_location(tokio::fs::read(&path).await?)?;
+
     let mime = mime_guess::from_path(&path).first_or_octet_stream();
     let thumbnail = if mime.type_() == mime::VIDEO {
         let thumb_path = path.clone();
@@ -836,11 +841,7 @@ pub async fn send_attachment(
         ..Default::default()
     };
 
-    // Given the path, the SDK would upload the file as it is, a photo's
-    // location included.
     let filename = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let bytes = strip_location(tokio::fs::read(&path).await?)?;
-
     timeline
         .send_attachment(AttachmentSource::Data { bytes, filename }, mime, config)
         .use_send_queue()

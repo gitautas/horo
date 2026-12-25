@@ -369,6 +369,23 @@ fn try_ffmpeg_thumbnail(path: &std::path::Path) -> Option<VideoThumbnail> {
     None
 }
 
+/// Whether a command does its work within `limit`; past that it's stopped.
+#[cfg(target_os = "macos")]
+fn ends_within(mut child: std::process::Child, limit: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn try_qlmanage_thumbnail(path: &std::path::Path) -> Option<VideoThumbnail> {
     use std::process::{Command, Stdio};
@@ -376,16 +393,19 @@ fn try_qlmanage_thumbnail(path: &std::path::Path) -> Option<VideoThumbnail> {
     let filename = path.file_name()?.to_string_lossy();
     let dir = std::env::temp_dir().join(format!("horo-vthumb-{}-{:x}", std::process::id(), rand::random::<u64>()));
     std::fs::create_dir_all(&dir).ok()?;
-    let out = Command::new("/usr/bin/qlmanage")
+    let child = Command::new("/usr/bin/qlmanage")
         .args(["-t", "-s", "640", "-o"])
         .arg(&dir)
         .arg(path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status();
+        .spawn();
+    // It takes about a second, but never ends when it can't draw the file (a
+    // damaged one, or a kind it doesn't know: WebM, Matroska).
+    let drawn = child.is_ok_and(|child| ends_within(child, Duration::from_secs(5)));
     let png_path = dir.join(format!("{filename}.png"));
-    let bytes = if out.is_ok_and(|s| s.success()) { std::fs::read(&png_path).ok() } else { None };
+    let bytes = if drawn { std::fs::read(&png_path).ok() } else { None };
     let _ = std::fs::remove_dir_all(&dir);
     let bytes = bytes?;
     let (width, height) = png_dimensions(&bytes)?;
@@ -492,6 +512,17 @@ mod tests {
         assert_eq!(sniff_mime(b"<svg xmlns=\"http://www.w3.org/2000/svg\">"), Some("image/svg+xml"));
         assert_eq!(sniff_mime(b"  <?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\">"), Some("image/svg+xml"));
         assert_eq!(sniff_mime(b"whatever this is"), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_command_that_never_ends_is_stopped() {
+        let run = |line: &str| std::process::Command::new("/bin/sh").args(["-c", line]).spawn().unwrap();
+        assert!(ends_within(run("exit 0"), Duration::from_secs(30)));
+        assert!(!ends_within(run("exit 1"), Duration::from_secs(30)));
+        let started = Instant::now();
+        assert!(!ends_within(run("exec sleep 30"), Duration::from_millis(100)));
+        assert!(started.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

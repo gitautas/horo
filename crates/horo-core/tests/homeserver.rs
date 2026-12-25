@@ -449,6 +449,53 @@ async fn sending_doesnt_need_an_open_timeline() {
     }
 }
 
+/// What the message box sends: some files and then the text, in turn. Another
+/// room is opened on the way, which closes the thread, and one of the files is
+/// gone from the disk. The others and the text still arrive, in that order.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_then_text_arrive_in_order() {
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "reader").await;
+    let bob = Person::register(&server, "sender").await;
+    let room_id = shared_room(&alice, &bob, serde_json::json!({ "name": "files" })).await;
+    let (theirs, ours) = (alice.core().await, bob.core().await);
+    timeline::open(&alice.host, &theirs, &room_id, None).await.expect("alice's timeline");
+    bob.send(&room_id, "files go here").await;
+    let root = alice.wait_for_message(&room_id, "files go here").await.event.unwrap().event_id.unwrap();
+
+    timeline::open(&bob.host, &ours, &room_id, Some(root.clone())).await.expect("bob's thread");
+    for name in ["one.txt", "gone.mov", "two.txt", "three.txt"] {
+        let path = bob.dir().join(name);
+        if name != "gone.mov" {
+            std::fs::write(&path, name).unwrap();
+        }
+        // Making a preview of a video that isn't there once never ended on a Mac.
+        let sent = timeline::send_attachment(&ours, &room_id, Some(&root), &path.to_string_lossy(), None).await;
+        assert_eq!(sent.is_ok(), name != "gone.mov", "{name}: {sent:?}");
+        timeline::close(&ours, &room_id, Some(&root)).await.unwrap();
+    }
+    let text = serde_json::from_value(serde_json::json!({ "body": "and the text", "threadRoot": root })).unwrap();
+    timeline::send(&ours, &room_id, text).await.expect("the text");
+
+    let (room, root) = (theirs.room(&room_id).unwrap(), EventId::parse(root).unwrap());
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    loop {
+        let thread = RelationsOptions { include_relations: IncludeRelations::RelationsOfType(RelationType::Thread), ..Default::default() };
+        let newest_first = room.relations(root.clone(), thread).await.expect("the thread").chunk;
+        let arrived: Vec<String> = newest_first
+            .iter()
+            .rev()
+            .map(|event| event.raw().get_field::<serde_json::Value>("content").unwrap().unwrap()["body"].as_str().unwrap().to_owned())
+            .collect();
+        if arrived.len() == 4 {
+            assert_eq!(arrived, ["one.txt", "two.txt", "three.txt", "and the text"]);
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out with only {arrived:?} there");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// Messages from before Bob ever opened the room: not in his store until
 /// a search goes and gets it, then found, opened where it was said, and not
 /// fetched again.
