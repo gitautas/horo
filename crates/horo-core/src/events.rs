@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 
 use crate::{
     dto::{RoomsUpdate, SyncState, SyncStatus, TimelineUpdate, TypingUpdate, TypingUser},
-    matrix::{MatrixCore, presence::PresenceUpdate},
+    matrix::{MatrixCore, presence::PresenceUpdate, timeline},
     verification::{SasStateDto, VerificationRequestDto},
 };
 
@@ -49,6 +49,18 @@ pub enum Event {
     /// another device. The sidebar only read them when the space opened, so
     /// without this a space left open kept the old layout.
     CategoriesChanged { space_id: String },
+    /// The server refused something of ours that isn't a message, so it was
+    /// taken back: no row in the timeline is there to say so.
+    Refused { room_id: String, what: Refused },
+}
+
+/// What of ours the server refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    Edit,
+    Reaction,
+    Vote,
+    PollEnd,
 }
 
 /// What the core needs from the app around it.
@@ -202,7 +214,7 @@ pub fn spawn_sync_status_task(host: Host, core: Arc<MatrixCore>) -> JoinHandle<(
 /// A message the server refuses is set aside, so the rest can go on at once.
 /// One that failed on the way stays first in line, and trying it again waits:
 /// for sync to be back when we're offline, else a little longer each time.
-pub fn spawn_send_queue_task(core: Arc<MatrixCore>) -> JoinHandle<()> {
+pub fn spawn_send_queue_task(host: Host, core: Arc<MatrixCore>) -> JoinHandle<()> {
     use matrix_sdk::send_queue::RoomSendQueueUpdate as Update;
     use matrix_sdk_ui::sync_service::State;
     use tokio::{sync::broadcast::error::RecvError, time::Instant};
@@ -226,6 +238,9 @@ pub fn spawn_send_queue_task(core: Arc<MatrixCore>) -> JoinHandle<()> {
                     Ok((room_id, Update::SendError { is_recoverable: false, .. })) => {
                         if let Some(room) = core.client.get_room(&room_id) {
                             room.send_queue().set_enabled(true);
+                        }
+                        if let Err(e) = timeline::take_back_refused(&host, &core, &room_id).await {
+                            tracing::warn!("taking back what was refused in {room_id}: {e}");
                         }
                         // For as long as it's there, the SDK would call it the
                         // room's latest message, whatever comes after it.

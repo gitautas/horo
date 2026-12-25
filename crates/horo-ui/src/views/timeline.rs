@@ -517,6 +517,16 @@ impl Timeline {
             return;
         }
         let before = motion::Arrivals::tail(&self.items);
+        let anew = diffs.iter().any(|d| matches!(d, Diff::Reset { .. }));
+        // The same messages read again: the reader stays where they are, seen
+        // from the first message in view.
+        let top = self.list.logical_scroll_top();
+        let event_id = |i: &TimelineItemDto| i.event.as_ref()?.event_id.clone();
+        let place = anew.then(|| self.items.iter().skip(top.item_ix).enumerate().find_map(|(below, i)| Some((below, event_id(i)?)))).flatten();
+        if anew {
+            self.at_start = false;
+            self.at_end = false;
+        }
         for diff in diffs {
             if let Some((range, count)) = apply_diff(&mut self.items, diff) {
                 // The item after a change can gain or lose its header (it may
@@ -537,7 +547,14 @@ impl Timeline {
                 }
             }
         }
-        self.arrivals.note(&before, &self.items);
+        if let Some((below, id)) = place
+            && let Some(ix) = self.items.iter().position(|i| event_id(i).as_ref() == Some(&id))
+        {
+            self.list.scroll_to(ListOffset { item_ix: ix.saturating_sub(below), ..top });
+        }
+        if !anew {
+            self.arrivals.note(&before, &self.items);
+        }
         self.mark_read(cx);
         self.report_people(cx);
         if self.thread_root.is_none() {
