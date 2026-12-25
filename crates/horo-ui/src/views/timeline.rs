@@ -517,6 +517,16 @@ impl Timeline {
             return;
         }
         let before = motion::Arrivals::tail(&self.items);
+        let anew = diffs.iter().any(|d| matches!(d, Diff::Reset { .. }));
+        // The same messages read again: the reader stays where they are, seen
+        // from the first message in view.
+        let top = self.list.logical_scroll_top();
+        let event_id = |i: &TimelineItemDto| i.event.as_ref()?.event_id.clone();
+        let place = anew.then(|| self.items.iter().skip(top.item_ix).enumerate().find_map(|(below, i)| Some((below, event_id(i)?)))).flatten();
+        if anew {
+            self.at_start = false;
+            self.at_end = false;
+        }
         for diff in diffs {
             if let Some((range, count)) = apply_diff(&mut self.items, diff) {
                 // The item after a change can gain or lose its header (it may
@@ -537,7 +547,14 @@ impl Timeline {
                 }
             }
         }
-        self.arrivals.note(&before, &self.items);
+        if let Some((below, id)) = place
+            && let Some(ix) = self.items.iter().position(|i| event_id(i).as_ref() == Some(&id))
+        {
+            self.list.scroll_to(ListOffset { item_ix: ix.saturating_sub(below), ..top });
+        }
+        if !anew {
+            self.arrivals.note(&before, &self.items);
+        }
         self.mark_read(cx);
         self.report_people(cx);
         if self.thread_root.is_none() {
@@ -1716,6 +1733,67 @@ impl Timeline {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Try a message of ours that couldn't be sent again, or drop it.
+    fn settle_unsent(&mut self, transaction_id: String, retry: bool, cx: &mut Context<Self>) {
+        let backend = Backend::global(cx);
+        let task = backend.run({
+            let (state, room_id) = (backend.state.clone(), self.room_id.clone());
+            async move {
+                let core = state.core().await?;
+                if retry {
+                    timeline::retry_unsent(&core, &room_id, &transaction_id).await
+                } else {
+                    timeline::remove_unsent(&core, &room_id, &transaction_id).await
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let error = match task.await {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => e.to_string(),
+                Err(e) => e.to_string(),
+            };
+            let what = if retry { "send it again" } else { "remove it" };
+            let _ = this.update(cx, |t, cx| t.failed_action(format!("couldn't {what}: {error}"), cx));
+        })
+        .detach();
+    }
+
+    /// Under a message of ours that couldn't be sent: whether it's tried again
+    /// by itself (`retried`), and what else can be done about it.
+    fn unsent_line(&self, transaction_id: String, retried: bool, palette: &Palette, cx: &mut Context<Self>) -> AnyElement {
+        let link = |label: &'static str, retry: bool| {
+            let id = transaction_id.clone();
+            div()
+                .id(SharedString::from(format!("unsent-{retry}/{id}")))
+                // Room for a finger, up to the text above and the other link.
+                .px(space(5.))
+                .mx(space(-5.))
+                .py(zpx(6.))
+                .my(zpx(-6.))
+                .cursor_pointer()
+                .text_color(palette.accent)
+                .hover(|d| d.underline())
+                .child(label)
+                .on_click(cx.listener(move |this, click: &gpui::ClickEvent, _, cx| {
+                    // By the second click of a double one, another message's
+                    // link may have moved here.
+                    if click.click_count() < 2 {
+                        this.settle_unsent(id.clone(), retry, cx);
+                    }
+                }))
+        };
+        h_flex()
+            .flex_wrap()
+            .mt(zpx(6.))
+            .gap(space(10.))
+            .text_size(text(11.5))
+            .child(div().text_color(palette.danger).child(if retried { "couldn't send yet — still trying" } else { "couldn't send" }))
+            .child(link(if retried { "try now" } else { "try again" }, true))
+            .child(link("remove", false))
+            .into_any_element()
     }
 
     /// An action failed: say so where the user is looking.
@@ -4010,7 +4088,12 @@ impl Timeline {
         });
 
         let pending = event.send_state.as_ref().is_some_and(|s| matches!(s, horo_core::dto::SendStateDto::NotSentYet { .. }));
-        let failed = event.send_state.as_ref().is_some_and(|s| matches!(s, horo_core::dto::SendStateDto::Failed { .. }));
+        let unsent = match &event.send_state {
+            Some(horo_core::dto::SendStateDto::Failed { is_recoverable, .. }) => {
+                event.transaction_id.clone().map(|id| self.unsent_line(id, *is_recoverable, palette, cx))
+            }
+            _ => None,
+        };
 
         let shield = event.shield.as_ref().map(|shield| {
             let message = shield.message.clone();
@@ -4071,9 +4154,7 @@ impl Timeline {
             .children(preview_card)
             .children(reactions)
             .children(thread)
-            .when(failed, |c| {
-                c.child(div().mt(zpx(6.)).text_size(text(11.5)).text_color(palette.danger).child("couldn't send — it'll retry when you're back online"))
-            });
+            .children(unsent);
 
         let compact = self.store.read(cx).prefs.timeline_density == crate::prefs::TimelineDensity::Compact;
         let selecting = !self.selected_events.is_empty();

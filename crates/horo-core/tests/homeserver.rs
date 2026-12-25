@@ -181,6 +181,42 @@ impl Person {
             .await
     }
 
+    /// Wait for a message of ours to fail, and return its transaction ID and
+    /// whether it's tried again without being asked.
+    async fn wait_for_failure(&self, room_id: &RoomId, body: &str) -> (String, bool) {
+        let failed = |item: &TimelineItemDto| {
+            let event = item.event.as_ref().filter(|_| text_of(item) == Some(body))?;
+            let Some(SendStateDto::Failed { is_recoverable, .. }) = event.send_state else { return None };
+            Some((event.transaction_id.clone()?, is_recoverable))
+        };
+        self.recorder
+            .wait_for(&format!("{body:?} to fail"), |events| {
+                events.iter().find_map(|event| match event {
+                    Event::Timeline(update) if update.room_id == room_id.as_str() => update.diffs.iter().flat_map(diff_values).find_map(failed),
+                    _ => None,
+                })
+            })
+            .await
+    }
+
+    /// Wait until `check` finds what it is looking for in a timeline that
+    /// `opened` with these items, as the interface would have it by then.
+    async fn wait_for_items<T>(&self, room_id: &RoomId, opened: &[TimelineItemDto], what: &str, check: impl Fn(&[TimelineItemDto]) -> Option<T>) -> T {
+        self.recorder
+            .wait_for(what, |events| {
+                let mut items = opened.to_vec();
+                for event in events {
+                    if let Event::Timeline(update) = event
+                        && update.room_id == room_id.as_str()
+                    {
+                        update.diffs.iter().for_each(|diff| apply(&mut items, diff));
+                    }
+                }
+                check(&items)
+            })
+            .await
+    }
+
     /// Wait for a text message with this body in an open timeline.
     async fn wait_for_message(&self, room_id: &RoomId, body: &str) -> TimelineItemDto {
         let key = room_id.as_str().to_owned();
@@ -258,9 +294,17 @@ fn diff_values<T>(diff: &Diff<T>) -> Box<dyn Iterator<Item = &T> + '_> {
     }
 }
 
+/// How many voted in a poll, and whether it's over.
+fn votes_of(item: &TimelineItemDto) -> Option<(usize, bool)> {
+    match &item.event.as_ref()?.content {
+        ContentDto::Poll { total_votes, ended, .. } => Some((*total_votes, *ended)),
+        _ => None,
+    }
+}
+
 fn text_of(item: &TimelineItemDto) -> Option<&str> {
     match &item.event.as_ref()?.content {
-        ContentDto::Text { body, .. } => Some(body),
+        ContentDto::Text { body, .. } | ContentDto::File { body, .. } => Some(body),
         _ => None,
     }
 }
@@ -646,6 +690,203 @@ fn photo_with_location() -> Vec<u8> {
     encoder.write_image(&pixels, 64, 48, image::ExtendedColorType::Rgb8).unwrap();
     assert!(jpeg.windows(LATITUDE.len()).any(|w| w == LATITUDE));
     jpeg
+}
+
+/// The server refuses two messages. The next one goes out all the same, and
+/// the refused ones can be sent again or removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_message_doesnt_hold_up_the_next() {
+    use matrix_sdk::room::power_levels::RoomPowerLevelChanges;
+
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "strict").await;
+    let bob = Person::register(&server, "refused").await;
+    let room_id = shared_room(&alice, &bob, serde_json::json!({ "name": "announcements" })).await;
+    let (theirs, ours) = (alice.core().await, bob.core().await);
+    timeline::open(&alice.host, &theirs, &room_id, None).await.expect("alice's timeline");
+    timeline::open(&bob.host, &ours, &room_id, None).await.expect("bob's timeline");
+    let room = theirs.room(&room_id).unwrap();
+    let who_can_send = |level| room.apply_power_level_changes(RoomPowerLevelChanges { events_default: Some(level), ..Default::default() });
+
+    who_can_send(100).await.expect("only alice can send");
+    bob.send(&room_id, "worth repeating").await;
+    bob.send(&room_id, "never mind").await;
+    let (again, retried) = bob.wait_for_failure(&room_id, "worth repeating").await;
+    assert!(!retried, "nobody is told it will go out by itself");
+    let (unwanted, _) = bob.wait_for_failure(&room_id, "never mind").await;
+
+    who_can_send(0).await.expect("everyone can send");
+    bob.send(&room_id, "allowed again").await;
+    alice.wait_for_message(&room_id, "allowed again").await;
+    alice.send(&room_id, "noted").await;
+    bob.wait_for_room(&room_id, "alice's answer in the room list", |room| room.latest.as_ref().is_some_and(|l| l.body == "noted")).await;
+
+    timeline::retry_unsent(&ours, &room_id, &again).await.expect("sent again");
+    alice.wait_for_message(&room_id, "worth repeating").await;
+
+    timeline::remove_unsent(&ours, &room_id, &unwanted).await.expect("removed");
+    timeline::remove_unsent(&ours, &room_id, &unwanted).await.expect_err("nothing is left to remove");
+    let deadline = tokio::time::Instant::now() + PATIENCE;
+    while timeline::open(&bob.host, &ours, &room_id, None).await.unwrap().iter().any(|i| text_of(i) == Some("never mind")) {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for it to leave bob's timeline");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// What isn't a message has no row to say it was refused: it's taken back, so
+/// nobody is left thinking the others see it.
+#[tokio::test(flavor = "multi_thread")]
+async fn refused_edits_reactions_and_votes_are_taken_back() {
+    use horo_core::Refused;
+    use matrix_sdk::{QueueWedgeError, room::power_levels::RoomPowerLevelChanges};
+
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "chair").await;
+    let bob = Person::register(&server, "heckler").await;
+    let room_id = shared_room(&alice, &bob, serde_json::json!({ "name": "minutes" })).await;
+    let (theirs, ours) = (alice.core().await, bob.core().await);
+    // Enough that opening the room doesn't bring it all.
+    timeline::open(&alice.host, &theirs, &room_id, None).await.expect("alice's timeline");
+    for n in 1..=50 {
+        alice.send(&room_id, &format!("item {n}")).await;
+    }
+    bob.wait_for_room(&room_id, "the last item", |r| r.latest.as_ref().is_some_and(|l| l.body == "item 50")).await;
+    let opened = timeline::open(&bob.host, &ours, &room_id, None).await.expect("bob's timeline");
+    while !timeline::paginate_back(&ours, &room_id, None).await.expect("older messages") {}
+    bob.send(&room_id, "first draft").await;
+    timeline::send_poll(&ours, &room_id, None, "lunch?".into(), vec!["soup".into(), "salad".into()]).await.expect("poll");
+    let sent = |item: &TimelineItemDto| item.event.as_ref().and_then(|e| e.event_id.clone());
+    let draft = bob.wait_for_items(&room_id, &opened, "the draft to be sent", |items| items.iter().find(|i| text_of(i) == Some("first draft")).and_then(sent)).await;
+    let poll = bob.wait_for_items(&room_id, &opened, "the poll to be sent", |items| items.iter().find(|i| votes_of(i).is_some()).and_then(sent)).await;
+
+    let room = theirs.room(&room_id).unwrap();
+    room.apply_power_level_changes(RoomPowerLevelChanges { events_default: Some(100), ..Default::default() }).await.expect("only alice can send");
+
+    timeline::toggle_reaction(&ours, &room_id, None, &draft, "👍").await.expect("in line");
+    timeline::vote_poll(&ours, &room_id, None, &poll, "opt-0".into()).await.expect("in line");
+    timeline::edit(&ours, &room_id, None, &draft, "second draft", false).await.expect("in line");
+    timeline::end_poll(&ours, &room_id, None, &poll, "over".into()).await.expect("in line");
+    let as_before = |items: &[TimelineItemDto]| {
+        let draft = items.iter().find(|i| text_of(i) == Some("first draft"))?.event.as_ref()?;
+        let (votes, ended) = items.iter().find_map(votes_of)?;
+        // What was paged in is still there to scroll through.
+        let oldest = items.iter().any(|i| text_of(i) == Some("item 1"));
+        (oldest && !draft.is_edited && draft.reactions.is_empty() && votes == 0 && !ended).then_some(())
+    };
+    for what in [Refused::Reaction, Refused::Vote, Refused::Edit, Refused::PollEnd] {
+        bob.recorder
+            .wait_for(&format!("{what:?} to be refused"), |events| {
+                events.iter().any(|e| matches!(e, Event::Refused { room_id: room, what: w } if *room == room_id.as_str() && *w == what)).then_some(())
+            })
+            .await;
+    }
+    bob.wait_for_items(&room_id, &opened, "everything to look as before", as_before).await;
+
+    // Refused while nobody was there to notice: taken back on opening the room.
+    timeline::close(&ours, &room_id, None).await.unwrap();
+    timeline::open(&bob.host, &ours, &room_id, None).await.expect("bob's timeline");
+    let queue = ours.room(&room_id).unwrap().send_queue();
+    queue.set_enabled(false);
+    timeline::edit(&ours, &room_id, None, &draft, "third draft", false).await.expect("in line");
+    let store = ours.client.state_store();
+    let waiting = store.load_send_queue_requests(&room_id).await.unwrap();
+    assert_eq!(waiting.len(), 1, "only the edit is left");
+    let refused = QueueWedgeError::GenericApiError { msg: "no".into() };
+    store.update_send_queue_request_status(&room_id, &waiting[0].transaction_id, Some(refused)).await.unwrap();
+    timeline::close(&ours, &room_id, None).await.unwrap();
+    let items = timeline::open(&bob.host, &ours, &room_id, None).await.expect("bob's timeline");
+    assert!(items.iter().any(|i| text_of(i) == Some("first draft")), "the edit is still shown");
+    assert!(store.load_send_queue_requests(&room_id).await.unwrap().is_empty());
+}
+
+/// A file over the server's limit still says it wasn't sent when its room is
+/// opened again, and can be removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_file_says_so_when_its_room_is_opened_again() {
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "hoarder").await;
+    let core = alice.core().await;
+    let room_id = alice.create_room("backups").await;
+    timeline::open(&alice.host, &core, &room_id, None).await.expect("timeline");
+    timeline::send_attachment_data(&core, &room_id, None, "everything.zip", None, vec![0; 51 << 20], None).await.expect("in line");
+    alice.wait_for_failure(&room_id, "everything.zip").await;
+
+    timeline::close(&core, &room_id, None).await.unwrap();
+    alice.recorder.events.lock().unwrap().clear();
+    timeline::open(&alice.host, &core, &room_id, None).await.expect("timeline");
+    let (file, retried) = alice.wait_for_failure(&room_id, "everything.zip").await;
+    assert!(!retried);
+    timeline::remove_unsent(&core, &room_id, &file).await.expect("removed");
+    timeline::remove_unsent(&core, &room_id, &file).await.expect_err("nothing is left to remove");
+}
+
+/// What was written offline goes out once the network is back, in order and
+/// without a restart. What was still unsent on quitting goes out on the next
+/// start, before anyone opens the room.
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_written_offline_go_out_later() {
+    let Some(server) = homeserver() else { return };
+    let line = Line::to(&server).await;
+    let alice = Person::register(&server, "above").await;
+    let bob = Person::register(&line.url, "underground").await;
+    let room_id = shared_room(&alice, &bob, serde_json::json!({ "name": "commute", "encrypted": true })).await;
+    timeline::open(&alice.host, &alice.core().await, &room_id, None).await.expect("alice's timeline");
+    timeline::open(&bob.host, &bob.core().await, &room_id, None).await.expect("bob's timeline");
+
+    line.up.send_replace(false);
+    bob.send(&room_id, "in a tunnel").await;
+    bob.send(&room_id, "still in it").await;
+    let (_, retried) = bob.wait_for_failure(&room_id, "in a tunnel").await;
+    assert!(retried);
+    bob.recorder
+        .wait_for("sync to notice", |events| {
+            events.iter().any(|e| matches!(e, Event::SyncStatus(s) if s.state == horo_core::dto::SyncState::Offline)).then_some(())
+        })
+        .await;
+    line.up.send_replace(true);
+    let first = alice.wait_for_message(&room_id, "in a tunnel").await;
+    let second = alice.wait_for_message(&room_id, "still in it").await;
+    assert!(first.timestamp <= second.timestamp);
+
+    line.up.send_replace(false);
+    bob.send(&room_id, "left behind").await;
+    bob.wait_for_failure(&room_id, "left behind").await;
+    bob.state.take().await.expect("a live session").shutdown().await;
+    line.up.send_replace(true);
+    let relaunched = AppState::default();
+    auth::restore(bob.host.clone(), &relaunched, bob.dir()).await.expect("restore").expect("a saved session");
+    alice.wait_for_message(&room_id, "left behind").await;
+}
+
+/// A way to the homeserver that can be cut, as losing the network does.
+struct Line {
+    url: String,
+    up: tokio::sync::watch::Sender<bool>,
+}
+
+impl Line {
+    async fn to(server: &str) -> Line {
+        use tokio::net::{TcpListener, TcpStream};
+
+        let far = server.trim_start_matches("http://").trim_end_matches('/').to_owned();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let line = Line { url: format!("http://{}", listener.local_addr().unwrap()), up: tokio::sync::watch::Sender::new(true) };
+        let up = line.up.clone();
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = listener.accept().await {
+                let (far, mut up) = (far.clone(), up.subscribe());
+                tokio::spawn(async move {
+                    let mut far = TcpStream::connect(far).await.unwrap();
+                    tokio::select! {
+                        biased;
+                        _ = up.wait_for(|up| !up) => {}
+                        _ = tokio::io::copy_bidirectional(&mut near, &mut far) => {}
+                    }
+                });
+            }
+        });
+        line
+    }
 }
 
 impl Person {

@@ -16,5 +16,5 @@ pub mod update;
 pub mod verification;
 
 pub use error::{Error, Result};
-pub use events::{Event, EventSink, Host};
+pub use events::{Event, EventSink, Host, Refused};
 pub use matrix::{MatrixCore, core::AppState};

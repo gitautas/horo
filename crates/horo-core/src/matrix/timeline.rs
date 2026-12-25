@@ -7,25 +7,30 @@
 //! An old message opens with what was said around it, apart from the live
 //! timeline: wherever a thread's root goes, [`around`] names that view.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
-use futures_util::{StreamExt, pin_mut};
+use futures_util::{Stream, StreamExt, pin_mut};
 use matrix_sdk::{
     config::RequestConfig,
     room::edit::EditedContent,
     ruma::{
         EventId, OwnedEventId, RoomId,
         events::{
+            AnyMessageLikeEventContent,
             room::message::{
-                MessageType, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
+                MessageType, Relation, RoomMessageEventContent, RoomMessageEventContentWithoutRelation,
                 TextMessageEventContent,
             },
         },
     },
+    send_queue::{LocalEchoContent, RoomSendQueue, SendHandle},
+    store::QueuedRequestKind,
 };
-use matrix_sdk_ui::timeline::{
-    RoomExt, TimelineEventFocusThreadMode, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineReadReceiptTracking,
+use matrix_sdk_ui::{
+    eyeball_im::VectorDiff,
+    timeline::{RoomExt, TimelineEventFocusThreadMode, TimelineEventItemId, TimelineFocus, TimelineItem, TimelineReadReceiptTracking},
 };
+use tokio::task::JoinHandle;
 
 use crate::{
     dto::{
@@ -33,7 +38,7 @@ use crate::{
         TimelineUpdate, convert_timeline_item,
     },
     error::{Error, Result},
-    events::{Event, Host, emit, spawn_typing_task},
+    events::{Event, Host, Refused, emit, spawn_typing_task},
     matrix::{MatrixCore, core::OpenTimeline},
     media_metadata::strip_location,
 };
@@ -80,6 +85,10 @@ pub async fn open(
         return Ok(items.iter().map(|i| convert_timeline_item(i, &own_user)).collect());
     }
 
+    if let Err(e) = take_back_refused(host, core, room_id).await {
+        tracing::warn!("looking for refused edits in {room_id}: {e}");
+    }
+
     // Sliding sync only carries ONE event per room in the list — that's the
     // sidebar preview, not a timeline. Subscribing tells the server this is the
     // room we're actually looking at, which raises the limit and pulls the
@@ -118,29 +127,7 @@ pub async fn open(
         match open.get(&key) {
             Some(existing) => Some(existing.timeline.clone()),
             None => {
-                let task = {
-                    let host = host.clone();
-                    let core = core.clone();
-                    let key = key.clone();
-                    let own_user = own_user.clone();
-
-                    tokio::spawn(async move {
-                        pin_mut!(stream);
-                        while let Some(diffs) = stream.next().await {
-                            if core.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
-                                break;
-                            }
-                            let converted: Vec<_> =
-                                diffs.into_iter().map(|d| convert_diff(d, &own_user)).collect();
-
-                            emit(
-                                &host,
-                                Event::Timeline(TimelineUpdate { room_id: key.clone(), diffs: converted }),
-                            );
-                        }
-                    })
-                };
-
+                let task = follow(host, core, &key, stream)?;
                 open.insert(key.clone(), OpenTimeline { timeline, task });
                 None
             }
@@ -156,6 +143,10 @@ pub async fn open(
     }
 
     let items: Vec<_> = initial.iter().map(|i| convert_timeline_item(i, &own_user)).collect();
+
+    if let Err(e) = retry_refused_files(core, room_id).await {
+        tracing::warn!("looking for refused files in {room_id}: {e}");
+    }
 
     // Typing notices only matter for the room the user is actually looking at.
     if thread_root.is_none()
@@ -252,8 +243,6 @@ fn convert_diff(
     diff: matrix_sdk_ui::eyeball_im::VectorDiff<Arc<TimelineItem>>,
     own_user: &matrix_sdk::ruma::OwnedUserId,
 ) -> Diff<TimelineItemDto> {
-    use matrix_sdk_ui::eyeball_im::VectorDiff;
-
     let convert = |item: Arc<TimelineItem>| convert_timeline_item(&item, own_user);
 
     match diff {
@@ -766,6 +755,161 @@ pub async fn redact(
     let timeline = get(core, room_id, thread_root).await?;
     let item_id = TimelineEventItemId::EventId(EventId::parse(event_id)?);
     timeline.redact(&item_id, reason).await?;
+    Ok(())
+}
+
+/// Try a message that couldn't be sent again, now.
+pub async fn retry_unsent(core: &MatrixCore, room_id: &RoomId, transaction_id: &str) -> Result<()> {
+    let queue = core.room(&room_id.to_owned())?.send_queue();
+    unsent(&queue, transaction_id).await?.unwedge().await.map_err(|e| Error::Other(e.to_string()))?;
+    // Still off if it was the connection that failed.
+    queue.set_enabled(true);
+    Ok(())
+}
+
+/// Give up on a message that hasn't gone out, and go on with the next.
+pub async fn remove_unsent(core: &MatrixCore, room_id: &RoomId, transaction_id: &str) -> Result<()> {
+    let queue = core.room(&room_id.to_owned())?.send_queue();
+    if !unsent(&queue, transaction_id).await?.abort().await.map_err(|e| Error::Other(e.to_string()))? {
+        return Err(Error::Other(NOT_WAITING.into()));
+    }
+    queue.set_enabled(true);
+    Ok(())
+}
+
+const NOT_WAITING: &str = "it isn't waiting to be sent any more";
+
+/// A message still in a room's send queue, by its transaction ID: it has no
+/// event ID until the server takes it.
+async fn unsent(queue: &RoomSendQueue, transaction_id: &str) -> Result<SendHandle> {
+    let (waiting, _) = queue.subscribe().await.map_err(|e| Error::Other(e.to_string()))?;
+    waiting
+        .into_iter()
+        .find(|echo| echo.transaction_id.as_str() == transaction_id)
+        .and_then(|echo| match echo.content {
+            LocalEchoContent::Event { send_handle, .. } => Some(send_handle),
+            _ => None,
+        })
+        .ok_or_else(|| Error::Other(NOT_WAITING.into()))
+}
+
+/// Take back what the server refused that isn't a message, and say so. There's
+/// no row for it to fail on: an edit or a reaction would look like it went out.
+pub async fn take_back_refused(host: &Host, core: &Arc<MatrixCore>, room_id: &RoomId) -> Result<()> {
+    let queue = core.room(&room_id.to_owned())?.send_queue();
+    let (waiting, _) = queue.subscribe().await.map_err(|e| Error::Other(e.to_string()))?;
+    let mut outdated = Vec::new();
+    for echo in waiting {
+        let LocalEchoContent::Event { serialized_event, send_handle, send_error: Some(_) } = echo.content else { continue };
+        let Ok(content) = serialized_event.deserialize() else { continue };
+        let (what, target) = match content {
+            AnyMessageLikeEventContent::Reaction(_) => (Refused::Reaction, None),
+            AnyMessageLikeEventContent::UnstablePollResponse(_) => (Refused::Vote, None),
+            AnyMessageLikeEventContent::UnstablePollEnd(end) => (Refused::PollEnd, Some(end.relates_to.event_id)),
+            AnyMessageLikeEventContent::RoomMessage(RoomMessageEventContent { relates_to: Some(Relation::Replacement(edit)), .. }) => {
+                (Refused::Edit, Some(edit.event_id))
+            }
+            _ => continue,
+        };
+        if send_handle.abort().await.map_err(|e| Error::Other(e.to_string()))? {
+            outdated.extend(target);
+            emit(host, Event::Refused { room_id: room_id.to_string(), what });
+        }
+    }
+    reload(host, core, room_id, &outdated).await
+}
+
+/// Read the open timelines showing any of these messages anew. The SDK undoes
+/// a reaction or a vote that's dropped, but goes on showing an edit or a
+/// closed poll.
+async fn reload(host: &Host, core: &Arc<MatrixCore>, room_id: &RoomId, outdated: &[OwnedEventId]) -> Result<()> {
+    if outdated.is_empty() {
+        return Ok(());
+    }
+    let own_user = core.own_user_id()?;
+    let own_key = timeline_key(room_id, None);
+    let open: Vec<_> = core.timelines.lock().await.iter().map(|(key, open)| (key.clone(), open.timeline.clone())).collect();
+    for (key, old) in open {
+        let thread_root = key.strip_prefix(&own_key).and_then(|rest| rest.strip_prefix('|'));
+        if key != own_key && thread_root.is_none() {
+            continue;
+        }
+        let mut shown = false;
+        for id in outdated {
+            shown |= old.item_by_event_id(id).await.is_some();
+        }
+        if !shown {
+            continue;
+        }
+        let timeline = Arc::new(build(core, room_id, thread_root).await?);
+        timeline.fetch_members().await;
+        let (mut items, stream) = timeline.subscribe().await;
+        let mut stream = Box::pin(stream);
+        // As far back as the reader had gone, for them to stay where they are.
+        let had = old.items().await;
+        if let Some(oldest) = had.iter().find_map(|i| i.as_event()?.event_id()) {
+            for _ in 0..had.len() / usize::from(PAGE_SIZE) + 2 {
+                if items.iter().any(|i| i.as_event().and_then(|e| e.event_id()) == Some(oldest)) {
+                    break;
+                }
+                let reached_start = timeline.paginate_backwards(PAGE_SIZE).await?;
+                // A page shows up a moment after it's in.
+                while let Ok(Some(diffs)) = tokio::time::timeout(Duration::from_millis(100), stream.next()).await {
+                    diffs.into_iter().for_each(|diff| diff.apply(&mut items));
+                }
+                if reached_start {
+                    break;
+                }
+            }
+        }
+
+        let mut open = core.timelines.lock().await;
+        // Closed, or closed and opened again, in the meantime.
+        let Some(current) = open.get_mut(&key).filter(|open| Arc::ptr_eq(&open.timeline, &old)) else { continue };
+        // Nothing more from the old one once the new one's items are out.
+        current.task.abort();
+        let _ = (&mut current.task).await;
+        let values = items.iter().map(|i| convert_timeline_item(i, &own_user)).collect();
+        emit(host, Event::Timeline(TimelineUpdate { room_id: key.clone(), diffs: vec![Diff::Reset { values }] }));
+        *current = OpenTimeline { timeline, task: follow(host, core, &key, stream)? };
+    }
+    Ok(())
+}
+
+/// Pass on what changes in a timeline to the UI.
+fn follow(
+    host: &Host,
+    core: &Arc<MatrixCore>,
+    key: &str,
+    stream: impl Stream<Item = Vec<VectorDiff<Arc<TimelineItem>>>> + Send + 'static,
+) -> Result<JoinHandle<()>> {
+    let (host, core, key, own_user) = (host.clone(), core.clone(), key.to_owned(), core.own_user_id()?);
+    Ok(tokio::spawn(async move {
+        pin_mut!(stream);
+        while let Some(diffs) = stream.next().await {
+            if core.shutting_down.load(std::sync::atomic::Ordering::SeqCst) {
+                break;
+            }
+            let converted: Vec<_> = diffs.into_iter().map(|d| convert_diff(d, &own_user)).collect();
+
+            emit(&host, Event::Timeline(TimelineUpdate { room_id: key.clone(), diffs: converted }));
+        }
+    }))
+}
+
+/// Try the files the server refused once more, so that they say again they
+/// weren't sent. The SDK only says so as it happens: in a timeline opened
+/// since, they look like they're still on their way.
+async fn retry_refused_files(core: &MatrixCore, room_id: &RoomId) -> matrix_sdk::Result<()> {
+    let store = core.client.state_store();
+    for request in store.load_send_queue_requests(room_id).await? {
+        if request.is_wedged() && matches!(request.kind, QueuedRequestKind::MediaUpload { .. }) {
+            store.update_send_queue_request_status(room_id, &request.transaction_id, None).await?;
+            if let Some(room) = core.client.get_room(room_id) {
+                room.send_queue().set_enabled(true);
+            }
+        }
+    }
     Ok(())
 }
 

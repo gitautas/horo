@@ -12,7 +12,7 @@ use std::{
 
 use gpui::{AppContext, Context, EventEmitter, Pixels, Point, SharedString};
 use horo_core::{
-    Event,
+    Event, Refused,
     dto::{Diff, RoomSummary, SessionInfo, SpaceSummary, SyncState},
     matrix::{
         auth,
@@ -598,6 +598,15 @@ impl Store {
                 if self.categories.contains_key(&space_id) || self.space.as_deref() == Some(space_id.as_str()) {
                     self.load_categories(&space_id, cx);
                 }
+            }
+            Event::Refused { what, .. } => {
+                let what = match what {
+                    Refused::Edit => "edit your message",
+                    Refused::Reaction => "react",
+                    Refused::Vote => "vote",
+                    Refused::PollEnd => "close the poll",
+                };
+                self.show_banner(Tone::Error, format!("couldn't {what}: the server refused it"), cx);
             }
             Event::ReleaseAvailable { version } => {
                 if !matches!(self.update, UpdateState::Installing(_) | UpdateState::Installed(_))
