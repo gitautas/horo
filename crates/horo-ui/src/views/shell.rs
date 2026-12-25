@@ -3472,11 +3472,10 @@ impl Render for Shell {
                 this.store.update(cx, |s, cx| s.end_call_pip_drag(viewport, cx));
             }))
             .on_drag_move(cx.listener(|this, event: &gpui::DragMoveEvent<voice::ResizedCallPip>, window, cx| {
-                let edge = event.drag(cx).0;
                 let zoom = crate::theme::zoom();
                 let pos = (f32::from(event.event.position.x) / zoom, f32::from(event.event.position.y) / zoom);
                 let viewport = voice::room_for_call(window);
-                this.store.update(cx, |s, cx| s.move_call_pip_resize(edge, pos, viewport, cx));
+                this.store.update(cx, |s, cx| s.move_call_pip_resize(pos, viewport, cx));
             }))
             .on_drop(cx.listener(|this, _: &voice::ResizedCallPip, _, cx| {
                 this.store.update(cx, |s, cx| s.end_call_pip_resize(cx));

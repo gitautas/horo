@@ -289,13 +289,24 @@ pub fn resize_pip_rect(
     ((new_right, new_bottom), (new_w, new_h))
 }
 
-/// Where a resize of the mini call window started, in design pixels.
+/// Where moving or resizing the mini call window started, in design pixels.
 #[derive(Debug, Clone, Copy)]
-struct PipResizeAnchor {
+struct PipAnchor {
     mouse: (f32, f32),
     /// Its `(right, bottom)` offset.
     rb: (f32, f32),
     size: (f32, f32),
+}
+
+/// Whether the mini call window's top edge stays put while `edge` is dragged,
+/// rather than its bottom one. It's drawn shorter than its stored height when
+/// its video leaves room, and that room is on the side that moves.
+fn pip_hangs_from_top(edge: PipResizeEdge, docked: PipCorner) -> bool {
+    match edge {
+        PipResizeEdge::Bottom | PipResizeEdge::BottomLeft | PipResizeEdge::BottomRight => true,
+        PipResizeEdge::Top | PipResizeEdge::TopLeft | PipResizeEdge::TopRight => false,
+        PipResizeEdge::Left | PipResizeEdge::Right => matches!(docked, PipCorner::TopLeft | PipCorner::TopRight),
+    }
 }
 
 /// The call, as the UI draws it.
@@ -342,10 +353,11 @@ pub struct CallView {
     pub pip_pos: Option<(f32, f32)>,
     /// Custom outer `(width, height)` in design pixels for the resizable mini call window.
     pub pip_size: Option<(f32, f32)>,
-    /// Drag anchor `((start_mouse_x, start_mouse_y), (start_right, start_bottom))` in design pixels.
-    pip_drag_anchor: Option<((f32, f32), (f32, f32))>,
-    /// Where a resize of the mini call window started.
-    pip_resize_anchor: Option<PipResizeAnchor>,
+    /// Where moving the mini call window started, at the size it's drawn. Set
+    /// on every press of its header, moved or not.
+    pip_drag_anchor: Option<PipAnchor>,
+    /// Where a resize of it started, at its stored size, and by which edge.
+    pip_resize_anchor: Option<(PipResizeEdge, PipAnchor)>,
     /// Identities speaking now, by the server's ear (ours is ignored: it
     /// arrives late, see `self_speaking`).
     pub speaking: Vec<String>,
@@ -360,6 +372,40 @@ pub struct CallView {
 }
 
 impl CallView {
+    /// A call that's just being joined.
+    fn new(room_id: String, muted: bool, deafened: bool, pip_corner: PipCorner, pip_size: Option<(f32, f32)>) -> CallView {
+        CallView {
+            room_id,
+            status: CallStatus::Connecting,
+            muted,
+            deafened,
+            focus: FocusMode::Auto,
+            fullscreen: false,
+            camera: false,
+            sharing: false,
+            identity: None,
+            participants: Vec::new(),
+            participant_volumes: std::collections::HashMap::new(),
+            screen_audio_volumes: std::collections::HashMap::new(),
+            mixer_open: false,
+            soundboard_open: false,
+            stats_open: false,
+            watching_screens: std::collections::HashSet::new(),
+            pip_hidden: false,
+            pip_hovered: false,
+            popped_out: false,
+            pip_corner,
+            pip_pos: None,
+            pip_size,
+            pip_drag_anchor: None,
+            pip_resize_anchor: None,
+            speaking: Vec::new(),
+            self_speaking: false,
+            loud_at: None,
+            mic: None,
+        }
+    }
+
     pub fn is_live(&self) -> bool {
         !matches!(self.status, CallStatus::Failed(_))
     }
@@ -367,6 +413,38 @@ impl CallView {
     /// True while the user is actively dragging the floating call window to another corner.
     pub fn is_pip_dragging(&self) -> bool {
         self.pip_drag_anchor.is_some() && self.pip_pos.is_some()
+    }
+
+    /// The `(right, bottom)` offset to draw the mini call window at, when it's
+    /// `drawn` in size and `stored_h` was asked for as its height.
+    pub fn pip_offset(&self, drawn: (f32, f32), stored_h: f32, viewport: (f32, f32)) -> (f32, f32) {
+        match (self.pip_pos, self.pip_resize_anchor) {
+            (None, _) => pip_corner_pos(self.pip_corner, drawn, viewport),
+            (Some((right, bottom)), Some((edge, _))) if pip_hangs_from_top(edge, self.pip_corner) => (right, bottom + stored_h - drawn.1),
+            (Some(pos), Some(_)) => pos,
+            (Some(pos), None) => clamp_pip_rect(pos, drawn, viewport).0,
+        }
+    }
+
+    fn begin_pip_drag(&mut self, mouse: (f32, f32), rb: (f32, f32), size: (f32, f32)) {
+        self.pip_resize_anchor = None;
+        self.pip_drag_anchor = Some(PipAnchor { mouse, rb, size });
+    }
+
+    fn begin_pip_resize(&mut self, edge: PipResizeEdge, mouse: (f32, f32), rb: (f32, f32), drawn: (f32, f32), viewport: (f32, f32)) {
+        let (_, size) = clamp_pip_rect(rb, self.pip_size.unwrap_or(PIP_DEFAULT_SIZE), viewport);
+        let bottom = if pip_hangs_from_top(edge, self.pip_corner) { rb.1 + drawn.1 - size.1 } else { rb.1 };
+        // A press of the header that moved nothing leaves its anchor behind,
+        // which would make this a move as well.
+        self.pip_drag_anchor = None;
+        self.pip_resize_anchor = Some((edge, PipAnchor { mouse, rb: (rb.0, bottom), size }));
+    }
+
+    fn move_pip_resize(&mut self, mouse: (f32, f32), viewport: (f32, f32)) {
+        let Some((edge, start)) = self.pip_resize_anchor else { return };
+        let (rb, size) = resize_pip_rect(edge, start.mouse, start.rb, start.size, mouse, viewport);
+        self.pip_size = Some(size);
+        self.pip_pos = Some(rb);
     }
 
     /// Whether `user_id` is talking (any of their devices).
@@ -504,36 +582,7 @@ impl Store {
         let start_muted = muted || deafened || self.prefs.push_to_talk;
         let saved_corner = PipCorner::from_pref(&self.prefs.pip_corner);
         let saved_size = self.prefs.pip_size;
-        self.call = Some(CallView {
-            room_id: room_id.clone(),
-            status: CallStatus::Connecting,
-            muted: start_muted,
-            deafened,
-            focus: FocusMode::Auto,
-            fullscreen: false,
-            camera: false,
-            sharing: false,
-            identity: None,
-            participants: Vec::new(),
-            participant_volumes: std::collections::HashMap::new(),
-            screen_audio_volumes: std::collections::HashMap::new(),
-            mixer_open: false,
-            soundboard_open: false,
-            stats_open: false,
-            watching_screens: std::collections::HashSet::new(),
-            pip_hidden: false,
-            pip_hovered: false,
-            popped_out: false,
-            pip_corner: saved_corner,
-            pip_pos: None,
-            pip_size: saved_size,
-            pip_drag_anchor: None,
-            pip_resize_anchor: None,
-            speaking: Vec::new(),
-            self_speaking: false,
-            loud_at: None,
-            mic: None,
-        });
+        self.call = Some(CallView::new(room_id.clone(), start_muted, deafened, saved_corner, saved_size));
         cx.notify();
 
         let gate_threshold = self.effective_gate_threshold();
@@ -1328,23 +1377,21 @@ impl Store {
         }
     }
 
-    pub fn begin_call_pip_drag(&mut self, mouse: (f32, f32), viewport: (f32, f32)) {
+    /// The mini call window's header was pressed, with the window drawn at `rb`
+    /// in `size`.
+    pub fn begin_call_pip_drag(&mut self, mouse: (f32, f32), rb: (f32, f32), size: (f32, f32)) {
         if let Some(view) = &mut self.call {
-            let size = view.pip_size.unwrap_or(PIP_DEFAULT_SIZE);
-            let raw_pos = view.pip_pos.unwrap_or_else(|| pip_corner_pos(view.pip_corner, size, viewport));
-            let (rb, _) = clamp_pip_rect(raw_pos, size, viewport);
-            view.pip_drag_anchor = Some((mouse, rb));
+            view.begin_pip_drag(mouse, rb, size);
         }
     }
 
     pub fn move_call_pip_drag(&mut self, mouse: (f32, f32), viewport: (f32, f32), cx: &mut Context<Self>) {
         if let Some(view) = &mut self.call
-            && let Some((start_mouse, start_rb)) = view.pip_drag_anchor
+            && let Some(start) = view.pip_drag_anchor
         {
-            let size = view.pip_size.unwrap_or(PIP_DEFAULT_SIZE);
-            let dx = mouse.0 - start_mouse.0;
-            let dy = mouse.1 - start_mouse.1;
-            let (rb, _) = clamp_pip_rect((start_rb.0 - dx, start_rb.1 - dy), size, viewport);
+            let dx = mouse.0 - start.mouse.0;
+            let dy = mouse.1 - start.mouse.1;
+            let (rb, _) = clamp_pip_rect((start.rb.0 - dx, start.rb.1 - dy), start.size, viewport);
             view.pip_pos = Some(rb);
             cx.notify();
         }
@@ -1355,7 +1402,7 @@ impl Store {
         let mut new_corner = None;
         if let Some(view) = &mut self.call {
             if let Some(pos) = view.pip_pos.take() {
-                let (_, size) = clamp_pip_rect(pos, view.pip_size.unwrap_or(PIP_DEFAULT_SIZE), viewport);
+                let size = view.pip_drag_anchor.map_or(view.pip_size.unwrap_or(PIP_DEFAULT_SIZE), |start| start.size);
                 view.pip_corner = nearest_pip_corner(pos, size, viewport);
                 new_corner = Some(view.pip_corner);
             }
@@ -1367,22 +1414,17 @@ impl Store {
         }
     }
 
-    pub fn begin_call_pip_resize(&mut self, mouse: (f32, f32), viewport: (f32, f32)) {
+    /// An edge of the mini call window was pressed, with the window drawn at
+    /// `rb` in `drawn`. Its stored height can be more than that.
+    pub fn begin_call_pip_resize(&mut self, edge: PipResizeEdge, mouse: (f32, f32), rb: (f32, f32), drawn: (f32, f32), viewport: (f32, f32)) {
         if let Some(view) = &mut self.call {
-            let size = view.pip_size.unwrap_or(PIP_DEFAULT_SIZE);
-            let raw_pos = view.pip_pos.unwrap_or_else(|| pip_corner_pos(view.pip_corner, size, viewport));
-            let (rb, size) = clamp_pip_rect(raw_pos, size, viewport);
-            view.pip_resize_anchor = Some(PipResizeAnchor { mouse, rb, size });
+            view.begin_pip_resize(edge, mouse, rb, drawn, viewport);
         }
     }
 
-    pub fn move_call_pip_resize(&mut self, edge: PipResizeEdge, mouse: (f32, f32), viewport: (f32, f32), cx: &mut Context<Self>) {
-        if let Some(view) = &mut self.call
-            && let Some(start) = view.pip_resize_anchor
-        {
-            let (rb, size) = resize_pip_rect(edge, start.mouse, start.rb, start.size, mouse, viewport);
-            view.pip_size = Some(size);
-            view.pip_pos = Some(rb);
+    pub fn move_call_pip_resize(&mut self, mouse: (f32, f32), viewport: (f32, f32), cx: &mut Context<Self>) {
+        if let Some(view) = &mut self.call {
+            view.move_pip_resize(mouse, viewport);
             cx.notify();
         }
     }
@@ -2008,6 +2050,39 @@ mod tests {
         let (rb, sz) = resize_pip_rect(PipResizeEdge::TopLeft, start_mouse, start_rb, start_size, (900., 900.), vp);
         assert_eq!(rb, start_rb);
         assert_eq!(sz, PIP_MIN_SIZE);
+    }
+
+    /// The video leaves room in the window, so it's drawn shorter than stored.
+    #[test]
+    fn resizing_the_pip_doesnt_move_it() {
+        use PipCorner::*;
+        use PipResizeEdge as Edge;
+        let vp = (1200., 800.);
+        let (stored, drawn) = ((360., 600.), (360., 260.));
+        let corners = [TopLeft, TopRight, BottomLeft, BottomRight];
+        let edges = [Edge::Top, Edge::Bottom, Edge::Left, Edge::Right, Edge::TopLeft, Edge::TopRight, Edge::BottomLeft, Edge::BottomRight];
+        for (corner, edge) in corners.into_iter().flat_map(|c| edges.map(|e| (c, e))) {
+            let mut view = CallView::new("!r:x".into(), false, false, corner, Some(stored));
+            let rest = view.pip_offset(drawn, stored.1, vp);
+            // The header was only pressed: nothing was dragged.
+            view.begin_pip_drag((500., 100.), rest, drawn);
+            view.begin_pip_resize(edge, (500., 500.), rest, drawn, vp);
+            view.move_pip_resize((500., 500.), vp);
+            assert!(!view.is_pip_dragging(), "{corner:?} by {edge:?} became a move");
+            let height = view.pip_size.unwrap().1;
+            assert_eq!(view.pip_offset(drawn, height, vp), rest, "{corner:?} jumped when taken by {edge:?}");
+        }
+
+        // Pulled out by its free corner, it grows away from the one it's in.
+        let mut view = CallView::new("!r:x".into(), false, false, TopRight, Some(stored));
+        let rest = view.pip_offset(drawn, stored.1, vp);
+        view.begin_pip_resize(Edge::BottomLeft, (500., 300.), rest, drawn, vp);
+        view.move_pip_resize((400., 340.), vp);
+        let (width, height) = view.pip_size.unwrap();
+        assert_eq!((width, height), (460., 640.));
+        let grown = (width, 316.);
+        let (right, bottom) = view.pip_offset(grown, height, vp);
+        assert_eq!((right, bottom + grown.1), (rest.0, rest.1 + drawn.1));
     }
 
     #[test]

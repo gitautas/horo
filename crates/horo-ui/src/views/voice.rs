@@ -873,7 +873,7 @@ pub struct DraggedCallPip;
 
 /// Drag payload for resizing the floating mini call window from any edge or corner.
 #[derive(Clone, Copy)]
-pub struct ResizedCallPip(pub crate::call::PipResizeEdge);
+pub struct ResizedCallPip;
 
 /// The room the call has in the window, in design pixels: all of it, less
 /// what a phone's notch and home indicator take.
@@ -910,8 +910,7 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
     let drop_resize = store.clone();
     let viewport = room_for_call(window);
     let raw_size = call.pip_size.unwrap_or(crate::call::PIP_DEFAULT_SIZE);
-    let raw_pos = call.pip_pos.unwrap_or_else(|| crate::call::pip_corner_pos(call.pip_corner, raw_size, viewport));
-    let ((right, bottom), (pip_w, pip_h)) = crate::call::clamp_pip_rect(raw_pos, raw_size, viewport);
+    let (_, (pip_w, stored_h)) = crate::call::clamp_pip_rect((0., 0.), raw_size, viewport);
 
     // If a drag or resize ended outside the window (no drop event), snap back cleanly.
     if call.pip_pos.is_some() && !cx.has_active_drag() {
@@ -933,17 +932,13 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
     let chrome_h = if connecting { 88. } else { 64. };
     // A finger can't hover: on a phone they're always there, under it.
     let chrome_h = if cfg!(desktop) { chrome_h } else { chrome_h + 40. };
-    let stage_area = ((pip_w - 24.).max(80.), (pip_h - chrome_h).max(60.));
+    let stage_area = ((pip_w - 24.).max(80.), (stored_h - chrome_h).max(60.));
     // A grid of 16:9 tiles is often shorter than the window was sized: drop
     // the empty band by fitting the window to its tiles (resizing smaller
     // still shrinks the video).
     let (stage_view, grid_h) = stage_sized(&call, store, palette, false, stage_area, cx);
-    let pip_h = grid_h.map_or(pip_h, |g| (chrome_h + g).clamp(crate::call::PIP_MIN_SIZE.1, pip_h));
-    let (right, bottom) = if call.pip_pos.is_none() {
-        crate::call::pip_corner_pos(call.pip_corner, (pip_w, pip_h), viewport)
-    } else {
-        (right, bottom)
-    };
+    let pip_h = grid_h.map_or(stored_h, |g| (chrome_h + g).clamp(crate::call::PIP_MIN_SIZE.1, stored_h));
+    let (right, bottom) = call.pip_offset((pip_w, pip_h), stored_h, viewport);
 
     let resize_handle = |id: &'static str, edge: crate::call::PipResizeEdge, cursor: gpui::CursorStyle, store: Entity<Store>| {
         div()
@@ -955,9 +950,9 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
                 let z = crate::theme::zoom();
                 let pos = (f32::from(event.position.x) / z, f32::from(event.position.y) / z);
                 let viewport = room_for_call(window);
-                store.update(cx, |s, _| s.begin_call_pip_resize(pos, viewport));
+                store.update(cx, |s, _| s.begin_call_pip_resize(edge, pos, (right, bottom), (pip_w, pip_h), viewport));
             })
-            .on_drag(ResizedCallPip(edge), |_, _, _, cx| cx.new(|_| gpui::EmptyView))
+            .on_drag(ResizedCallPip, |_, _, _, cx| cx.new(|_| gpui::EmptyView))
     };
 
     let t_handle = resize_handle("call-pip-resize-t", crate::call::PipResizeEdge::Top, gpui::CursorStyle::ResizeUpDown, store.clone())
@@ -1087,11 +1082,10 @@ pub fn floating(store: &Entity<Store>, palette: &Palette, window: &gpui::Window,
                     .border_b_1()
                     .border_color(palette.border_subtle)
                     .cursor_grab()
-                    .on_mouse_down(gpui::MouseButton::Left, move |event, window, cx| {
+                    .on_mouse_down(gpui::MouseButton::Left, move |event, _, cx| {
                         let z = crate::theme::zoom();
                         let pos = (f32::from(event.position.x) / z, f32::from(event.position.y) / z);
-                        let viewport = room_for_call(window);
-                        drag_start.update(cx, |s, _| s.begin_call_pip_drag(pos, viewport));
+                        drag_start.update(cx, |s, _| s.begin_call_pip_drag(pos, (right, bottom), (pip_w, pip_h)));
                     })
                     .on_drag(DraggedCallPip, |_, _, _, cx| cx.new(|_| gpui::EmptyView))
                     .child(
