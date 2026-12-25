@@ -545,7 +545,7 @@ impl Timeline {
                 // now continue, or no longer continue, the group above).
                 let end = (range.start + count + 1).min(self.items.len());
                 let start = range.start;
-                self.list.splice(range, count);
+                self.splice(range, count, cx);
                 if range_after(end, self.items.len()) {
                     self.list.remeasure_items(end - 1..end);
                 }
@@ -740,6 +740,15 @@ impl Timeline {
         cx.notify();
     }
 
+    /// Close the pinned messages; whether they were open.
+    pub fn close_pins(&mut self, cx: &mut Context<Self>) -> bool {
+        let open = std::mem::take(&mut self.pins_open);
+        if open {
+            cx.notify();
+        }
+        open
+    }
+
     fn load_pins(&mut self, cx: &mut Context<Self>) {
         self.pins = None;
         let room_id = self.room_id.clone();
@@ -858,6 +867,13 @@ impl Timeline {
                 .items_center()
                 .justify_center()
                 .bg(Hsla { a: 0.55, ..palette.app })
+                .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape" {
+                        cx.stop_propagation();
+                        this.forwarding = None;
+                        cx.notify();
+                    }
+                }))
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _, _, cx| {
                     this.forwarding = None;
                     cx.notify();
@@ -1170,6 +1186,7 @@ impl Timeline {
         Some(
             v_flex()
                 .id("pins-popover")
+                .occlude()
                 .absolute()
                 .top(space(10.))
                 .right(space(22.))
@@ -1182,9 +1199,12 @@ impl Timeline {
                 .border_color(palette.border)
                 .shadow_lg()
                 .overflow_hidden()
-                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                    this.pins_open = false;
-                    cx.notify();
+                // After the press: the pins button has to find it still open.
+                .on_mouse_down_out(cx.listener(|_, _, window, cx| {
+                    cx.defer_in(window, |this, _, cx| {
+                        this.pins_open = false;
+                        cx.notify();
+                    });
                 }))
                 .child(
                     h_flex()
@@ -1585,7 +1605,9 @@ impl Timeline {
             .bg(palette.raised)
             .border_1()
             .border_color(palette.border)
-            .shadow_sm();
+            .shadow_sm()
+            // Or a link under it is pressed too.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
         bar = if confirming || picking { bar.visible() } else { bar.invisible().group_hover("message", |s| s.visible()) };
         let reactable = !matches!(event.content, ContentDto::Redacted);
         let any = reactable || event.can_reply || (event.is_editable && editable_body(&event.content).is_some()) || event.is_own;
@@ -1633,7 +1655,12 @@ impl Timeline {
             let event_id = id.clone();
             bar = bar.child(
                 icon_button("more-reactions", "icons/smile.svg", "more reactions", palette.text_secondary)
-                    .on_click(cx.listener(move |this, click: &gpui::ClickEvent, window, cx| this.open_picker(event_id.clone(), click.position(), window, cx))),
+                    // On press, as the composer's emoji button.
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, press: &gpui::MouseDownEvent, window, cx| {
+                        // Beside the button, which can then be pressed again.
+                        let beside = gpui::point(press.position.x - zpx(26.), press.position.y);
+                        this.open_picker(event_id.clone(), beside, window, cx)
+                    })),
             );
         }
 
@@ -1692,12 +1719,18 @@ impl Timeline {
     }
 
     fn open_picker(&mut self, event_id: String, at: gpui::Point<gpui::Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        // Pressed again, its button closes it.
+        if self.picker.take().is_some_and(|(id, ..)| id == event_id) {
+            cx.notify();
+            return;
+        }
         let store = self.store.clone();
         // No stickers: a reaction is a string, and a sticker can't be one.
         let picker = cx.new(|cx| EmojiPicker::new(store, false, window, cx));
         let target = event_id.clone();
         cx.subscribe(&picker, move |this, _, event: &PickerEvent, cx| {
-            this.picker = None;
+            // Not another message's, opened by the press that closes this one.
+            this.picker.take_if(|(id, ..)| *id == target);
             if let PickerEvent::Pick(picked) = event {
                 this.toggle_reaction(target.clone(), packs::reaction_key(picked), cx);
             }
@@ -1828,15 +1861,66 @@ impl Timeline {
         });
         cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| match event {
             InputEvent::PressEnter { shift: false, .. } => this.submit_edit(window, cx),
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                this.reveal_edited();
+                cx.notify();
+            }
             _ => {}
         })
         .detach();
         input.update(cx, |state, cx| state.focus(window, cx));
         self.menu = None;
         self.confirm_delete = None;
-        self.editing = Some(InlineEdit { event_id, input, error: None, saving: false });
+        self.set_editing(Some(InlineEdit { event_id, input, error: None, saving: false }), cx);
         cx.notify();
+    }
+
+    fn set_editing(&mut self, editing: Option<InlineEdit>, cx: &App) {
+        let before = self.edited_row();
+        self.editing = editing;
+        let top = self.list.logical_scroll_top();
+        for ix in before.into_iter().chain(self.edited_row()) {
+            self.splice(ix..ix + 1, 1, cx);
+            // Replacing the row at the top of the view scrolls to its start.
+            if ix == top.item_ix {
+                self.list.scroll_to(top);
+            }
+        }
+    }
+
+    /// The row being edited.
+    fn edited_row(&self) -> Option<usize> {
+        let editing = self.editing.as_ref()?;
+        self.items.iter().position(|i| i.event.as_ref().and_then(|e| e.event_id.as_ref()) == Some(&editing.event_id))
+    }
+
+    /// Tell the list `range` is now `count` new rows. The one being edited
+    /// comes with its editor's focus: the list goes on drawing it when it's
+    /// scrolled out of view, or the keyboard would reach no one.
+    fn splice(&self, range: std::ops::Range<usize>, count: usize, cx: &App) {
+        let edited = self.edited_row();
+        let focus = |ix| self.editor_focus(cx).filter(|_| edited == Some(ix));
+        let rows = range.start..range.start + count;
+        self.list.splice_focusable(range, rows.map(focus));
+    }
+
+    /// The keyboard's place in the message being edited.
+    pub fn editor_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        self.editing.as_ref().map(|editing| gpui::Focusable::focus_handle(&editing.input, cx))
+    }
+
+    /// Typing in a message scrolled out of view brings it back.
+    fn reveal_edited(&mut self) {
+        let Some(ix) = self.edited_row() else { return };
+        let view = self.list.viewport_bounds();
+        let whole = |row: &gpui::Bounds<gpui::Pixels>| row.top() >= view.top() && row.bottom() <= view.bottom();
+        let tall = |row: &gpui::Bounds<gpui::Pixels>| row.size.height > view.size.height && row.intersects(&view);
+        if self.list.bounds_for_item(ix).is_some_and(|row| whole(&row) || tall(&row)) {
+            return;
+        }
+        self.list.scroll_to_reveal_item(ix);
+        // Among the newest again, there's nothing to jump to.
+        self.scrolled_up &= self.items[ix + 1..].iter().filter(|i| seen(i) == Seen::Shown).count() > 2;
     }
 
     /// Start inline-editing the newest editable message of ours (for Up arrow).
@@ -1858,7 +1942,8 @@ impl Timeline {
 
     /// Leave inline edit mode without saving and return focus to the composer.
     fn cancel_edit(&mut self, cx: &mut Context<Self>) {
-        if self.editing.take().is_some() {
+        if self.editing.is_some() {
+            self.set_editing(None, cx);
             cx.notify();
             cx.emit(TimelineAction::FocusComposer);
         }
@@ -1901,7 +1986,7 @@ impl Timeline {
                 }
                 match failure {
                     None => {
-                        this.editing = None;
+                        this.set_editing(None, cx);
                         cx.emit(TimelineAction::FocusComposer);
                     }
                     Some(err) => {
@@ -2169,7 +2254,7 @@ impl Timeline {
         } else if self.pins_open {
             self.pins_open = false;
         } else if self.editing.is_some() {
-            self.editing = None;
+            self.set_editing(None, cx);
         } else if !self.selected_events.is_empty() {
             self.selected_events.clear();
         } else {
@@ -4286,9 +4371,10 @@ impl Timeline {
                             )
                         })
                     })
-                    .children(actions)
                     .children(reply_header)
-                    .child(h_flex().w_full().items_start().gap(if compact { space(8.) } else { space(12.) }).child(column).child(content)),
+                    .child(h_flex().w_full().items_start().gap(if compact { space(8.) } else { space(12.) }).child(column).child(content))
+                    // Last, to be drawn over the words it covers.
+                    .children(actions),
             )
             .into_any_element()
     }

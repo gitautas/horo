@@ -195,7 +195,10 @@ impl Composer {
             state.set_submit_on_enter(true, cx);
             state.set_placeholder(placeholder, window, cx);
             if !saved_draft.is_empty() {
+                // With the caret after it, to go on from there.
+                let end = saved_draft.len();
                 state.set_value(saved_draft, window, cx);
+                state.set_selected_range(end..end, cx);
             }
             state
         });
@@ -437,9 +440,9 @@ impl Composer {
         self.follow(task, "couldn't send the sticker", cx);
     }
 
-    /// Put the caret in the box.
-    pub fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.input.update(cx, |state, cx| state.focus(window, cx));
+    /// The box's focus: having it is having the caret in the box.
+    pub fn focus_handle(&self, cx: &App) -> gpui::FocusHandle {
+        gpui::Focusable::focus_handle(&self.input, cx)
     }
 
     /// Reply to what the timeline says, or reclaim focus after an inline edit.

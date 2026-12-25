@@ -6,7 +6,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
+    AnyElement, App, AppContext, Context, Entity, FocusHandle, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, anchored, deferred, div, img, prelude::FluentBuilder,
 };
 use gpui_component::{
@@ -26,6 +26,7 @@ use crate::theme::zpx;
 use crate::{
     backend::Backend,
     media::Media,
+    prefs::Prefs,
     presence,
     store::{ProfileTarget, SettingsSection, Store},
     theme::Palette,
@@ -43,6 +44,8 @@ pub struct ProfileCard {
     pub target: ProfileTarget,
     focus: FocusHandle,
     note_input: Entity<InputState>,
+    /// The note was typed in since it was last saved.
+    note_typed: bool,
     profile: Option<ProfileDto>,
     context: Option<UserContextDto>,
     busy: bool,
@@ -63,26 +66,14 @@ impl ProfileCard {
             }
             s
         });
-        let note_uid = target.user_id.clone();
-        cx.subscribe(&note_input, move |this, input, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                let text = input.read(cx).value().trim().to_owned();
-                let uid = note_uid.clone();
-                this.store.update(cx, |s, cx| {
-                    s.update_prefs(
-                        |p| {
-                            if text.is_empty() {
-                                p.user_notes.remove(&uid);
-                            } else {
-                                p.user_notes.insert(uid.clone(), text.clone());
-                            }
-                        },
-                        cx,
-                    );
-                });
-            }
+        cx.subscribe(&note_input, |this, _, event: &InputEvent, cx| match event {
+            InputEvent::Change => this.note_typed = true,
+            InputEvent::Blur | InputEvent::PressEnter { .. } => this.save_note(cx),
+            _ => {}
         })
         .detach();
+        // Closing the card drops the field before it hears it lost focus.
+        cx.on_release(|this: &mut ProfileCard, cx| this.save_note(cx)).detach();
 
         let (cached_profile, cached_context, is_fresh) = {
             let s = store.read(cx);
@@ -130,11 +121,27 @@ impl ProfileCard {
             target,
             focus,
             note_input,
+            note_typed: false,
             profile: cached_profile,
             context: cached_context,
             busy: false,
             error: None,
         }
+    }
+
+    fn save_note(&mut self, cx: &mut App) {
+        if !std::mem::take(&mut self.note_typed) {
+            return;
+        }
+        let (user, text) = (self.target.user_id.clone(), self.note_input.read(cx).value().trim().to_owned());
+        let change = move |p: &mut Prefs| {
+            if text.is_empty() {
+                p.user_notes.remove(&user);
+            } else {
+                p.user_notes.insert(user, text);
+            }
+        };
+        self.store.update(cx, |s, cx| s.update_prefs(change, cx));
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -352,8 +359,6 @@ impl Render for ProfileCard {
         let loading = self.profile.is_none() && self.context.is_none();
         let card = v_flex()
             .id("profile-card")
-            .track_focus(&self.focus)
-            .occlude()
             .w(zpx(WIDTH))
             .max_h(zpx(560.))
             .overflow_y_scroll()
@@ -363,13 +368,6 @@ impl Render for ProfileCard {
             .border_color(palette.border_strong)
             .shadow_lg()
             .text_color(palette.text)
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape" {
-                    this.close(cx);
-                    cx.stop_propagation();
-                }
-            }))
             .child(header)
             .child(
                 v_flex()
@@ -401,6 +399,20 @@ impl Render for ProfileCard {
                     .children(self.error.clone().map(|e| div().text_sm().text_color(palette.danger).child(e)))
                     .children(actions.map(|a| a.pt_3())),
             );
+
+        // Takes the presses: a scrolling element misses those on its border,
+        // and the card opens with its left one right under the pointer.
+        let card = div()
+            .track_focus(&self.focus)
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close(cx)))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(card);
 
         // Anchored where they were clicked, kept inside the window.
         deferred(anchored().position(self.target.at).snap_to_window_with_margin(zpx(12.)).child(super::motion::rise("profile-card-in", card))).with_priority(1)

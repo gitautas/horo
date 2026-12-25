@@ -53,6 +53,46 @@ fn homeserver() -> Option<String> {
     }
 }
 
+/// A way to `server` that hangs up on reads of a room's state while the switch
+/// is on, and lets everything else through.
+fn losing_room_state(server: &str) -> (String, Arc<std::sync::atomic::AtomicBool>) {
+    use std::{
+        io::{Read, Write},
+        net::{Shutdown, TcpListener, TcpStream},
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    let server = server.trim_start_matches("http://").trim_end_matches('/').to_owned();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let losing = Arc::new(AtomicBool::new(false));
+    let switch = losing.clone();
+    std::thread::spawn(move || {
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            let mut upstream = TcpStream::connect(&server).unwrap();
+            let (mut answers, mut back) = (upstream.try_clone().unwrap(), client.try_clone().unwrap());
+            std::thread::spawn(move || {
+                let _ = std::io::copy(&mut answers, &mut back);
+                let _ = back.shutdown(Shutdown::Both);
+            });
+            let losing = losing.clone();
+            std::thread::spawn(move || {
+                let mut chunk = [0; 16 * 1024];
+                while let Ok(n @ 1..) = client.read(&mut chunk) {
+                    let line = chunk[..n].split(|b| *b == b'\r').next().unwrap_or_default();
+                    let reads_state = line.starts_with(b"GET ") && line.ends_with(b"/state HTTP/1.1");
+                    if (reads_state && losing.load(Ordering::SeqCst)) || upstream.write_all(&chunk[..n]).is_err() {
+                        break;
+                    }
+                }
+                let _ = upstream.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (url, switch)
+}
+
 /// An [`EventSink`] that keeps everything it is given, for tests to wait on.
 #[derive(Default)]
 struct Recorder {
@@ -616,6 +656,109 @@ async fn search_reaches_back_past_what_was_loaded() {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     assert_eq!(left, 0);
+}
+
+/// A change to your packs shows as soon as it's saved, and the next one adds
+/// to it. Sync would bring each one back a moment later, so it's stopped here:
+/// what shows has to come from the server.
+#[tokio::test(flavor = "multi_thread")]
+async fn pack_changes_show_at_once_and_add_up() {
+    use horo_core::matrix::packs::{self, PackEdit, PackSource, PackTarget, ReadFrom};
+
+    let Some(server) = homeserver() else { return };
+    let alice = Person::register(&server, "packs").await;
+    let room_id = alice.create_room("pack room").await;
+    alice.wait_for_room(&room_id, "the new room", |r| r.name == "pack room").await;
+    let core = alice.core().await;
+    core.sync_service.stop().await;
+
+    let image = |shortcode: &str| PackEdit::PutImage {
+        shortcode: shortcode.into(),
+        url: "mxc://localhost/x".into(),
+        body: None,
+        is_emoticon: true,
+        is_sticker: true,
+        width: None,
+        height: None,
+        size: None,
+        mimetype: None,
+    };
+
+    // The one pack of hers that's in her account and not in a room.
+    let own = PackTarget { room_id: None, state_key: None };
+    for edit in [image("one"), PackEdit::SetName { name: "old name".into() }] {
+        packs::edit(&core, own.clone(), edit).await.expect("her own pack changed");
+    }
+    // Images still being added while the pack is renamed.
+    let (added, renamed) = tokio::join!(
+        packs::edit(&core, own.clone(), image("two")),
+        packs::edit(&core, own.clone(), PackEdit::SetName { name: "new name".into() }),
+    );
+    added.expect("another image");
+    renamed.expect("a new name");
+    // And two in a room, both switched on for everywhere.
+    for key in ["first", "second"] {
+        let target = PackTarget { room_id: Some(room_id.to_string()), state_key: Some(key.into()) };
+        packs::edit(&core, target, image(key)).await.expect("a pack in a room");
+        packs::set_everywhere(&core, &room_id, key, true).await.expect("switched on");
+    }
+
+    let settings = packs::all(&core).await.expect("what settings lists");
+    let picker = packs::available(&core, Some(&room_id), ReadFrom::Server).await.expect("what the picker lists");
+    for listed in [settings, picker] {
+        let own = listed.iter().find(|p| p.source == PackSource::User).expect("her own pack");
+        assert_eq!(own.display_name, "new name");
+        assert_eq!(own.images.iter().map(|i| i.shortcode.as_str()).collect::<Vec<_>>(), ["one", "two"]);
+        let mut everywhere: Vec<_> = listed.iter().filter(|p| p.everywhere).filter_map(|p| p.state_key.as_deref()).collect();
+        everywhere.sort_unstable();
+        assert_eq!(everywhere, ["first", "second"]);
+    }
+}
+
+/// Packs in a room are only on the server. If it can't say what's in one, a
+/// change to it has to fail: saved anyway, it would be all that's left.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pack_that_cant_be_read_isnt_overwritten() {
+    use horo_core::matrix::packs::{self, PackEdit, PackTarget};
+    use std::sync::atomic::Ordering;
+
+    let Some(server) = homeserver() else { return };
+    let (server, losing) = losing_room_state(&server);
+    let alice = Person::register(&server, "unread").await;
+    let room_id = alice.create_room("pack room").await;
+    alice.wait_for_room(&room_id, "the new room", |r| r.name == "pack room").await;
+    let core = alice.core().await;
+
+    let target = PackTarget { room_id: Some(room_id.to_string()), state_key: Some("pack".into()) };
+    let name = |name: &str| PackEdit::SetName { name: name.into() };
+    let image = |shortcode: &str| PackEdit::PutImage {
+        shortcode: shortcode.into(),
+        url: "mxc://localhost/x".into(),
+        body: None,
+        is_emoticon: true,
+        is_sticker: true,
+        width: None,
+        height: None,
+        size: None,
+        mimetype: None,
+    };
+    let holds = async || {
+        let (listed, _) = packs::for_room(&core, &room_id).await.expect("the room's packs");
+        listed.into_iter().map(|p| (p.display_name, p.images.into_iter().map(|i| i.shortcode).collect::<Vec<_>>())).collect::<Vec<_>>()
+    };
+    for edit in [name("old name"), image("one")] {
+        packs::edit(&core, target.clone(), edit).await.expect("a pack in a room");
+    }
+
+    losing.store(true, Ordering::SeqCst);
+    let renamed = packs::edit(&core, target.clone(), name("new name")).await;
+    let added = packs::edit(&core, target.clone(), image("two")).await;
+    losing.store(false, Ordering::SeqCst);
+    assert_eq!(holds().await, [("old name".to_owned(), vec!["one".to_owned()])]);
+    assert!(renamed.is_err() && added.is_err(), "the changes should say they failed");
+
+    packs::edit(&core, target, name("new name")).await.expect("a rename once it can be read again");
+    assert_eq!(holds().await, [("new name".to_owned(), vec!["one".to_owned()])]);
 }
 
 /// Every way a picture reaches the server, checked by downloading what the

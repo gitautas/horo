@@ -29,7 +29,11 @@ use std::collections::BTreeMap;
 use futures_util::{StreamExt, stream};
 use matrix_sdk::{
     deserialized_responses::RawAnySyncOrStrippedState,
-    ruma::{RoomId, events::StateEventType},
+    ruma::{
+        RoomId,
+        events::{AnyGlobalAccountDataEventContent, StateEventType},
+        serde::Raw,
+    },
 };
 use serde::{Deserialize, Serialize};
 
@@ -257,13 +261,42 @@ impl ImagePackContent {
 // reading
 // ---------------------------------------------------------------------------
 
+/// Where to read the pack events in your account data.
+///
+/// Sync keeps a copy of them here, but a change we make isn't in it until a
+/// sync has brought it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFrom {
+    /// The synced copy: quick, but behind right after a change.
+    Synced,
+    /// The server, or the synced copy if it can't be reached.
+    Server,
+    /// The server or nothing, for an edit to build on. Made on top of an old
+    /// copy, it would undo whatever has changed since.
+    ServerOnly,
+}
+
+async fn account_data(
+    core: &MatrixCore,
+    event_type: &str,
+    from: ReadFrom,
+) -> Result<Option<Raw<AnyGlobalAccountDataEventContent>>> {
+    let account = core.client.account();
+
+    if from != ReadFrom::Synced {
+        match account.fetch_account_data(event_type.into()).await {
+            Err(e) if from == ReadFrom::Server => {
+                tracing::debug!("couldn't fetch {event_type} from the server, falling back to the synced copy: {e}");
+            }
+            fetched => return Ok(fetched?),
+        }
+    }
+    Ok(account.account_data_raw(event_type.into()).await?)
+}
+
 /// The user's own pack, or `None` when they haven't made one.
-pub async fn user_pack(core: &MatrixCore) -> Result<Option<ImagePackContent>> {
-    let raw = core
-        .client
-        .account()
-        .account_data_raw(USER_EMOTES.into())
-        .await?;
+pub async fn user_pack(core: &MatrixCore, from: ReadFrom) -> Result<Option<ImagePackContent>> {
+    let raw = account_data(core, USER_EMOTES, from).await?;
 
     Ok(raw.and_then(|raw| match raw.deserialize_as_unchecked::<ImagePackContent>() {
         Ok(content) => Some(content),
@@ -275,8 +308,8 @@ pub async fn user_pack(core: &MatrixCore) -> Result<Option<ImagePackContent>> {
 }
 
 /// One account data event, or an empty one if it's missing or unreadable.
-async fn read_pack_rooms(core: &MatrixCore, event_type: &str) -> Result<EmoteRoomsContent> {
-    let raw = core.client.account().account_data_raw(event_type.into()).await?;
+async fn read_pack_rooms(core: &MatrixCore, event_type: &str, from: ReadFrom) -> Result<EmoteRoomsContent> {
+    let raw = account_data(core, event_type, from).await?;
 
     Ok(raw
         .and_then(|raw| raw.deserialize_as_unchecked::<EmoteRoomsContent>().ok())
@@ -288,9 +321,11 @@ async fn read_pack_rooms(core: &MatrixCore, event_type: &str) -> Result<EmoteRoo
 /// The union of the two event names: a pack turned on from a client that only
 /// knows one of them is still turned on here. Turning one off writes both, so
 /// the two can't drift apart once we've touched them.
-pub async fn emote_rooms(core: &MatrixCore) -> Result<EmoteRoomsContent> {
-    let mut merged = read_pack_rooms(core, PACK_ROOMS).await?;
-    let legacy = read_pack_rooms(core, PACK_ROOMS_LEGACY).await?;
+pub async fn emote_rooms(core: &MatrixCore, from: ReadFrom) -> Result<EmoteRoomsContent> {
+    let (mut merged, legacy) = tokio::try_join!(
+        read_pack_rooms(core, PACK_ROOMS, from),
+        read_pack_rooms(core, PACK_ROOMS_LEGACY, from),
+    )?;
 
     for (room, keys) in legacy.rooms {
         let entry = merged.rooms.entry(room).or_default();
@@ -319,10 +354,17 @@ pub async fn room_packs(
     };
 
     let events = match pack_events_from_server(core, room_id).await {
-        Some(events) => events,
-        None => pack_events_from_store(&room).await?,
+        Ok(events) => events,
+        Err(e) => {
+            tracing::debug!("couldn't fetch packs in {room_id} from the server, falling back to cache: {e}");
+            pack_events_from_store(&room).await?
+        }
     };
+    Ok(merge_packs(room_id, &events))
+}
 
+/// The packs in a room's pack events, by state key.
+fn merge_packs(room_id: &RoomId, events: &[serde_json::Value]) -> Vec<(String, ImagePackContent)> {
     // Insertion order is the reading order, so the stable name is seen first and
     // `or_insert` leaves it in place.
     let mut merged: BTreeMap<String, ImagePackContent> = BTreeMap::new();
@@ -358,7 +400,7 @@ pub async fn room_packs(
         }
     }
 
-    Ok(merged.into_iter().collect())
+    merged.into_iter().collect()
 }
 
 /// A room's pack events, straight from the homeserver.
@@ -367,31 +409,22 @@ pub async fn room_packs(
 /// has no pack events in it, so the local store never receives them: a pack
 /// read only from there is a pack that doesn't exist. Packs have arbitrary
 /// state keys, so there's no asking for them one by one — this takes the
-/// room's whole state and keeps the pack events. `None` when the server can't
-/// be reached, so the caller can fall back to whatever the store has.
-async fn pack_events_from_server(core: &MatrixCore, room_id: &RoomId) -> Option<Vec<serde_json::Value>> {
+/// room's whole state and keeps the pack events.
+async fn pack_events_from_server(core: &MatrixCore, room_id: &RoomId) -> Result<Vec<serde_json::Value>> {
     use matrix_sdk::ruma::api::client::state::get_state_events;
 
-    let request = get_state_events::v3::Request::new(room_id.to_owned());
-    match core.client.send(request).await {
-        Ok(response) => Some(
-            response
-                .room_state
-                .into_iter()
-                .filter_map(|raw| {
-                    let kind = raw.get_field::<String>("type").ok().flatten()?;
-                    [ROOM_PACK, ROOM_PACK_LEGACY].contains(&kind.as_str()).then_some(raw)
-                })
-                // Raw JSON rather than a typed event: ruma has no type for
-                // either name, and the state key and content are right there.
-                .filter_map(|raw| raw.deserialize_as_unchecked::<serde_json::Value>().ok())
-                .collect(),
-        ),
-        Err(e) => {
-            tracing::debug!("couldn't fetch packs in {room_id} from the server, falling back to cache: {e}");
-            None
-        }
-    }
+    let response = core.client.send(get_state_events::v3::Request::new(room_id.to_owned())).await?;
+    Ok(response
+        .room_state
+        .into_iter()
+        .filter_map(|raw| {
+            let kind = raw.get_field::<String>("type").ok().flatten()?;
+            [ROOM_PACK, ROOM_PACK_LEGACY].contains(&kind.as_str()).then_some(raw)
+        })
+        // Raw JSON rather than a typed event: ruma has no type for either
+        // name, and the state key and content are right there.
+        .filter_map(|raw| raw.deserialize_as_unchecked::<serde_json::Value>().ok())
+        .collect())
 }
 
 /// A room's pack events as the local store has them — for when we're offline.
@@ -459,11 +492,11 @@ async fn ancestor_spaces(core: &MatrixCore, room_id: &RoomId) -> Vec<String> {
 /// 3. The active room's parent space(s)' packs — automatically available in
 ///    every room inside a space.
 /// 4. Any other packs the user has enabled everywhere (`m.image_pack.rooms`).
-pub async fn available(core: &MatrixCore, room_id: Option<&RoomId>) -> Result<Vec<ImagePackDto>> {
-    let enabled = emote_rooms(core).await?;
+pub async fn available(core: &MatrixCore, room_id: Option<&RoomId>, from: ReadFrom) -> Result<Vec<ImagePackDto>> {
+    let (enabled, own) = tokio::try_join!(emote_rooms(core, from), user_pack(core, from))?;
     let mut out = Vec::new();
 
-    if let Some(pack) = user_pack(core).await?
+    if let Some(pack) = own
         && !pack.images.is_empty()
     {
         out.push(to_dto(pack, PackSource::User, None, None, None, true, true));
@@ -539,7 +572,7 @@ pub async fn available(core: &MatrixCore, room_id: Option<&RoomId>) -> Result<Ve
 
 /// Every pack in a single room or space, plus whether this account may edit packs there.
 pub async fn for_room(core: &MatrixCore, room_id: &RoomId) -> Result<(Vec<ImagePackDto>, bool)> {
-    let enabled = emote_rooms(core).await?;
+    let enabled = emote_rooms(core, ReadFrom::Server).await?;
     let can_edit = can_edit_packs(core, room_id).await;
     let Ok(room) = core.room(&room_id.to_owned()) else {
         return Ok((Vec::new(), false));
@@ -577,10 +610,10 @@ pub async fn for_room(core: &MatrixCore, room_id: &RoomId) -> Result<(Vec<ImageP
 /// (so anyone in a space can toggle them on everywhere), and any existing room
 /// packs created by other clients.
 pub async fn all(core: &MatrixCore) -> Result<Vec<ImagePackDto>> {
-    let enabled = emote_rooms(core).await?;
+    let (enabled, own) = tokio::try_join!(emote_rooms(core, ReadFrom::Server), user_pack(core, ReadFrom::Server))?;
     let mut out = Vec::new();
 
-    if let Some(pack) = user_pack(core).await?
+    if let Some(pack) = own
         && !pack.images.is_empty()
     {
         out.push(to_dto(pack, PackSource::User, None, None, None, true, true));
@@ -650,8 +683,6 @@ pub async fn delete_pack(core: &MatrixCore, room_id: &RoomId, state_key: &str) -
 
 /// Replace the personal pack.
 pub async fn save_user_pack(core: &MatrixCore, content: ImagePackContent) -> Result<()> {
-    use matrix_sdk::ruma::serde::Raw;
-
     let raw = Raw::new(&content).map_err(|e| Error::Other(e.to_string()))?;
     core.client
         .account()
@@ -720,15 +751,14 @@ pub async fn set_everywhere(
     state_key: &str,
     on: bool,
 ) -> Result<()> {
-    use matrix_sdk::ruma::serde::Raw;
-
+    let _editing = EDITING.lock().await;
     let room = room_id.to_string();
 
     for event_type in [PACK_ROOMS, PACK_ROOMS_LEGACY] {
         // Read each event on its own rather than writing the merged view to
         // both: the two can hold different unknown fields, and this is the one
         // place they'd be flattened into each other.
-        let mut content = read_pack_rooms(core, event_type).await?;
+        let mut content = read_pack_rooms(core, event_type, ReadFrom::ServerOnly).await?;
 
         if on {
             content
@@ -851,10 +881,7 @@ pub async fn create_personal_pack(core: &MatrixCore, name: &str) -> Result<Strin
         return Err(Error::Other("give the pack a name first~".into()));
     }
 
-    use matrix_sdk::ruma::{
-        api::client::room::{Visibility, create_room},
-        serde::Raw,
-    };
+    use matrix_sdk::ruma::api::client::room::{Visibility, create_room};
 
     let state_key = state_key_for(name);
     let content = ImagePackContent {
@@ -938,8 +965,13 @@ fn uuid_ish() -> String {
         .unwrap_or_else(|_| "0".to_owned())
 }
 
+/// Held from reading a pack event to writing it back changed. Two edits at
+/// once would both start from the same content, and the last would win.
+static EDITING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Apply one edit to a pack, reading it first and writing it back.
 pub async fn edit(core: &MatrixCore, target: PackTarget, edit: PackEdit) -> Result<()> {
+    let _editing = EDITING.lock().await;
     let room_id = target.room_id.as_deref().map(RoomId::parse).transpose()?;
     let state_key = target.state_key.clone();
 
@@ -1025,20 +1057,21 @@ fn usage_list(is_emoticon: bool, is_sticker: bool) -> Option<Vec<String>> {
 /// Read one pack back for editing, so a write is always against what's there.
 ///
 /// Reading first matters: two clients editing the same pack would otherwise
-/// have the second overwrite whatever the first added.
+/// have the second overwrite whatever the first added. From the server or not at
+/// all: the store has no room packs, and an edit built on an empty one would
+/// wipe the pack for everyone.
 pub async fn one(
     core: &MatrixCore,
     room_id: Option<&RoomId>,
     state_key: Option<&str>,
 ) -> Result<ImagePackContent> {
     match (room_id, state_key) {
-        (Some(room), Some(key)) => Ok(room_packs(core, room)
-            .await?
+        (Some(room), Some(key)) => Ok(merge_packs(room, &pack_events_from_server(core, room).await?)
             .into_iter()
             .find(|(k, _)| k == key)
             .map(|(_, pack)| pack)
             .unwrap_or_default()),
-        _ => Ok(user_pack(core).await?.unwrap_or_default()),
+        _ => Ok(user_pack(core, ReadFrom::ServerOnly).await?.unwrap_or_default()),
     }
 }
 

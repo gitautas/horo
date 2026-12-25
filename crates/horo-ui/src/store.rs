@@ -22,7 +22,7 @@ use horo_core::{
     verification,
 };
 
-use horo_core::matrix::packs::ImagePackDto;
+use horo_core::matrix::packs::{self, ImagePackDto, ReadFrom};
 
 use crate::{
     alerts::{self, Looking, Watch},
@@ -1178,15 +1178,18 @@ impl Store {
     /// A failure leaves none: a picker without custom packs is still a
     /// picker.
     pub fn load_packs(&mut self, room_id: &str, cx: &mut Context<Self>) {
-        if self.packs_for.as_deref() == Some(room_id) {
-            return;
+        if self.packs_for.as_deref() != Some(room_id) {
+            self.read_packs(room_id, ReadFrom::Synced, cx);
         }
+    }
+
+    fn read_packs(&mut self, room_id: &str, from: ReadFrom, cx: &mut Context<Self>) {
         self.packs_for = Some(room_id.to_owned());
         let Ok(room) = matrix_sdk::ruma::OwnedRoomId::try_from(room_id) else { return };
         let backend = Backend::global(cx);
         let task = backend.run({
             let state = backend.state.clone();
-            async move { horo_core::matrix::packs::available(&*state.core().await?, Some(&room)).await }
+            async move { packs::available(&*state.core().await?, Some(&room), from).await }
         });
         let wanted = room_id.to_owned();
         cx.spawn(async move |this, cx| {
@@ -1212,7 +1215,7 @@ impl Store {
     pub fn reload_packs(&mut self, cx: &mut Context<Self>) {
         self.packs_for = None;
         if let Some(room) = self.room.clone() {
-            self.load_packs(&room, cx);
+            self.read_packs(&room, ReadFrom::Server, cx);
         }
     }
 
